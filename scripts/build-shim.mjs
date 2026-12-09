@@ -66,8 +66,12 @@ try {
   const vkStubPrefix = join(stubsDir, 'org', 'lwjgl', 'vulkan');
   const jnaStubPrefix = join(stubsDir, 'com', 'sun', 'jna');
   const authlibStubPrefix = join(stubsDir, 'com', 'mojang', 'authlib');
+  const t2sStubPrefix = join(stubsDir, 'com', 'mojang', 'text2speech');
   const isPreSrcStub = (f) =>
-    f.startsWith(vkStubPrefix) || f.startsWith(jnaStubPrefix) || f.startsWith(authlibStubPrefix);
+    f.startsWith(vkStubPrefix) ||
+    f.startsWith(jnaStubPrefix) ||
+    f.startsWith(authlibStubPrefix) ||
+    f.startsWith(t2sStubPrefix);
   const preSrcStubs = allStubs.filter(isPreSrcStub);
   const otherStubs = allStubs.filter((f) => !isPreSrcStub(f));
 

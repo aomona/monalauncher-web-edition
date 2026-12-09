@@ -34,6 +34,10 @@ export function getCanvasMetricsSnapshot(
     pointerLocked: typeof document !== 'undefined' && document.pointerLockElement === canvas,
     fullscreen: typeof document !== 'undefined' && Boolean(document.fullscreenElement),
     visible: typeof document === 'undefined' || document.visibilityState === 'visible',
+    speechAvailable:
+      typeof window !== 'undefined' &&
+      typeof window.speechSynthesis !== 'undefined' &&
+      typeof SpeechSynthesisUtterance !== 'undefined',
   };
 }
 
@@ -296,6 +300,34 @@ export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): 
           return true;
         case 'setCanvasBufferSize':
           lastBufferSize = { width: msg.width, height: msg.height };
+          return true;
+        case 'narratorSay':
+          if (
+            typeof window !== 'undefined' &&
+            typeof window.speechSynthesis !== 'undefined' &&
+            typeof SpeechSynthesisUtterance !== 'undefined' &&
+            msg.text
+          ) {
+            try {
+              if (msg.interrupt) {
+                window.speechSynthesis.cancel();
+              }
+              const utter = new SpeechSynthesisUtterance(msg.text);
+              utter.volume = Math.max(0, Math.min(1, Number.isFinite(msg.volume) ? msg.volume : 1));
+              window.speechSynthesis.speak(utter);
+            } catch {
+              // Ignore browser autoplay/speech errors.
+            }
+          }
+          return true;
+        case 'narratorClear':
+          if (typeof window !== 'undefined' && typeof window.speechSynthesis !== 'undefined') {
+            try {
+              window.speechSynthesis.cancel();
+            } catch {
+              // Ignore speech teardown errors.
+            }
+          }
           return true;
         default:
           return false;

@@ -98,6 +98,8 @@ export type WorkerToMainMessage =
   | { type: 'setFullscreen'; enabled: boolean }
   | { type: 'setClipboardText'; text: string }
   | { type: 'setCanvasBufferSize'; width: number; height: number }
+  | { type: 'narratorSay'; text: string; interrupt: boolean; volume: number }
+  | { type: 'narratorClear' }
   | {
       type: 'extFetch';
       id: number;

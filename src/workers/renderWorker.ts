@@ -496,6 +496,8 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
           setFullscreen: () => {},
           setClipboardText: () => {},
           setCanvasBufferSize: (width, height) => post({ type: 'canvasBufferSize', width, height }),
+          narratorSay: () => {},
+          narratorClear: () => {},
         },
         onStats: (stats) => post({ type: 'stats', stats }),
         onLog: (level, logMsg) => post({ type: 'log', level, msg: logMsg }),

@@ -205,6 +205,8 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
         currentMetrics.bufferHeight = height;
         postToMain({ type: 'setCanvasBufferSize', width, height });
       },
+      narratorSay: (text, interrupt, volume) => postToMain({ type: 'narratorSay', text, interrupt, volume }),
+      narratorClear: () => postToMain({ type: 'narratorClear' }),
     };
 
     const sabView = config.audioStateSab ? new Int32Array(config.audioStateSab) : null;

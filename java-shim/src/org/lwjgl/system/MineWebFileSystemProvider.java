@@ -80,6 +80,15 @@ public final class MineWebFileSystemProvider extends FileSystemProvider {
         if (s.startsWith(READONLY_SKINS_PREFIX + "/")) {
             return defaultFs.delegate.getPath(WRITABLE_SKINS_PREFIX + s.substring(READONLY_SKINS_PREFIX.length()));
         }
+        if (s.equals("/etc/os-release") || s.equals("/etc/lsb-release")) {
+            return defaultFs.delegate.getPath("/str/os" + s);
+        }
+        if (s.equals("/proc") || s.startsWith("/proc/")) {
+            return defaultFs.delegate.getPath("/str/os" + s);
+        }
+        if (s.equals("/sys") || s.startsWith("/sys/")) {
+            return defaultFs.delegate.getPath("/str/os" + s);
+        }
         return raw;
     }
 

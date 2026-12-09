@@ -1923,6 +1923,58 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       return true;
     },
 
+    Java_org_lwjgl_sdl_SdlBridge_narratorAvailable(_lib: unknown): boolean {
+      if (host.inputBridge) {
+        return Boolean(host.inputBridge.getMetrics().speechAvailable);
+      }
+      return (
+        typeof window !== 'undefined' &&
+        typeof window.speechSynthesis !== 'undefined' &&
+        typeof SpeechSynthesisUtterance !== 'undefined'
+      );
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_narratorSay(
+      _lib: unknown,
+      msg: string | null,
+      interrupt: boolean | number,
+      volume: number,
+    ): void {
+      if (!msg) return;
+      const clampedVol = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+      const doInterrupt = Boolean(interrupt);
+      if (host.inputBridge) {
+        host.inputBridge.narratorSay(msg, doInterrupt, clampedVol);
+      } else if (
+        typeof window !== 'undefined' &&
+        typeof window.speechSynthesis !== 'undefined' &&
+        typeof SpeechSynthesisUtterance !== 'undefined'
+      ) {
+        try {
+          if (doInterrupt) {
+            window.speechSynthesis.cancel();
+          }
+          const utter = new SpeechSynthesisUtterance(msg);
+          utter.volume = clampedVol;
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // Ignore browser autoplay/speech errors.
+        }
+      }
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_narratorClear(_lib: unknown): void {
+      if (host.inputBridge) {
+        host.inputBridge.narratorClear();
+      } else if (typeof window !== 'undefined' && typeof window.speechSynthesis !== 'undefined') {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore speech errors.
+        }
+      }
+    },
+
     Java_org_lwjgl_sdl_SdlBridge_getError(_lib: unknown): string {
       return lastError;
     },

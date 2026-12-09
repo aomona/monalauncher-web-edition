@@ -42,6 +42,7 @@ export interface CanvasMetrics {
   pointerLocked: boolean;
   fullscreen: boolean;
   visible: boolean;
+  speechAvailable?: boolean;
 }
 
 export type WorkerInputEvent =
@@ -106,6 +107,8 @@ export interface WorkerInputBridge {
   setFullscreen(enabled: boolean): void;
   setClipboardText(text: string): void;
   setCanvasBufferSize(width: number, height: number): void;
+  narratorSay(text: string, interrupt: boolean, volume: number): void;
+  narratorClear(): void;
 }
 
 export type WorkerAudioCommand =

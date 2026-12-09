@@ -54,5 +54,8 @@ public final class SdlBridge {
     public static native String getClipboardText();
     public static native boolean setClipboardText(String text);
     public static native boolean openURL(String url);
+    public static native boolean narratorAvailable();
+    public static native void narratorSay(String msg, boolean interrupt, float volume);
+    public static native void narratorClear();
     public static native String getError();
 }
