@@ -54,6 +54,12 @@ public final class SdlBridge {
     public static native String getClipboardText();
     public static native boolean setClipboardText(String text);
     public static native boolean openURL(String url);
+    public static native void setCursor(int systemCursorId);
+    public static native void setCursorVisible(boolean visible);
+    public static native boolean pollVfsRequest(int[] outMeta);
+    public static native String getVfsRequestPath();
+    public static native byte[] takeVfsRequestBytes();
+    public static native void completeVfsRequest(int id, boolean ok, String text, byte[] data);
     public static native boolean narratorAvailable();
     public static native void narratorSay(String msg, boolean interrupt, float volume);
     public static native void narratorClear();

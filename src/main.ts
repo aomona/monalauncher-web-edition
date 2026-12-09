@@ -222,6 +222,12 @@ function bootstrapApp(): void {
               gameShell.markFirstFrame();
             }
           },
+          onOpenFileManager: (path) => {
+            gameShell.openFileManager(path);
+          },
+          onVfsBridgeReady: (bridge) => {
+            gameShell.setVfsBridge(bridge);
+          },
         },
       });
 

@@ -5,6 +5,8 @@ import type { ModLoaderType, MountedModJar } from '../mods/store';
 import type {
   CanvasMetrics,
   MineWebRuntimeStats,
+  VfsEntry,
+  VfsOp,
   WorkerAudioCommand,
   WorkerDiagnostics,
   WorkerInputEvent,
@@ -83,6 +85,13 @@ export type MainToWorkerMessage =
       headers?: [string, string][];
       body?: Uint8Array;
       error?: string;
+    }
+  | {
+      type: 'vfsReq';
+      id: number;
+      op: VfsOp;
+      path: string;
+      data?: Uint8Array;
     };
 
 export type WorkerToMainMessage =
@@ -100,6 +109,18 @@ export type WorkerToMainMessage =
   | { type: 'setCanvasBufferSize'; width: number; height: number }
   | { type: 'narratorSay'; text: string; interrupt: boolean; volume: number }
   | { type: 'narratorClear' }
+  | { type: 'setCursor'; cursor: string }
+  | { type: 'openUrl'; url: string }
+  | {
+      type: 'vfsRes';
+      id: number;
+      ok: boolean;
+      path?: string;
+      entries?: VfsEntry[];
+      name?: string;
+      data?: Uint8Array;
+      error?: string;
+    }
   | {
       type: 'extFetch';
       id: number;

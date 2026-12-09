@@ -137,7 +137,10 @@ public final class SDLEvents {
     public static synchronized boolean SDL_PollEvent(SDL_Event event) {
         int[] values = new int[13];
         float[] coords = new float[6];
-        if (!SdlBridge.pollEvent(values, coords)) return false;
+        if (!SdlBridge.pollEvent(values, coords)) {
+            MineWebVfsHelper.drainPending();
+            return false;
+        }
         if (event != null) {
             String text = switch (values[0]) {
                 case SDL_EVENT_TEXT_INPUT, SDL_EVENT_TEXT_EDITING, SDL_EVENT_DROP_FILE,
@@ -148,5 +151,8 @@ public final class SDLEvents {
         }
         return true;
     }
-    public static void SDL_PumpEvents() { SdlBridge.pumpEvents(); }
+    public static void SDL_PumpEvents() {
+        SdlBridge.pumpEvents();
+        MineWebVfsHelper.drainPending();
+    }
 }

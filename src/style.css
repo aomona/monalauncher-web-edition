@@ -1098,7 +1098,7 @@ kbd {
   max-height: 100%;
   background: #000000;
   outline: none;
-  cursor: crosshair;
+  cursor: default;
 }
 
 #mc-canvas.is-auto-viewport,
@@ -1801,4 +1801,245 @@ kbd {
   :is(button, a, input, select, summary, [tabindex]):focus-visible {
     outline-color: Highlight;
   }
+}
+
+/* Drag & Drop Stage Overlay */
+.mw-drop-overlay {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.72);
+  border: 2px dashed #ededed;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.mw-canvas-stage.is-drag-over .mw-drop-overlay {
+  display: flex;
+}
+
+.mw-drop-card {
+  padding: 14px 22px;
+  border-radius: 10px;
+  background: #111111;
+  border: 1px solid #404040;
+  color: #ededed;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+/* Virtual File Manager Modal */
+.mw-fm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.mw-fm-overlay.is-hidden {
+  display: none;
+}
+
+.mw-fm-dialog {
+  width: min(820px, 94vw);
+  height: min(600px, 84vh);
+  background: #0a0a0a;
+  border: 1px solid #2e2e2e;
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #ededed;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.mw-fm-dialog.is-drag-over {
+  border-color: #ededed;
+  box-shadow: 0 0 0 2px rgba(237, 237, 237, 0.45);
+}
+
+.mw-fm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #262626;
+  background: #111111;
+}
+
+.mw-fm-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mw-fm-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #ededed;
+}
+
+.mw-fm-status {
+  font-size: 12px;
+  color: #a1a1a1;
+}
+
+.mw-fm-status.is-error {
+  color: #f87171;
+}
+
+.mw-fm-quickbar {
+  display: flex;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #1f1f1f;
+  background: #0d0d0d;
+  flex-wrap: wrap;
+}
+
+.mw-fm-quick-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #262626;
+  background: #141414;
+  color: #a1a1a1;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.mw-fm-quick-btn:hover {
+  color: #ededed;
+  border-color: #525252;
+}
+
+.mw-fm-quick-btn.is-active {
+  background: #262626;
+  color: #ffffff;
+  border-color: #737373;
+}
+
+.mw-fm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #262626;
+  flex-wrap: wrap;
+}
+
+.mw-fm-path {
+  flex: 1;
+  min-width: 140px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: #141414;
+  border: 1px solid #262626;
+  color: #d4d4d4;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mw-fm-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mw-fm-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 10px;
+}
+
+.mw-fm-empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: #8a8a8a;
+  font-size: 12.5px;
+}
+
+.mw-fm-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.mw-fm-row:hover {
+  background: #161616;
+}
+
+.mw-fm-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: #ededed;
+  font-family: inherit;
+  font-size: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.mw-fm-row.is-dir .mw-fm-name {
+  color: #93c5fd;
+  font-weight: 500;
+}
+
+.mw-fm-meta {
+  color: #737373;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.mw-fm-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mw-fm-act-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid #333333;
+  background: #171717;
+  color: #d4d4d4;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.mw-fm-act-btn:hover {
+  border-color: #737373;
+  color: #ffffff;
+}
+
+.mw-fm-act-btn.is-danger:hover {
+  border-color: #f87171;
+  color: #f87171;
+}
+
+.mw-fm-footer {
+  padding: 8px 16px;
+  border-top: 1px solid #262626;
+  background: #111111;
+  color: #8a8a8a;
+  font-size: 11.5px;
 }

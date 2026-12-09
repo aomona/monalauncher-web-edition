@@ -1,5 +1,6 @@
-import type { MineWebRuntimeStats } from '../natives/contracts';
+import type { MineWebRuntimeStats, VfsBridge } from '../natives/contracts';
 import type { LogEntry } from '../launcher/boot';
+import { createFileManagerModal } from './fileManager';
 import { getStoredRenderScale, parseRenderScale, setRenderScale } from './renderScale';
 
 export interface GameShellOptions {
@@ -20,6 +21,8 @@ export interface GameShellController {
   appendLog: (entry: LogEntry) => void;
   openDrawer: (open: boolean) => void;
   setErrorBanner: (message: string | null) => void;
+  setVfsBridge: (bridge: VfsBridge | null) => void;
+  openFileManager: (path?: string) => void;
 }
 
 const MAX_LOG_LINES = 1500;
@@ -54,6 +57,9 @@ export function createGameShell(
             <option value="1.5">Scale: 1.5x</option>
             <option value="1">Scale: 1.0x</option>
           </select>
+          <button id="mw-files-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">
+            ファイル
+          </button>
           <button id="mw-fullscreen-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">
             全画面
           </button>
@@ -78,6 +84,10 @@ export function createGameShell(
               <div id="mw-boot-overlay-text" class="mw-boot-text">CheerpJ 5.0 JVM を起動しています...</div>
               <div class="ml-muted">初回起動時は JAR の読み込みとシェーダー変換に数秒〜数十秒かかります</div>
             </div>
+          </div>
+
+          <div id="mw-drop-overlay" class="mw-drop-overlay" aria-hidden="true">
+            <div class="mw-drop-card">ファイルをドロップして Minecraft に渡す（リソースパック / データパック）</div>
           </div>
 
           <div id="mw-pointer-prompt" class="mw-pointer-prompt">
@@ -128,7 +138,12 @@ export function createGameShell(
   const pointerPrompt = root.querySelector<HTMLElement>('#mw-pointer-prompt')!;
 
   const hudScaleSelect = root.querySelector<HTMLSelectElement>('#mw-hud-scale-select')!;
+  const filesBtn = root.querySelector<HTMLButtonElement>('#mw-files-btn')!;
   const fullscreenBtn = root.querySelector<HTMLButtonElement>('#mw-fullscreen-btn')!;
+  const fileManager = createFileManagerModal(shellEl);
+  filesBtn.addEventListener('click', () => {
+    fileManager.open();
+  });
   const logsToggleBtn = root.querySelector<HTMLButtonElement>('#mw-logs-toggle-btn')!;
   const logsBadge = root.querySelector<HTMLElement>('#mw-logs-badge')!;
   const backBtn = root.querySelector<HTMLButtonElement>('#mw-back-launcher-btn')!;
@@ -379,6 +394,12 @@ export function createGameShell(
         errorBanner.textContent = '';
         errorBanner.classList.add('is-hidden');
       }
+    },
+    setVfsBridge(bridge) {
+      fileManager.setBridge(bridge);
+    },
+    openFileManager(path) {
+      fileManager.open(path);
     },
   };
 }

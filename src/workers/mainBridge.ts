@@ -41,17 +41,35 @@ export function getCanvasMetricsSnapshot(
   };
 }
 
+export interface MainInputHostOptions {
+  onOpenFileManager?: (path: string) => void;
+}
+
 export interface MainInputHostHandle {
   handleControlMessage: (msg: WorkerToMainMessage) => boolean;
   dispose: () => void;
 }
 
+function parseFileUrlPath(url: string): string | null {
+  if (!/^file:/i.test(url)) return null;
+  try {
+    const u = new URL(url);
+    return decodeURIComponent(u.pathname || '/files/.minecraft');
+  } catch {
+    return url.replace(/^file:\/+/i, '/');
+  }
+}
+
 /**
  * Forward Main-Thread DOM input, focus, clipboard, pointer-lock, fullscreen, visibility,
- * and resize metrics to the Dedicated Game Worker without touching canvas pixel dimensions
- * after transferControlToOffscreen().
+ * drag-and-drop, and resize metrics to the Dedicated Game Worker without touching canvas
+ * pixel dimensions after transferControlToOffscreen().
  */
-export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): MainInputHostHandle {
+export function attachMainInputHost(
+  canvas: HTMLCanvasElement,
+  worker: Worker,
+  options?: MainInputHostOptions,
+): MainInputHostHandle {
   let disposed = false;
   let lastBufferSize: { width: number; height: number } = {
     width: canvas.width || 854,
@@ -196,6 +214,55 @@ export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): 
     e.preventDefault();
   };
 
+  let dragDepth = 0;
+  const stageEl = canvas.parentElement;
+  const setDragActive = (active: boolean): void => {
+    stageEl?.classList.toggle('is-drag-over', active);
+  };
+
+  const onDragEnter = (e: DragEvent): void => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth++;
+    setDragActive(true);
+  };
+
+  const onDragOver = (e: DragEvent): void => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    setDragActive(true);
+  };
+
+  const onDragLeave = (): void => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setDragActive(false);
+  };
+
+  const onDrop = (e: DragEvent): void => {
+    const fileList = e.dataTransfer?.files;
+    if (!fileList || fileList.length === 0) return;
+    e.preventDefault();
+    dragDepth = 0;
+    setDragActive(false);
+    const filesArr = Array.from(fileList);
+    void Promise.all(
+      filesArr.map(async (f) => ({
+        name: f.name || 'dropped-file',
+        data: await f.arrayBuffer(),
+      })),
+    ).then((payload) => {
+      if (disposed || payload.length === 0) return;
+      const transfers = payload.map((p) => p.data);
+      worker.postMessage(
+        { type: 'input', event: { kind: 'dropFiles', files: payload } },
+        transfers,
+      );
+    });
+  };
+
   const onFocus = (): void => {
     postInput({ kind: 'focus', focused: true });
   };
@@ -242,6 +309,10 @@ export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): 
   canvas.addEventListener('wheel', onCanvasWheel, { passive: false });
   canvas.addEventListener('contextmenu', onContextMenu);
   canvas.addEventListener('focus', onFocus);
+  canvas.addEventListener('dragenter', onDragEnter);
+  canvas.addEventListener('dragover', onDragOver);
+  canvas.addEventListener('dragleave', onDragLeave);
+  canvas.addEventListener('drop', onDrop);
 
   document.addEventListener('pointerlockchange', onPointerLockChange);
   document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -329,6 +400,22 @@ export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): 
             }
           }
           return true;
+        case 'setCursor':
+          canvas.style.cursor = msg.cursor || 'default';
+          return true;
+        case 'openUrl': {
+          const filePath = parseFileUrlPath(msg.url);
+          if (filePath !== null) {
+            options?.onOpenFileManager?.(filePath);
+          } else if (
+            typeof window !== 'undefined' &&
+            typeof window.open === 'function' &&
+            /^https?:\/\//i.test(msg.url)
+          ) {
+            window.open(msg.url, '_blank', 'noopener,noreferrer');
+          }
+          return true;
+        }
         default:
           return false;
       }
@@ -352,6 +439,11 @@ export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): 
       canvas.removeEventListener('wheel', onCanvasWheel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('focus', onFocus);
+      canvas.removeEventListener('dragenter', onDragEnter);
+      canvas.removeEventListener('dragover', onDragOver);
+      canvas.removeEventListener('dragleave', onDragLeave);
+      canvas.removeEventListener('drop', onDrop);
+      setDragActive(false);
 
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       document.removeEventListener('fullscreenchange', onFullscreenChange);

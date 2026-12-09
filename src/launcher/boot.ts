@@ -11,6 +11,9 @@ import type {
   MineWebCanvasHost,
   MineWebRuntimeStats,
   NativeRegistry,
+  VfsBridge,
+  VfsEntry,
+  VfsOp,
   WebGpuSession,
   WorkerAudioBridge,
   WorkerDiagnostics,
@@ -91,6 +94,8 @@ export interface BootCallbacks {
   onPointerLockChange?: (locked: boolean) => void;
   onFrameSwapped?: () => void;
   onDiagnostics?: (diag: Partial<WorkerDiagnostics>) => void;
+  onOpenFileManager?: (path: string) => void;
+  onVfsBridgeReady?: (bridge: VfsBridge) => void;
 }
 
 export interface LaunchOptions {
@@ -1862,6 +1867,8 @@ export async function runMinecraftRuntime(
     onPointerLockChange: callbacks?.onPointerLockChange,
     onFrameSwapped: callbacks?.onFrameSwapped,
     onDiagnostics: callbacks?.onDiagnostics,
+    onOpenFileManager: callbacks?.onOpenFileManager,
+    onVfsBridgeReady: callbacks?.onVfsBridgeReady,
   };
 
   if (graphicsPref === 'auto' || graphicsPref === 'webgpu') {
@@ -2050,6 +2057,7 @@ export async function runMinecraftRuntime(
 
   setStage('mounting-vfs', 'CheerpOS 仮想ファイルシステム (/str/) に JAR とアセットをマウント中...');
   const { mountFile, mountLazyFile, ensureDir } = upgradeStrMountForDirectories();
+  hostCallbacks.mountVfsFile = mountFile;
 
   mountFile('/str/log4j2-mineweb.xml', new TextEncoder().encode(MINEWEB_LOG4J2_XML));
 
@@ -2416,8 +2424,54 @@ export async function launchMinecraft263(
   const worker = new Worker(new URL('../workers/gameWorker.ts', import.meta.url), {
     type: 'module',
   });
-  const inputHost = attachMainInputHost(canvas, worker);
+  const inputHost = attachMainInputHost(canvas, worker, {
+    onOpenFileManager: callbacks?.onOpenFileManager,
+  });
   const audioHost = createMainAudioHost();
+
+  let nextWorkerVfsId = 1;
+  const pendingWorkerVfs = new Map<
+    number,
+    {
+      resolve: (msg: Extract<WorkerToMainMessage, { type: 'vfsRes' }>) => void;
+      reject: (err: Error) => void;
+    }
+  >();
+  const sendWorkerVfs = (
+    op: VfsOp,
+    path: string,
+    data?: Uint8Array,
+  ): Promise<Extract<WorkerToMainMessage, { type: 'vfsRes' }>> =>
+    new Promise((resolve, reject) => {
+      const id = nextWorkerVfsId++;
+      pendingWorkerVfs.set(id, { resolve, reject });
+      const copy = data ? data.slice() : undefined;
+      worker.postMessage(
+        { type: 'vfsReq', id, op, path, data: copy },
+        copy && copy.byteLength > 0 ? [copy.buffer] : [],
+      );
+    });
+
+  const workerVfsBridge: VfsBridge = {
+    async list(path: string) {
+      const res = await sendWorkerVfs('list', path);
+      return { path: res.path ?? '/files/.minecraft', entries: (res.entries ?? []) as VfsEntry[] };
+    },
+    async read(path: string) {
+      const res = await sendWorkerVfs('read', path);
+      return { name: res.name ?? 'download', data: res.data ?? new Uint8Array(0) };
+    },
+    async write(path: string, data: Uint8Array) {
+      await sendWorkerVfs('write', path, data);
+    },
+    async delete(path: string) {
+      await sendWorkerVfs('delete', path);
+    },
+    async mkdir(path: string) {
+      await sendWorkerVfs('mkdir', path);
+    },
+  };
+  callbacks?.onVfsBridgeReady?.(workerVfsBridge);
 
   try {
     return await new Promise<{ exitCode: number }>((resolve, reject) => {
@@ -2429,6 +2483,18 @@ export async function launchMinecraft263(
         if (inputHost.handleControlMessage(msg)) return;
 
         switch (msg.type) {
+          case 'vfsRes': {
+            const p = pendingWorkerVfs.get(msg.id);
+            if (p) {
+              pendingWorkerVfs.delete(msg.id);
+              if (msg.ok) {
+                p.resolve(msg);
+              } else {
+                p.reject(new Error(msg.error || 'VFS request failed'));
+              }
+            }
+            break;
+          }
           case 'audio':
             audioHost.handleCommand(msg.command);
             break;

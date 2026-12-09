@@ -3,6 +3,9 @@ import {
   maybeFinishWorldLoading,
   type MineWebCanvasHost,
   type NativeRegistry,
+  type VfsBridge,
+  type VfsEntry,
+  type VfsListResult,
   type WorkerInputEvent,
 } from './contracts';
 import { getEffectiveDpr, subscribeRenderScale } from '../ui/renderScale';
@@ -42,6 +45,32 @@ const SDL_EVENT_MOUSE_MOTION = 0x400;
 const SDL_EVENT_MOUSE_BUTTON_DOWN = 0x401;
 const SDL_EVENT_MOUSE_BUTTON_UP = 0x402;
 const SDL_EVENT_MOUSE_WHEEL = 0x403;
+const SDL_EVENT_DROP_FILE = 0x1000;
+const SDL_EVENT_DROP_BEGIN = 0x1002;
+const SDL_EVENT_DROP_COMPLETE = 0x1003;
+
+const SDL_SYSTEM_CURSOR_TO_CSS: readonly string[] = [
+  'default',      // 0: DEFAULT
+  'text',         // 1: TEXT
+  'wait',         // 2: WAIT
+  'crosshair',    // 3: CROSSHAIR
+  'progress',     // 4: PROGRESS
+  'nwse-resize',  // 5: NWSE_RESIZE
+  'nesw-resize',  // 6: NESW_RESIZE
+  'ew-resize',    // 7: EW_RESIZE
+  'ns-resize',    // 8: NS_RESIZE
+  'move',         // 9: MOVE
+  'not-allowed',  // 10: NOT_ALLOWED
+  'pointer',      // 11: POINTER
+  'nw-resize',    // 12: NW_RESIZE
+  'n-resize',     // 13: N_RESIZE
+  'ne-resize',    // 14: NE_RESIZE
+  'e-resize',     // 15: E_RESIZE
+  'se-resize',    // 16: SE_RESIZE
+  's-resize',     // 17: S_RESIZE
+  'sw-resize',    // 18: SW_RESIZE
+  'w-resize',     // 19: W_RESIZE
+];
 
 // SDL3 Mouse Buttons (from org.lwjgl.sdl.SDLMouse)
 const SDL_BUTTON_LEFT = 1;
@@ -952,8 +981,123 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
           syncCanvasBufferSize(true);
         }
         break;
+      case 'dropFiles':
+        enqueueDroppedFiles(ev.files);
+        break;
     }
   }
+
+  let dropBatchSeq = 0;
+  function sanitizeDropName(raw: string): string {
+    const base = raw.split(/[\\/]/).pop() || 'dropped-file';
+    const cleaned = base.replace(/[\x00-\x1f<>:"|?*]/g, '_').trim();
+    return cleaned || 'dropped-file';
+  }
+
+  function enqueueDroppedFiles(files: { name: string; data: ArrayBuffer }[]): void {
+    if (!files || files.length === 0) return;
+    const winId = visibleWindowId || 1;
+    dropBatchSeq++;
+    const mountedPaths: string[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const safeName = sanitizeDropName(f.name);
+      const vfsPath = `/str/dropped/${dropBatchSeq}/${safeName}`;
+      const bytes = new Uint8Array(f.data);
+      if (host.mountVfsFile) {
+        host.mountVfsFile(vfsPath, bytes);
+      } else if (typeof (globalThis as unknown as { cheerpOSAddStringFile?: (p: string, d: Uint8Array) => void }).cheerpOSAddStringFile === 'function') {
+        (globalThis as unknown as { cheerpOSAddStringFile: (p: string, d: Uint8Array) => void }).cheerpOSAddStringFile(vfsPath, bytes);
+      }
+      mountedPaths.push(vfsPath);
+    }
+    if (mountedPaths.length === 0) return;
+    pushEvent({ type: SDL_EVENT_DROP_BEGIN, windowId: winId, x: mouseX, y: mouseY });
+    for (const p of mountedPaths) {
+      pushEvent({ type: SDL_EVENT_DROP_FILE, windowId: winId, x: mouseX, y: mouseY, text: p });
+    }
+    pushEvent({ type: SDL_EVENT_DROP_COMPLETE, windowId: winId, x: mouseX, y: mouseY });
+    host.onLog?.('info', `[Drop] ${mountedPaths.length} 件のファイルを Minecraft へドロップしました: ${mountedPaths.join(', ')}`);
+  }
+
+  let currentCursorCss = 'default';
+  let cursorVisible = true;
+  let lastAppliedCursor = '';
+  function applyCursorStyle(): void {
+    const effective = cursorVisible ? currentCursorCss : 'none';
+    if (effective === lastAppliedCursor) return;
+    lastAppliedCursor = effective;
+    if (host.inputBridge?.setCursor) {
+      host.inputBridge.setCursor(effective);
+    } else if (isDomCanvas(host.canvas)) {
+      host.canvas.style.cursor = effective;
+    }
+  }
+
+  // Live CheerpJ /files/.minecraft VFS bridge queue (drained by MineWebVfsHelper on SDL poll/pump)
+  interface PendingVfsOp {
+    id: number;
+    opCode: number;
+    path: string;
+    bytes?: Int8Array;
+    resolve: (res: { text: string; data: Uint8Array | null }) => void;
+    reject: (err: Error) => void;
+  }
+  const pendingVfsQueue: PendingVfsOp[] = [];
+  const inflightVfsOps = new Map<number, PendingVfsOp>();
+  let nextVfsOpId = 1;
+  let activeVfsPath = '';
+  let activeVfsWriteBytes: Int8Array | null = null;
+
+  function enqueueVfsOp(
+    opCode: number,
+    path: string,
+    data?: Uint8Array,
+  ): Promise<{ text: string; data: Uint8Array | null }> {
+    return new Promise((resolve, reject) => {
+      const id = nextVfsOpId++;
+      const signed = data
+        ? new Int8Array(data.buffer, data.byteOffset, data.byteLength)
+        : undefined;
+      pendingVfsQueue.push({ id, opCode, path, bytes: signed, resolve, reject });
+    });
+  }
+
+  const vfsBridge: VfsBridge = {
+    async list(path: string): Promise<VfsListResult> {
+      const res = await enqueueVfsOp(1, path);
+      const lines = res.text.split('\n');
+      const resolvedPath = (lines[0] || '/files/.minecraft').trim();
+      const entries: VfsEntry[] = [];
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        const parts = line.split('\t');
+        if (parts.length < 4) continue;
+        entries.push({
+          isDir: parts[0] === 'D',
+          name: parts[1],
+          size: Number(parts[2]) || 0,
+          mtime: Number(parts[3]) || 0,
+        });
+      }
+      return { path: resolvedPath, entries };
+    },
+    async read(path: string): Promise<{ name: string; data: Uint8Array }> {
+      const res = await enqueueVfsOp(2, path);
+      return { name: res.text || 'download', data: res.data ?? new Uint8Array(0) };
+    },
+    async write(path: string, data: Uint8Array): Promise<void> {
+      await enqueueVfsOp(3, path, data);
+    },
+    async delete(path: string): Promise<void> {
+      await enqueueVfsOp(4, path);
+    },
+    async mkdir(path: string): Promise<void> {
+      await enqueueVfsOp(5, path);
+    },
+  };
+  host.onVfsBridgeReady?.(vfsBridge);
 
   const onKeyDown = (e: KeyboardEvent): void => {
     if (!pointerLocked && isEditableTarget(e.target)) return;
@@ -1140,6 +1284,42 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     }
   };
 
+  let domDragDepth = 0;
+  const setDomDragActive = (active: boolean): void => {
+    if (isDomCanvas(host.canvas)) {
+      host.canvas.parentElement?.classList.toggle('is-drag-over', active);
+    }
+  };
+  const onDomDragEnter = (e: DragEvent): void => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    domDragDepth++;
+    setDomDragActive(true);
+  };
+  const onDomDragOver = (e: DragEvent): void => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    setDomDragActive(true);
+  };
+  const onDomDragLeave = (): void => {
+    domDragDepth = Math.max(0, domDragDepth - 1);
+    if (domDragDepth === 0) setDomDragActive(false);
+  };
+  const onDomDrop = (e: DragEvent): void => {
+    const fileList = e.dataTransfer?.files;
+    if (!fileList || fileList.length === 0) return;
+    e.preventDefault();
+    domDragDepth = 0;
+    setDomDragActive(false);
+    void Promise.all(
+      Array.from(fileList).map(async (f) => ({
+        name: f.name || 'dropped-file',
+        data: await f.arrayBuffer(),
+      })),
+    ).then((payload) => enqueueDroppedFiles(payload));
+  };
+
   function installListeners(): void {
     if (listenersInstalled) return;
     if (host.inputBridge) {
@@ -1170,6 +1350,10 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     canvas.addEventListener('mouseenter', onCanvasMouseEnter);
     canvas.addEventListener('mouseleave', onCanvasMouseLeave);
     canvas.addEventListener('focus', onFocusGained);
+    canvas.addEventListener('dragenter', onDomDragEnter);
+    canvas.addEventListener('dragover', onDomDragOver);
+    canvas.addEventListener('dragleave', onDomDragLeave);
+    canvas.addEventListener('drop', onDomDrop);
 
     document.addEventListener('pointerlockchange', onPointerLockChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -1223,6 +1407,11 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     canvas.removeEventListener('mouseenter', onCanvasMouseEnter);
     canvas.removeEventListener('mouseleave', onCanvasMouseLeave);
     canvas.removeEventListener('focus', onFocusGained);
+    canvas.removeEventListener('dragenter', onDomDragEnter);
+    canvas.removeEventListener('dragover', onDomDragOver);
+    canvas.removeEventListener('dragleave', onDomDragLeave);
+    canvas.removeEventListener('drop', onDomDrop);
+    setDomDragActive(false);
 
     document.removeEventListener('pointerlockchange', onPointerLockChange);
     document.removeEventListener('fullscreenchange', onFullscreenChange);
@@ -1917,10 +2106,82 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
 
     Java_org_lwjgl_sdl_SdlBridge_openURL(_lib: unknown, url: string | null): boolean {
       if (!url) return false;
-      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      if (host.inputBridge?.openUrl) {
+        host.inputBridge.openUrl(url);
+        return true;
+      }
+      if (/^file:/i.test(url)) {
+        let p = '/files/.minecraft';
+        try {
+          p = decodeURIComponent(new URL(url).pathname || p);
+        } catch {
+          p = url.replace(/^file:\/+/i, '/');
+        }
+        host.onOpenFileManager?.(p);
+        return true;
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function' && /^https?:\/\//i.test(url)) {
         window.open(url, '_blank', 'noopener,noreferrer');
       }
       return true;
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_setCursor(_lib: unknown, systemCursorId: number): void {
+      const idx = systemCursorId | 0;
+      currentCursorCss =
+        idx >= 0 && idx < SDL_SYSTEM_CURSOR_TO_CSS.length
+          ? SDL_SYSTEM_CURSOR_TO_CSS[idx]
+          : 'default';
+      applyCursorStyle();
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_setCursorVisible(_lib: unknown, visible: boolean | number): void {
+      cursorVisible = Boolean(visible);
+      applyCursorStyle();
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_pollVfsRequest(
+      _lib: unknown,
+      outMeta: Int32Array | null,
+    ): boolean {
+      if (pendingVfsQueue.length === 0) return false;
+      const op = pendingVfsQueue.shift()!;
+      inflightVfsOps.set(op.id, op);
+      activeVfsPath = op.path;
+      activeVfsWriteBytes = op.bytes ?? null;
+      if (outMeta && outMeta.length >= 2) {
+        outMeta[0] = op.id;
+        outMeta[1] = op.opCode;
+      }
+      return true;
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_getVfsRequestPath(_lib: unknown): string {
+      return activeVfsPath;
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_takeVfsRequestBytes(_lib: unknown): Int8Array | null {
+      const b = activeVfsWriteBytes;
+      activeVfsWriteBytes = null;
+      return b;
+    },
+
+    Java_org_lwjgl_sdl_SdlBridge_completeVfsRequest(
+      _lib: unknown,
+      id: number,
+      ok: boolean | number,
+      text: string | null,
+      data: Int8Array | null,
+    ): void {
+      const op = inflightVfsOps.get(id | 0);
+      if (!op) return;
+      inflightVfsOps.delete(id | 0);
+      if (Boolean(ok)) {
+        const u8 = data ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice() : null;
+        op.resolve({ text: text ?? '', data: u8 });
+      } else {
+        op.reject(new Error(text || 'VFS operation failed'));
+      }
     },
 
     Java_org_lwjgl_sdl_SdlBridge_narratorAvailable(_lib: unknown): boolean {

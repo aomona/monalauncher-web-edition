@@ -97,7 +97,30 @@ export type WorkerInputEvent =
   | { kind: 'fullscreen'; active: boolean }
   | { kind: 'visibility'; visible: boolean }
   | { kind: 'metrics'; metrics: CanvasMetrics }
-  | { kind: 'clipboard'; text: string };
+  | { kind: 'clipboard'; text: string }
+  | { kind: 'dropFiles'; files: { name: string; data: ArrayBuffer }[] };
+
+export type VfsOp = 'list' | 'read' | 'write' | 'delete' | 'mkdir';
+
+export interface VfsEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export interface VfsListResult {
+  path: string;
+  entries: VfsEntry[];
+}
+
+export interface VfsBridge {
+  list(path: string): Promise<VfsListResult>;
+  read(path: string): Promise<{ name: string; data: Uint8Array }>;
+  write(path: string, data: Uint8Array): Promise<void>;
+  delete(path: string): Promise<void>;
+  mkdir(path: string): Promise<void>;
+}
 
 export interface WorkerInputBridge {
   getMetrics(): CanvasMetrics;
@@ -109,6 +132,8 @@ export interface WorkerInputBridge {
   setCanvasBufferSize(width: number, height: number): void;
   narratorSay(text: string, interrupt: boolean, volume: number): void;
   narratorClear(): void;
+  setCursor?(cursor: string): void;
+  openUrl?(url: string): void;
 }
 
 export type WorkerAudioCommand =
@@ -165,6 +190,9 @@ export interface MineWebCanvasHost {
   onPointerLockChange?: (locked: boolean) => void;
   onFrameSwapped?: () => void;
   onDiagnostics?: (diag: Partial<WorkerDiagnostics>) => void;
+  mountVfsFile?: (fullPath: string, data: Uint8Array) => void;
+  onOpenFileManager?: (path: string) => void;
+  onVfsBridgeReady?: (bridge: VfsBridge) => void;
 }
 
 /**

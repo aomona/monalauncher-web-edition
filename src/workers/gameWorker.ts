@@ -7,6 +7,7 @@ import { installConsoleLogCapture, runMinecraftRuntime } from '../launcher/boot'
 import { ensureStorageReady } from '../mojang/cache';
 import type {
   CanvasMetrics,
+  VfsBridge,
   WorkerAudioBridge,
   WorkerDiagnostics,
   WorkerInputBridge,
@@ -24,6 +25,7 @@ import {
 } from './protocol';
 
 let launched = false;
+let activeVfsBridge: VfsBridge | null = null;
 let currentMetrics: CanvasMetrics = {
   rectWidth: 854,
   rectHeight: 480,
@@ -207,6 +209,8 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       },
       narratorSay: (text, interrupt, volume) => postToMain({ type: 'narratorSay', text, interrupt, volume }),
       narratorClear: () => postToMain({ type: 'narratorClear' }),
+      setCursor: (cursor) => postToMain({ type: 'setCursor', cursor }),
+      openUrl: (url) => postToMain({ type: 'openUrl', url }),
     };
 
     const sabView = config.audioStateSab ? new Int32Array(config.audioStateSab) : null;
@@ -257,6 +261,9 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
           }
         },
         onDiagnostics: (diag) => emitDiagnostics(diag),
+        onVfsBridgeReady: (bridge) => {
+          activeVfsBridge = bridge;
+        },
       },
     });
 
@@ -299,6 +306,43 @@ globalThis.addEventListener('message', (ev: Event) => {
         body: msg.body ?? new Uint8Array(0),
       }),
     );
+  } else if (msg.type === 'vfsReq') {
+    const bridge = activeVfsBridge;
+    if (!bridge) {
+      postToMain({ type: 'vfsRes', id: msg.id, ok: false, error: 'JVM VFS is not ready yet' });
+      return;
+    }
+    void (async () => {
+      try {
+        if (msg.op === 'list') {
+          const res = await bridge.list(msg.path);
+          postToMain({ type: 'vfsRes', id: msg.id, ok: true, path: res.path, entries: res.entries });
+        } else if (msg.op === 'read') {
+          const res = await bridge.read(msg.path);
+          const copy = res.data.slice();
+          postToMain(
+            { type: 'vfsRes', id: msg.id, ok: true, name: res.name, data: copy },
+            copy.byteLength > 0 ? [copy.buffer] : undefined,
+          );
+        } else if (msg.op === 'write') {
+          await bridge.write(msg.path, msg.data ?? new Uint8Array(0));
+          postToMain({ type: 'vfsRes', id: msg.id, ok: true });
+        } else if (msg.op === 'delete') {
+          await bridge.delete(msg.path);
+          postToMain({ type: 'vfsRes', id: msg.id, ok: true });
+        } else if (msg.op === 'mkdir') {
+          await bridge.mkdir(msg.path);
+          postToMain({ type: 'vfsRes', id: msg.id, ok: true });
+        }
+      } catch (err) {
+        postToMain({
+          type: 'vfsRes',
+          id: msg.id,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
   } else if (msg.type === 'launch' && !launched) {
     launched = true;
     void startRuntimeInWorker(msg.config);

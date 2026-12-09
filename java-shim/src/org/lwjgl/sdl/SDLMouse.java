@@ -44,9 +44,13 @@ public final class SDLMouse {
         if (y != null) y.put(y.position(), position[1]);
         return buttons;
     }
-    public static boolean SDL_HideCursor() { return true; }
-    public static boolean SDL_ShowCursor() { return true; }
-    public static boolean SDL_SetCursor(long cursor) { return true; }
+    public static boolean SDL_HideCursor() { SdlBridge.setCursorVisible(false); return true; }
+    public static boolean SDL_ShowCursor() { SdlBridge.setCursorVisible(true); return true; }
+    public static boolean SDL_SetCursor(long cursor) {
+        int id = cursor > 0 ? (int) (cursor - 1L) : SDL_SYSTEM_CURSOR_DEFAULT;
+        SdlBridge.setCursor(id);
+        return true;
+    }
     public static boolean SDL_SetWindowRelativeMouseMode(long window, boolean enabled) {
         return SdlBridge.setWindowRelativeMouseMode(window, enabled);
     }
