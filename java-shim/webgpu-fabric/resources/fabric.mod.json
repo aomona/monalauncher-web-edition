@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "mineweb_webgpu",
+  "version": "1.0.0",
+  "name": "MineWeb WebGPU Backend",
+  "environment": "client",
+  "mixins": [
+    "mineweb_webgpu.mixins.json"
+  ]
+}

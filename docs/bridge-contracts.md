@@ -1,0 +1,257 @@
+# Native Bridge Contracts (Java LWJGL Web Shim <-> TypeScript CheerpJ 5.0 Natives)
+
+All native methods MUST live in dedicated non-overloaded `*Bridge` classes (`WebGLBridge`, `ShadercBridge`, `SpvcBridge`, `SdlBridge`, `StbBridge`, `FreeTypeBridge`, `OpenALBridge`) so JNI names never require `__signature` suffixes.
+All JS native functions MUST follow `docs/cheerpj5-abi.md`:
+- Incoming `long` arrives as `bigint` (or `number`): convert via `asLongNumber(x)`.
+- **NEVER return `bigint` from JS for Java `long`! Always return JS `number` (`<= Number.MAX_SAFE_INTEGER`)!**
+- Incoming `byte[]` arrives as `Int8Array`; incoming `int[]` arrives as `Int32Array`; incoming `float[]` arrives as `Float32Array`.
+
+## 1. `org.lwjgl.system.MemoryArena`
+- Slab size: `SLAB_SHIFT = 26`, `OFFSET_MASK = 0x3FFFFFFL` (supports allocations up to 64 MB per slab). Lazily allocate `Math.max(4 * 1024 * 1024, alignedSize)` bytes per slab to keep baseline RAM low!
+- `addr = ((long) slabId << 26) | (long) offset`, `slabId >= 1`, `addr > 0` (always `< 2^52`).
+- `MemoryArena.slab(long addr)` -> `byte[]` (the slab backing `addr`), `MemoryArena.offset(long addr)` -> `int`.
+- `MemoryArena.allocAndCopy(byte[] src)` -> allocates in arena, copies `src`, returns `long addr`.
+
+## 2. `org.lwjgl.opengl.WebGLBridge`
+Zero-copy GL33C bridge (all synchronous JS functions):
+- `void glActiveTexture(int texture)`
+- `void glAttachShader(int program, int shader)`
+- `void glBindAttribLocation(int program, int index, String name)`
+- `void glBindBuffer(int target, int buffer)`
+- `void glBindBufferRange(int target, int index, int buffer, long offset, long size)`
+- `void glBindFramebuffer(int target, int framebuffer)`
+- `void glBindSampler(int unit, int sampler)`
+- `void glBindTexture(int target, int texture)`
+- `void glBindVertexArray(int array)`
+- `void glBlendEquationSeparate(int modeRGB, int modeAlpha)`
+- `void glBlendFuncSeparate(int sfactorRGB, int dfactorRGB, int sfactorAlpha, int dfactorAlpha)`
+- `void glBlitFramebuffer(int srcX0, int srcY0, int srcX1, int srcY1, int dstX0, int dstY0, int dstX1, int dstY1, int mask, int filter)`
+- `void glBufferDataAlloc(int target, long size, int usage)`
+- `void glBufferDataBytes(int target, byte[] slab, int offset, int length, int usage)`
+- `void glBufferSubDataBytes(int target, long dstOffset, byte[] slab, int srcOffset, int length)`
+- `void glClear(int mask)`
+- `void glClearBufferfv(int buffer, int drawbuffer, float[] value)`
+- `void glClearColor(float r, float g, float b, float a)`
+- `void glClearDepth(double depth)`
+- `int glClientWaitSync(long sync, int flags, long timeout)`
+- `void glColorMaski(int buf, boolean r, boolean g, boolean b, boolean a)`
+- `void glCompileShader(int shader)`
+- `void glCopyBufferSubData(int readTarget, int writeTarget, long readOffset, long writeOffset, long size)`
+- `int glCreateProgram()`
+- `int glCreateShader(int type)`
+- `void glDeleteBuffers(int buffer)`
+- `void glDeleteFramebuffers(int framebuffer)`
+- `void glDeleteProgram(int program)`
+- `void glDeleteQueries(int[] ids)`
+- `void glDeleteSamplers(int sampler)`
+- `void glDeleteShader(int shader)`
+- `void glDeleteSync(long sync)`
+- `void glDeleteTextures(int texture)`
+- `void glDeleteVertexArrays(int array)`
+- `void glDepthFunc(int func)`
+- `void glDepthMask(boolean flag)`
+- `void glDisable(int cap)`
+- `void glDisablei(int cap, int index)`
+- `void glDrawArrays(int mode, int first, int count)`
+- `void glDrawArraysInstanced(int mode, int first, int count, int instancecount)`
+- `void glDrawBuffer(int buf)`
+- `void glDrawBuffers(int[] bufs)`
+- `void glDrawElements(int mode, int count, int type, long indices)`
+- `void glDrawElementsInstancedBaseVertex(int mode, int count, int type, long indices, int instancecount, int basevertex)`
+- `void glEnable(int cap)`
+- `void glEnableVertexAttribArray(int index)`
+- `void glEnablei(int cap, int index)`
+- `long glFenceSync(int condition, int flags)`
+- `void glFinish()`
+- `void glFramebufferTexture2D(int target, int attachment, int textarget, int texture, int level)`
+- `int glGenBuffers()`
+- `int glGenFramebuffers()`
+- `void glGenQueries(int[] ids)`
+- `int glGenSamplers()`
+- `int glGenTextures()`
+- `int glGenVertexArrays()`
+- `int glGetError()`
+- `float glGetFloat(int pname)`
+- `int glGetInteger(int pname)`
+- `long glGetInteger64(int pname)`
+- `String glGetProgramInfoLog(int program, int maxLength)`
+- `int glGetProgrami(int program, int pname)`
+- `int glGetQueryObjecti(int id, int pname)`
+- `long glGetQueryObjectui64(int id, int pname)`
+- `String glGetShaderInfoLog(int shader, int maxLength)`
+- `int glGetShaderi(int shader, int pname)`
+- `String glGetString(int name)`
+- `int glGetTexLevelParameteri(int target, int level, int pname)`
+- `int glGetUniformBlockIndex(int program, String uniformBlockName)`
+- `int glGetUniformLocation(int program, String name)`
+- `void glLinkProgram(int program)`
+- `void glLogicOp(int opcode)`
+- `void glMapBufferInit(int target, long offset, long length, int access, byte[] slab, int slabOffset)` (reads buffer into slab when GL_MAP_READ_BIT is set)
+- `void glMapBufferCommit(int target, long dstOffset, byte[] slab, int slabOffset, int length)` (uploads slab range to WebGL buffer via bufferSubData)
+- `void glPixelStorei(int pname, int param)`
+- `void glPolygonMode(int face, int mode)`
+- `void glPolygonOffset(float factor, float units)`
+- `void glQueryCounter(int id, int target)`
+- `void glReadBuffer(int mode)`
+- `void glReadPixelsBytes(int x, int y, int width, int height, int format, int type, byte[] slab, int slabOffset)`
+- `void glSamplerParameterf(int sampler, int pname, float param)`
+- `void glSamplerParameteri(int sampler, int pname, int param)`
+- `void glScissor(int x, int y, int width, int height)`
+- `void glShaderSourceString(int shader, String source)`
+- `void glTexBuffer(int target, int internalformat, int buffer)`
+- `void glTexImage2DBytes(int target, int level, int internalformat, int width, int height, int border, int format, int type, byte[] slab, int slabOffset, int length)` (`slab == null` -> null pixels)
+- `void glTexParameteri(int target, int pname, int param)`
+- `void glTexSubImage2DBytes(int target, int level, int xoffset, int yoffset, int width, int height, int format, int type, byte[] slab, int slabOffset, int length)`
+- `void glUniform1i(int location, int v0)`
+- `void glUniformBlockBinding(int program, int uniformBlockIndex, int uniformBlockBinding)`
+- `void glUseProgram(int program)`
+- `void glVertexAttribDivisor(int index, int divisor)`
+- `void glVertexAttribIPointer(int index, int size, int type, int stride, long pointer)`
+- `void glVertexAttribPointer(int index, int size, int type, boolean normalized, int stride, long pointer)`
+- `void glViewport(int x, int y, int width, int height)`
+- `void glMultiDrawArrays(int mode, int[] firsts, int[] counts, int drawcount)`
+- `void glMultiDrawElementsBaseVertex(int mode, int[] counts, int type, long[] indices, int drawcount, int[] basevertices)`
+- `boolean hasAnisotropicFilter()`
+
+## 3. `org.lwjgl.util.shaderc.ShadercBridge` & `org.lwjgl.util.spvc.SpvcBridge`
+### Binary IR word layout (`ShadercBridge.getIrBytes`):
+- Word 0: magic `0x4D575350` (`'MWSP'`)
+- Word 1: `headerWords` (total ints before JSON payload, >= 2)
+- Words `2 .. headerWords - 1`: mutable 32-bit int slots (little-endian `DataView(buf, offset, len)` with `littleEndian = true` matching `ByteBuffer.order(ByteOrder.nativeOrder()).asIntBuffer()`) for `DescriptorSet`, `Binding`, `Location` decorations of reflected resources; `spvc_compiler_get_binary_offset_for_decoration` returns the exact `int` word index `>= 2` inside this header so `PipelineBuilder` can call `spv.asIntBuffer().put(wordOffset, val)`!
+- Remaining bytes (`word[headerWords]..`): UTF-8 JSON containing `{ stage, entryPoint, resources: [...], preprocessedSource }`.
+- `Spvc.spvc_compiler_get_type_handle(long compiler, int typeId)` encodes `typeHandle = (compiler << 16) | (typeId & 0xFFFFL)` in Java (fits in 53 bits), and `Spvc.spvc_type_get_*(long typeHandle)` unpacks `compiler = typeHandle >>> 16` and `typeId = (int)(typeHandle & 0xFFFFL)` before calling `SpvcBridge.getType*(compiler, typeId)`.
+
+### `ShadercBridge` methods:
+- `long compileToIr(String source, int stage, String filename, String entryPoint, String macroPairsJoined)` (`macroPairsJoined` = `\0`-delimited `NAME=VALUE` or `NAME` entries)
+- `int getStatus(long res)`
+- `String getErrorMessage(long res)`
+- `byte[] getIrBytes(long res)`
+- `void releaseResult(long res)`
+
+### `SpvcBridge` methods:
+- `long contextCreate()`
+- `void contextDestroy(long ctx)`
+- `long parseAndCreateCompiler(long ctx, byte[] slab, int offset, int byteLength)` (returns compiler handle; `0` on parse error)
+- `int getLastErrorCode(long ctx)`
+- `int getResourceCount(long compiler, int resType)`
+- `int getResourceId(long compiler, int resType, int index)`
+- `int getResourceBaseTypeId(long compiler, int resType, int index)`
+- `int getResourceTypeId(long compiler, int resType, int index)`
+- `String getResourceName(long compiler, int resType, int index)`
+- `int getDecoration(long compiler, int id, int decoration)`
+- `int getBinaryOffsetForDecoration(long compiler, int id, int decoration)` (returns `-1` if unavailable, else word index)
+- `int getTypeBaseType(long compiler, int typeId)`
+- `int getTypeVectorSize(long compiler, int typeId)`
+- `int getTypeNumArrayDims(long compiler, int typeId)`
+- `int getTypeArrayDim(long compiler, int typeId, int dimIdx)`
+- `int getTypeImageDim(long compiler, int typeId)`
+- `int getDeclaredStructSize(long compiler, int baseTypeId)`
+- `String getName(long compiler, int id)`
+- `void setName(long compiler, int id, String name)`
+- `void optionsSetBool(long compiler, int option, boolean value)`
+- `void optionsSetUint(long compiler, int option, int value)`
+- `void setEntryPoint(long compiler, String entryPoint, int executionModel)`
+- `String compileToGlsl(long compiler)`
+
+## 4. `org.lwjgl.sdl.SdlBridge`
+- `boolean init(int flags)`
+- `void quit()`
+- `String getPlatform()`
+- `String getCurrentVideoDriver()`
+- `long createWindow(String title, int w, int h, long flags)`
+- `void destroyWindow(long win)`
+- `long glCreateContext(long win)`
+- `boolean glDestroyContext(long ctx)`
+- `boolean glMakeCurrent(long win, long ctx)`
+- `boolean glLoadLibrary(String path)`
+- `long glGetProcAddress(String name)` (returns `1L` for `"glGetError"`)
+- `boolean glSetAttribute(int attr, int val)`
+- `int glGetAttribute(int attr)`
+- `boolean glSetSwapInterval(int interval)`
+- `boolean glSwapWindow(long win)` (**async**)
+- `long getTicksNS()`
+- `void setWindowTitle(long win, String title)`
+- `void setWindowSize(long win, int w, int h)`
+- `void setWindowMinimumSize(long win, int w, int h)`
+- `void setWindowMaximumSize(long win, int w, int h)`
+- `void setWindowPosition(long win, int x, int y)`
+- `void setWindowBordered(long win, boolean bordered)`
+- `void setWindowFullscreen(long win, boolean fs)`
+- `void setWindowMouseGrab(long win, boolean grab)`
+- `void getWindowSizeInPixels(long win, int[] outWH)`
+- `void getWindowPosition(long win, int[] outXY)`
+- `float getWindowPixelDensity(long win)`
+- `long getWindowFlags(long win)`
+- `int getPrimaryDisplay()`
+- `int[] getDisplays()`
+- `void getDisplayBounds(int displayId, int[] outXYWH)`
+- `void getDesktopDisplayMode(int displayId, int[] outWHFmt, float[] outRefresh)`
+- `String getDisplayName(int displayId)`
+- `boolean setWindowRelativeMouseMode(long win, boolean enabled)`
+- `void warpMouseInWindow(long win, float x, float y)`
+- `int getMouseState(float[] outXY)`
+- `boolean pollEvent(int[] outInts, float[] outFloats)`
+  - `outInts`: `[type, windowId, scancode, keycode, mod, repeat(0/1), button, clicks, data1, data2, start, length, displayId]` (len 13)
+  - `outFloats`: `[x, y, xrel, yrel, wheelX, wheelY]` (len 6)
+- `String getLastEventText()` (returns the UTF-8 text/drop path associated with the last `pollEvent` call when applicable, or `null`)
+- `void pumpEvents()`
+- `void flushEvents(int minType, int maxType)`
+- `byte[] getKeyboardState()`
+- `short getModState()`
+- `int getKeyFromScancode(int scancode, int modstate, boolean keyEvent)`
+- `String getKeyName(int key)`
+- `void startTextInput(long win)`
+- `void stopTextInput(long win)`
+- `void clearComposition(long win)`
+- `String getClipboardText()`
+- `boolean setClipboardText(String text)`
+- `boolean openURL(String url)`
+- `String getError()`
+
+## 5. `org.lwjgl.stb.StbBridge`
+- `byte[] loadFromMemory(byte[] slab, int offset, int len, int[] outXYComp, int desiredComp)`
+- `String getFailureReason()`
+- `byte[] resizeLinear(byte[] srcSlab, int srcOff, int srcW, int srcH, int srcStride, int dstW, int dstH, int dstStride, int numChannels)`
+- `byte[] encodePng(byte[] slab, int offset, int w, int h, int comp, int strideBytes)`
+
+## 6. `org.lwjgl.util.freetype.FreeTypeBridge`
+- `long initFreeType()`
+- `int doneLibrary(long lib)`
+- `long newMemoryFace(long lib, byte[] slab, int offset, int len, long faceIndex)`
+- `int doneFace(long face)`
+- `int selectCharmap(long face, int encoding)`
+- `int setPixelSizes(long face, int w, int h)`
+- `String getFontFormat(long face)`
+- `long getFirstChar(long face, int[] outGlyphIndex)`
+- `long getNextChar(long face, long charCode, int[] outGlyphIndex)`
+- `int loadGlyph(long face, int glyphIndex, int loadFlags, int[] outMetrics)` (`outMetrics`: `[width, rows, left, top, advanceX26_6]`)
+- `byte[] getLastGlyphBitmap()`
+
+## 7. `org.lwjgl.openal.OpenALBridge`
+- `long alcOpenDevice(String devName)`
+- `boolean alcCloseDevice(long dev)`
+- `long alcCreateContext(long dev, int[] attrs)`
+- `boolean alcMakeContextCurrent(long ctx)`
+- `void alcDestroyContext(long ctx)`
+- `int alcGetError(long dev)`
+- `String alcGetString(long dev, int param)`
+- `int alcGetInteger(long dev, int param)`
+- `boolean alcIsExtensionPresent(long dev, String ext)`
+- `void alGenBuffers(int[] out)`
+- `void alDeleteBuffers(int[] bufs)`
+- `void alBufferData(int buf, int format, byte[] slab, int offset, int size, int freq)`
+- `void alGenSources(int[] out)`
+- `void alDeleteSources(int[] srcs)`
+- `void alSourcei(int src, int param, int val)`
+- `void alSourcef(int src, int param, float val)`
+- `void alSourcefv(int src, int param, float[] vals)`
+- `void alSourcePlay(int src)`
+- `void alSourcePause(int src)`
+- `void alSourceStop(int src)`
+- `int alGetSourcei(int src, int param)`
+- `void alSourceQueueBuffers(int src, int[] bufs)`
+- `void alSourceUnqueueBuffers(int src, int[] bufs)`
+- `void alListener3f(int param, float x, float y, float z)`
+- `void alListenerfv(int param, float[] vals)`
+- `int alGetError()`
+- `void alEnable(int cap)`

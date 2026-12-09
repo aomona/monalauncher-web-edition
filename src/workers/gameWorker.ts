@@ -1,0 +1,304 @@
+import {
+  buildExtensionFetchResponse,
+  normalizeBodyBytes,
+  normalizeHeadersRecord,
+} from '../extension/bridge';
+import { installConsoleLogCapture, runMinecraftRuntime } from '../launcher/boot';
+import { ensureStorageReady } from '../mojang/cache';
+import type {
+  CanvasMetrics,
+  WorkerAudioBridge,
+  WorkerDiagnostics,
+  WorkerInputBridge,
+  WorkerInputEvent,
+} from '../natives/contracts';
+import { isOpfsKnownReady } from '../storage/opfs';
+import { terminateNetWorker } from '../natives/net';
+import { createComputePool, type ComputePool } from './computePool';
+import {
+  AUDIO_SAB_SLOTS,
+  AUDIO_SAB_STRIDE,
+  type MainToWorkerMessage,
+  type WorkerLaunchConfig,
+  type WorkerToMainMessage,
+} from './protocol';
+
+let launched = false;
+let currentMetrics: CanvasMetrics = {
+  rectWidth: 854,
+  rectHeight: 480,
+  rectLeft: 0,
+  rectTop: 0,
+  bufferWidth: 854,
+  bufferHeight: 480,
+  dpr: 1,
+  screenWidth: 1280,
+  screenHeight: 720,
+  pointerLocked: false,
+  fullscreen: false,
+  visible: true,
+};
+
+const inputListeners = new Set<(ev: WorkerInputEvent) => void>();
+const pendingExtFetches = new Map<
+  number,
+  { method: string; resolve: (res: Response) => void; reject: (err: Error) => void; cleanupAbort?: () => void }
+>();
+let nextExtFetchId = 1;
+
+function workerExtensionFetch(url: string | URL, init?: RequestInit): Promise<Response> {
+  const signal = init?.signal ?? undefined;
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('通信がキャンセルされました / Aborted', 'AbortError'));
+  }
+
+  const targetUrl = typeof url === 'string' ? url : url.toString();
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers = normalizeHeadersRecord(init?.headers);
+  const rawBody = normalizeBodyBytes(init?.body);
+  // Copy into standalone buffer before Transferable postMessage so caller views aren't detached
+  const body = rawBody ? rawBody.slice() : null;
+  const id = nextExtFetchId++;
+
+  return new Promise<Response>((resolve, reject) => {
+    let cleanupAbort: (() => void) | undefined;
+    if (signal) {
+      const onAbort = (): void => {
+        if (pendingExtFetches.delete(id)) {
+          reject(new DOMException('通信がキャンセルされました / Aborted', 'AbortError'));
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+    }
+
+    pendingExtFetches.set(id, { method, resolve, reject, cleanupAbort });
+    postToMain(
+      {
+        type: 'extFetch',
+        id,
+        url: targetUrl,
+        method,
+        headers,
+        body,
+      },
+      body && body.byteLength > 0 ? [body.buffer] : undefined,
+    );
+  });
+}
+
+function postToMain(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
+  const g = globalThis as unknown as {
+    postMessage: (data: unknown, transfer?: Transferable[]) => void;
+  };
+  if (transfer && transfer.length > 0) {
+    g.postMessage(msg, transfer);
+  } else {
+    g.postMessage(msg);
+  }
+}
+
+function handleInputMessage(event: WorkerInputEvent): void {
+  switch (event.kind) {
+    case 'metrics':
+      currentMetrics = event.metrics;
+      break;
+    case 'mousemove':
+    case 'mousebutton':
+    case 'wheel':
+      if (
+        typeof event.rectWidth === 'number' &&
+        typeof event.rectHeight === 'number' &&
+        event.rectWidth > 0 &&
+        event.rectHeight > 0
+      ) {
+        currentMetrics.rectLeft = event.rectLeft ?? currentMetrics.rectLeft;
+        currentMetrics.rectTop = event.rectTop ?? currentMetrics.rectTop;
+        currentMetrics.rectWidth = event.rectWidth;
+        currentMetrics.rectHeight = event.rectHeight;
+      }
+      break;
+    case 'pointerlock':
+      currentMetrics.pointerLocked = event.locked;
+      break;
+    case 'fullscreen':
+      currentMetrics.fullscreen = event.active;
+      break;
+    case 'visibility':
+      currentMetrics.visible = event.visible;
+      (globalThis as unknown as { __mwPageHidden?: boolean }).__mwPageHidden = !event.visible;
+      break;
+  }
+  for (const listener of inputListeners) {
+    listener(event);
+  }
+}
+
+async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
+  currentMetrics = config.initialMetrics;
+  const g = globalThis as unknown as {
+    __mwPageSearch?: string;
+    __mwPageOrigin?: string;
+    __mwDevicePixelRatio?: number;
+    __mwPageHidden?: boolean;
+    __mwExtensionFetch?: (url: string | URL, init?: RequestInit) => Promise<Response>;
+    __mwWebGpuErrors?: number;
+    __mwWebGpuErrorLogs?: string[];
+  };
+  g.__mwPageSearch = config.pageUrlSearch;
+  g.__mwPageOrigin = config.pageOrigin;
+  g.__mwDevicePixelRatio = config.devicePixelRatio;
+  g.__mwPageHidden = !config.initialMetrics.visible;
+  g.__mwExtensionFetch = workerExtensionFetch;
+
+  let computePool: ComputePool | undefined;
+  let diagTimer: ReturnType<typeof setInterval> | null = null;
+
+  const detachConsole = installConsoleLogCapture((entry) => {
+    postToMain({ type: 'log', entry });
+  });
+
+  const emitDiagnostics = (partial?: Partial<WorkerDiagnostics>): void => {
+    const poolStats = computePool?.getStats();
+    const gDiag = g as unknown as {
+      __mwRenderWorkerActive?: boolean;
+      __mwNetWorkerActive?: boolean;
+    };
+    const diag: Partial<WorkerDiagnostics> = {
+      webGpuErrors: g.__mwWebGpuErrors ?? 0,
+      webGpuErrorLogs: g.__mwWebGpuErrorLogs ? [...g.__mwWebGpuErrorLogs] : [],
+      opfsEnabled: isOpfsKnownReady(),
+      computeWorkers: poolStats?.workerCount ?? 0,
+      sabReady: poolStats?.sabReady ?? false,
+      imagesDecodedInPool: poolStats?.imagesDecoded ?? 0,
+      shadersTranslatedInPool: poolStats?.shadersTranslated ?? 0,
+      renderWorkerActive: Boolean(gDiag.__mwRenderWorkerActive),
+      netWorkerActive: Boolean(gDiag.__mwNetWorkerActive),
+      ...partial,
+    };
+    postToMain({ type: 'diagnostics', diag });
+  };
+
+  try {
+    await ensureStorageReady().catch(() => 'IndexedDB' as const);
+
+    try {
+      computePool = createComputePool({ workerCount: 2, enableSab: false });
+    } catch {
+      computePool = undefined;
+    }
+
+    const inputBridge: WorkerInputBridge = {
+      getMetrics: () => currentMetrics,
+      subscribe(listener) {
+        inputListeners.add(listener);
+        return () => {
+          inputListeners.delete(listener);
+        };
+      },
+      requestPointerLock: () => postToMain({ type: 'requestPointerLock' }),
+      exitPointerLock: () => postToMain({ type: 'exitPointerLock' }),
+      setFullscreen: (enabled) => postToMain({ type: 'setFullscreen', enabled }),
+      setClipboardText: (text) => postToMain({ type: 'setClipboardText', text }),
+      setCanvasBufferSize(width, height) {
+        currentMetrics.bufferWidth = width;
+        currentMetrics.bufferHeight = height;
+        postToMain({ type: 'setCanvasBufferSize', width, height });
+      },
+    };
+
+    const sabView = config.audioStateSab ? new Int32Array(config.audioStateSab) : null;
+    const audioBridge: WorkerAudioBridge = {
+      send(command, transfer) {
+        postToMain({ type: 'audio', command }, transfer);
+      },
+      readSourceState(sourceId) {
+        if (!sabView) return null;
+        const base = (sourceId & (AUDIO_SAB_SLOTS - 1)) * AUDIO_SAB_STRIDE;
+        if (Atomics.load(sabView, base) !== sourceId) return null;
+        return {
+          state: Atomics.load(sabView, base + 1),
+          processed: Atomics.load(sabView, base + 2),
+        };
+      },
+    };
+
+    emitDiagnostics();
+    diagTimer = globalThis.setInterval(() => emitDiagnostics(), 500);
+    let firstFrameDispatched = false;
+
+    const { exitCode } = await runMinecraftRuntime({
+      bundle: config.bundle,
+      loader: config.loader,
+      graphicsBackend: config.graphicsBackend,
+      fabric: config.fabric,
+      mods: config.mods,
+      auth: config.auth,
+      network: config.network,
+      canvas: config.offscreenCanvas,
+      launchWidth: config.width,
+      launchHeight: config.height,
+      inputBridge,
+      audioBridge,
+      computePool,
+      callbacks: {
+        onStage: (stage, detail) => postToMain({ type: 'stage', stage, detail }),
+        onStats: (stats) => postToMain({ type: 'stats', stats }),
+        onLog: (entry) => postToMain({ type: 'log', entry }),
+        onWindowTitle: (title) => postToMain({ type: 'windowTitle', title }),
+        onPointerLockChange: (locked) => postToMain({ type: 'pointerLockChange', locked }),
+        onFrameSwapped: () => {
+          postToMain({ type: 'frameSwapped' });
+          if (!firstFrameDispatched) {
+            firstFrameDispatched = true;
+            emitDiagnostics();
+          }
+        },
+        onDiagnostics: (diag) => emitDiagnostics(diag),
+      },
+    });
+
+    emitDiagnostics();
+    postToMain({ type: 'exited', exitCode });
+  } catch (err) {
+    emitDiagnostics();
+    const message = err instanceof Error ? err.stack || err.message : String(err);
+    postToMain({ type: 'error', message });
+  } finally {
+    if (diagTimer !== null) {
+      globalThis.clearInterval(diagTimer);
+      diagTimer = null;
+    }
+    detachConsole();
+    terminateNetWorker();
+    computePool?.terminate();
+  }
+}
+
+globalThis.addEventListener('message', (ev: Event) => {
+  const msg = (ev as MessageEvent<MainToWorkerMessage>).data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'input') {
+    handleInputMessage(msg.event);
+  } else if (msg.type === 'extFetchResult') {
+    const pending = pendingExtFetches.get(msg.id);
+    if (!pending) return;
+    pendingExtFetches.delete(msg.id);
+    pending.cleanupAbort?.();
+    if (!msg.ok || typeof msg.status !== 'number') {
+      pending.reject(new Error(msg.error || 'Extension fetch failed'));
+      return;
+    }
+    pending.resolve(
+      buildExtensionFetchResponse(pending.method, {
+        status: msg.status,
+        statusText: msg.statusText ?? '',
+        headers: msg.headers ?? [],
+        body: msg.body ?? new Uint8Array(0),
+      }),
+    );
+  } else if (msg.type === 'launch' && !launched) {
+    launched = true;
+    void startRuntimeInWorker(msg.config);
+  }
+});

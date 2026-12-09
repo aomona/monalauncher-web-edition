@@ -1,0 +1,30 @@
+{
+  "name": "mineweb",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "pnpm run build:ext && pnpm run build:shim && pnpm run build:server-mod && tsc && vite build",
+    "build:web": "pnpm run build",
+    "deploy": "pnpm run deploy:web",
+    "deploy:web": "pnpm run build && node -e \"const fs=require('fs'),os=require('os'),path=require('path'),{execFileSync}=require('child_process');const d=fs.mkdtempSync(path.join(os.tmpdir(),'monalauncher-dist-'));try{fs.cpSync('dist',d,{recursive:true});fs.rmSync(path.join(d,'_headers'),{force:true});execFileSync('npx',['-y','lolipop','deploy','--project','01M96FS9HTTQQXC40K4T7XJEWM','--dir',d],{stdio:'inherit'});}finally{fs.rmSync(d,{recursive:true,force:true});}\"",
+    "preview": "vite preview",
+    "proxy": "node scripts/ws-tcp-proxy.mjs",
+    "build:ext": "node scripts/build-extension.mjs",
+    "build:shim": "node scripts/build-shim.mjs",
+    "build:server-mod": "node scripts/build-server-mod.mjs",
+    "verify:shim": "python3 scripts/verify_shim_signatures.py"
+  },
+  "dependencies": {
+    "fast-png": "^8.0.0",
+    "jpeg-js": "^0.4.4",
+    "opentype.js": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/opentype.js": "^1.3.10",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8"
+  }
+}

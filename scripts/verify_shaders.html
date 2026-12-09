@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MineWeb shader verification</title>
+</head>
+<body>
+  <main>
+    <h1>MineWeb shader verification</h1>
+    <p>Run <code>python3 scripts/dump_shaders_for_test.py --serve</code> and open this page through Vite. You can also select the extracted JSON bundle.</p>
+    <label>Shader bundle <input id="bundle" type="file" accept=".json,application/json"></label>
+    <pre id="status" role="status">Loading shader bundle…</pre>
+  </main>
+  <script type="module">
+    import { createShaderNatives } from '../src/natives/shader.ts';
+
+    const natives = createShaderNatives();
+    const shaderc = (name, ...args) => natives['Java_org_lwjgl_util_shaderc_ShadercBridge_' + name](null, ...args);
+    const spvc = (name, ...args) => natives['Java_org_lwjgl_util_spvc_SpvcBridge_' + name](null, ...args);
+    const status = document.querySelector('#status');
+    const gl = document.createElement('canvas').getContext('webgl2');
+
+    const OIT = ['OIT', 'OIT_WAVELET_RANK=2', 'OIT_COEFF_COUNT=8', 'OIT_COEFF_ATTACHMENT_COUNT=2'];
+    const oitPhases = [
+      ['depth bounds', ['OIT_ALPHA_ONLY', 'OIT_DEPTH_BOUNDS']],
+      ['transmittance', ['OIT_ALPHA_ONLY', 'OIT_TRANSMITTANCE']],
+      ['accumulate', ['OIT_ACCUMULATE']],
+      ['additive accumulate', ['OIT_ACCUMULATE', 'OIT_ADDITIVE']],
+    ];
+
+    function variants({ path, source }) {
+      if (path.endsWith('/oit_composite.fsh') || path.endsWith('/oit_depth_bounds_cull.fsh')) {
+        return [['default (OIT)', OIT]];
+      }
+      if (/\bPORTAL_LAYERS\b/.test(source)) {
+        return [['end portal', ['PORTAL_LAYERS=15']], ['end gateway', ['PORTAL_LAYERS=16']]];
+      }
+      const cases = [['default', []]];
+      if (/\bOIT_ALPHA_ONLY\b/.test(source)) {
+        for (const [name, defines] of oitPhases) cases.push([name, [...OIT, ...defines]]);
+      }
+      const defines = new Map([
+        ['ALPHA_CUTOUT', 'ALPHA_CUTOUT=0.1'],
+        ['GLINT_SPECIAL', 'GLINT_SPECIAL'],
+        ['EMISSIVE', 'EMISSIVE'],
+        ['NO_OVERLAY', 'NO_OVERLAY'],
+        ['NO_CARDINAL_LIGHTING', 'NO_CARDINAL_LIGHTING'],
+        ['PER_FACE_LIGHTING', 'PER_FACE_LIGHTING'],
+        ['DISSOLVE', 'DISSOLVE'],
+        ['APPLY_TEXTURE_MATRIX', 'APPLY_TEXTURE_MATRIX'],
+        ['MULTIDRAW_TERRAIN', 'MULTIDRAW_TERRAIN'],
+        ['IS_GUI', 'IS_GUI'],
+        ['IS_SEE_THROUGH', 'IS_SEE_THROUGH'],
+        ['IS_GRAYSCALE', 'IS_GRAYSCALE'],
+      ]);
+      for (const [name, define] of defines) {
+        if (new RegExp('\\b' + name + '\\b').test(source)) {
+          cases.push([name, name === 'GLINT_SPECIAL' ? [define, 'GLINT'] : [define]]);
+        }
+      }
+      if (/\bGLINT\b/.test(source)) cases.push(['GLINT', ['GLINT']]);
+      return cases;
+    }
+
+    function forResources(compiler, kinds, visit) {
+      compiler = BigInt(compiler);
+      for (const kind of kinds) {
+        const count = spvc('getResourceCount', compiler, kind);
+        for (let i = 0; i < count; i++) {
+          const id = spvc('getResourceId', compiler, kind, i);
+          const base = spvc('getResourceBaseTypeId', compiler, kind, i);
+          visit({ compiler, kind, id, base });
+        }
+      }
+    }
+
+    function translate({ path, source }, stage, defines) {
+      const result = BigInt(shaderc('compileToIr', source, stage, path, 'main', defines.join('\0')));
+      const context = BigInt(spvc('contextCreate'));
+      try {
+        if (shaderc('getStatus', result)) throw new Error(shaderc('getErrorMessage', result));
+
+        // Exercise the same offset-relative patching used by PipelineBuilder.
+        const bytes = shaderc('getIrBytes', result);
+        const offset = 32;
+        const slab = new Int8Array(offset + bytes.length);
+        slab.set(bytes, offset);
+        const words = new DataView(slab.buffer, offset, bytes.length);
+        const original = spvc('parseAndCreateCompiler', context, slab, offset, bytes.length);
+        if (!original) throw new Error('Could not parse shader IR');
+        let binding = 0;
+        forResources(original, [1, 7], ({ compiler, id }) => {
+          const bindingSlot = spvc('getBinaryOffsetForDecoration', compiler, id, 33);
+          const setSlot = spvc('getBinaryOffsetForDecoration', compiler, id, 34);
+          if (bindingSlot < 2 || setSlot < 2) throw new Error('Missing descriptor word offset');
+          words.setInt32(bindingSlot * 4, binding++, true);
+          words.setInt32(setSlot * 4, 2, true);
+        });
+
+        const patched = spvc('parseAndCreateCompiler', context, slab, offset, bytes.length);
+        if (!patched) throw new Error('Could not parse patched shader IR');
+        let expectedBinding = 0;
+        forResources(patched, [1, 3, 4, 7, 9], ({ compiler, kind, id, base }) => {
+          const pad = value => String(value).padStart(2, '0');
+          if (kind === 1 || kind === 7) {
+            const actualBinding = spvc('getDecoration', compiler, id, 33);
+            const actualSet = spvc('getDecoration', compiler, id, 34);
+            if (actualBinding !== expectedBinding++ || actualSet !== 2) {
+              throw new Error('Mutable IR descriptor did not round-trip');
+            }
+            const suffix = '_' + pad(actualSet) + '_' + pad(actualBinding);
+            spvc('setName', compiler, id, (kind === 1 ? '_uniform_instance' : '_uniform') + suffix);
+            if (kind === 1) spvc('setName', compiler, base, '_uniform' + suffix);
+          } else if (kind === 9) {
+            spvc('setName', compiler, base, '_push_constants');
+          } else {
+            const location = spvc('getDecoration', compiler, id, 30);
+            const prefix = kind === 3 && stage === 0 ? '_vert_input_' : kind === 4 && stage === 1
+              ? '_frag_output_' : '_interface_variable_';
+            spvc('setName', compiler, id, prefix + pad(location));
+          }
+        });
+        spvc('setEntryPoint', BigInt(patched), 'main', stage === 0 ? 0 : 4);
+        return spvc('compileToGlsl', BigInt(patched));
+      } finally {
+        spvc('contextDestroy', context);
+        shaderc('releaseResult', result);
+      }
+    }
+
+    function verify(bundle) {
+      if (!gl) throw new Error('A WebGL 2.0 context could not be created.');
+      if (!Array.isArray(bundle.stages) || !bundle.stages.length) throw new Error('The bundle contains no shader stages.');
+      const failures = [];
+      const failedStages = new Set();
+      let compiled = 0;
+      let total = 0;
+      for (const entry of bundle.stages) {
+        const stage = entry.path.endsWith('.vsh') ? 0 : 1;
+        for (const [variant, defines] of variants(entry)) {
+          const shader = gl.createShader(stage === 0 ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER);
+          let translated = '';
+          total++;
+          try {
+            translated = translate(entry, stage, defines);
+            gl.shaderSource(shader, translated);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+            compiled++;
+          } catch (error) {
+            failedStages.add(entry.path);
+            failures.push({ path: entry.path, variant, message: error.message, translated });
+          } finally {
+            gl.deleteShader(shader);
+          }
+        }
+      }
+      const includes = Object.keys(bundle.includes ?? {}).length;
+      const result = {
+        version: bundle.version, stages: bundle.stages.length, includes,
+        passedStages: bundle.stages.length - failedStages.size, compiled, total, failures,
+        renderer: gl.getParameter(gl.VERSION),
+      };
+      window.minewebShaderVerification = result;
+      status.textContent = [
+        'Minecraft ' + result.version,
+        result.passedStages + '/' + result.stages + ' shader stages passed (' + includes + ' include files)',
+        compiled + '/' + total + ' WebGL 2.0 compilation cases passed',
+        ...failures.map(failure => failure.path + ' (' + failure.variant + ')\n' + failure.message),
+      ].join('\n');
+    }
+
+    function showError(error) {
+      window.minewebShaderVerification = { error: error.message };
+      status.textContent = error.message;
+    }
+
+    document.querySelector('#bundle').addEventListener('change', async event => {
+      try {
+        const file = event.target.files[0];
+        if (file) verify(JSON.parse(await file.text()));
+      } catch (error) {
+        showError(error);
+      }
+    });
+
+    const url = new URLSearchParams(location.search).get('bundle') ?? 'http://127.0.0.1:5179/shaders_bundle.json';
+    fetch(url)
+      .then(response => {
+        if (!response.ok) throw new Error('Could not load shader bundle (HTTP ' + response.status + ').');
+        return response.json();
+      })
+      .then(verify)
+      .catch(showError);
+  </script>
+</body>
+</html>
+

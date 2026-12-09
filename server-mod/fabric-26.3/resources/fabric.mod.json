@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "monalauncher_ws",
+  "version": "1.0.0",
+  "name": "MonaLauncher WebSocket Bridge",
+  "description": "Enables browser clients (MonaLauncher Web Edition) to connect to Minecraft servers directly over WebSocket (RFC 6455) on the standard server port while preserving normal Java Edition TCP connections.",
+  "authors": [
+    "MonaLauncher"
+  ],
+  "environment": "*",
+  "mixins": [
+    "monalauncher_ws.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=26.3",
+    "java": ">=21"
+  }
+}

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="google-site-verification" content="_l-3G0UywoMRm9ZpcnUj0uNvPZz-_Na3n3coLbevVZ4" />
+    <title>MonaLauncher Web Edition</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Geist:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;600;700&display=swap"
+    />
+    <script>
+      (() => {
+        if (window.crossOriginIsolated || !window.isSecureContext || !('serviceWorker' in navigator)) {
+          return;
+        }
+        const RELOAD_KEY = 'mona.coiReloaded';
+        const triggerOnceReload = () => {
+          try {
+            if (window.sessionStorage.getItem(RELOAD_KEY) === '1') return;
+            window.sessionStorage.setItem(RELOAD_KEY, '1');
+          } catch {
+            return;
+          }
+          window.location.reload();
+        };
+        navigator.serviceWorker.addEventListener('controllerchange', triggerOnceReload, { once: true });
+        navigator.serviceWorker
+          .register('/coi-serviceworker.js', { scope: '/' })
+          .then((reg) => {
+            if (reg.active && !navigator.serviceWorker.controller) {
+              triggerOnceReload();
+            }
+          })
+          .catch(() => {});
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

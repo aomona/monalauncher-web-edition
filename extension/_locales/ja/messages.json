@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "MonaLauncher Web Helper"
+  },
+  "extDescription": {
+    "message": "MonaLauncher Web Edition が公式 API へ直接接続するためのコンパニオン拡張機能です（非公式）。"
+  }
+}

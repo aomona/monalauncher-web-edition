@@ -1,0 +1,275 @@
+import './style.css';
+import { isExtensionReady } from './extension/bridge';
+import { installConsoleLogCapture, launchMinecraft263 } from './launcher/boot';
+import { refreshMicrosoftSession } from './mojang/auth';
+import { clearCache, ensureStorageReady, getCacheStats } from './mojang/cache';
+import { downloadMinecraft263, isAbortError } from './mojang/downloader';
+import { downloadFabricLoader, type FabricDownloadBundle } from './mods/fabric';
+import { downloadOptimizationMods } from './mods/modrinth';
+import type { MountedModJar } from './mods/store';
+import { getEulaAcceptance, isEulaAccepted } from './ui/eula';
+import { createGameShell } from './ui/gameShell';
+import { createLauncherView, type LaunchRequest, type ResolutionPreset } from './ui/launcher';
+import { initTheme } from './ui/theme';
+
+type AppView = 'launcher' | 'game';
+
+function nextAnimationFrame(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    window.requestAnimationFrame(() => resolve());
+  });
+}
+
+function resolveCanvasResolution(
+  preset: ResolutionPreset,
+  stageEl: HTMLElement | null,
+): { width: number; height: number } {
+  if (preset === '1280x720') {
+    return { width: 1280, height: 720 };
+  }
+  if (preset === 'auto') {
+    const rect = stageEl?.getBoundingClientRect();
+    const w = rect && rect.width > 100 ? Math.floor(rect.width) : Math.max(640, window.innerWidth - 48);
+    const h = rect && rect.height > 100 ? Math.floor(rect.height) : Math.max(400, window.innerHeight - 130);
+    return { width: w, height: h };
+  }
+  return { width: 854, height: 480 };
+}
+
+function bootstrapApp(): void {
+  initTheme();
+
+  const appRoot = document.getElementById('app');
+  if (!appRoot) {
+    throw new Error('#app element not found');
+  }
+
+  appRoot.innerHTML = `
+    <div id="launcher-view" class="ml-view"></div>
+    <div id="game-view" class="ml-view is-hidden"></div>
+  `;
+
+  const launcherViewEl = document.getElementById('launcher-view')!;
+  const gameViewEl = document.getElementById('game-view')!;
+
+  let activeDownloadAbort: AbortController | null = null;
+  let jvmStarted = false;
+  let allowUnload = false;
+  let detachConsoleCapture: (() => void) | null = null;
+
+  window.addEventListener('beforeunload', (e) => {
+    if (jvmStarted && !allowUnload) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+  const showView = (view: AppView): void => {
+    launcherViewEl.classList.toggle('is-hidden', view !== 'launcher');
+    gameViewEl.classList.toggle('is-hidden', view !== 'game');
+  };
+
+  const gameShell = createGameShell(gameViewEl, {
+    onBackToLauncher: () => {
+      if (jvmStarted) {
+        allowUnload = true;
+        window.location.reload();
+        return;
+      }
+      showView('launcher');
+    },
+  });
+
+  const refreshCacheStats = async (launcher: ReturnType<typeof createLauncherView>): Promise<void> => {
+    await ensureStorageReady().catch(() => {});
+    const stats = await getCacheStats();
+    launcher.setCacheStats(stats);
+  };
+
+  const handleLaunch = async (request: LaunchRequest): Promise<void> => {
+    if (!isExtensionReady()) {
+      launcher.setError(
+        'MonaLauncher Web Helper 拡張機能が検出されません。拡張機能を導入・有効化してページを再読み込みしてください。',
+      );
+      return;
+    }
+
+    if (!isEulaAccepted()) {
+      launcher.setError('Minecraft EULA への同意が必要です。');
+      return;
+    }
+
+    launcher.setError(null);
+    launcher.setBusy(true);
+    activeDownloadAbort?.abort();
+    activeDownloadAbort = new AbortController();
+
+    try {
+      let auth = request.auth;
+      if (
+        auth.mode === 'microsoft' &&
+        typeof auth.expiresAt === 'number' &&
+        Date.now() >= auth.expiresAt - 60_000
+      ) {
+        launcher.setProgress({
+          stage: 'manifest',
+          currentFile: 'Microsoft セッションを更新中...',
+          completedFiles: 0,
+          totalFiles: 1,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          sourceOrigin: 'login.microsoftonline.com',
+          message: 'Microsoft セッションを更新中...',
+        });
+        try {
+          auth = await refreshMicrosoftSession(auth, undefined, activeDownloadAbort.signal);
+          launcher.setAuthProfile(auth);
+        } catch (refreshErr) {
+          if (isAbortError(refreshErr)) throw refreshErr;
+          launcher.setAuthProfile(null);
+          throw refreshErr;
+        }
+      }
+
+      const bundle = await downloadMinecraft263({
+        signal: activeDownloadAbort.signal,
+        onProgress: (progress) => {
+          launcher.setProgress(progress);
+        },
+      });
+
+      let fabric: FabricDownloadBundle | null = null;
+      let mods: MountedModJar[] = [];
+      if (request.loader === 'fabric') {
+        fabric = await downloadFabricLoader({
+          mcVersion: bundle.versionId,
+          signal: activeDownloadAbort.signal,
+          onProgress: (progress) => {
+            launcher.setProgress(progress);
+          },
+        });
+        mods = await downloadOptimizationMods({
+          mcVersion: bundle.versionId,
+          signal: activeDownloadAbort.signal,
+          onProgress: (progress) => {
+            launcher.setProgress(progress);
+          },
+        });
+      }
+
+      await refreshCacheStats(launcher);
+
+      // Show the game canvas view FIRST and wait for layout so <canvas id="mc-canvas">
+      // is visible with non-zero bounding dimensions before CheerpJ starts.
+      showView('game');
+      gameShell.setErrorBanner(null);
+      gameShell.setStatus('booting', 'ブラウザキャンバスを準備中...');
+
+      await nextAnimationFrame();
+      await nextAnimationFrame();
+
+      const stageEl = gameViewEl.querySelector<HTMLElement>('#mw-canvas-stage');
+      const { width, height } = resolveCanvasResolution(request.resolution, stageEl);
+      gameShell.setDimensions(width, height, request.resolution === 'auto');
+
+      if (!detachConsoleCapture) {
+        detachConsoleCapture = installConsoleLogCapture((entry) => {
+          gameShell.appendLog(entry);
+        });
+      }
+
+      jvmStarted = true;
+      let firstFrameSeen = false;
+
+      const { exitCode } = await launchMinecraft263({
+        bundle,
+        loader: request.loader,
+        graphicsBackend: request.graphicsBackend,
+        executionMode: request.executionMode,
+        fabric,
+        mods,
+        auth,
+        network: request.network,
+        canvas: gameShell.getCanvas(),
+        width,
+        height,
+        onCanvasTransferred: () => gameShell.markCanvasTransferred(),
+        callbacks: {
+          onStage: (stage, detail) => {
+            if (stage === 'exited') {
+              gameShell.setStatus('exited', detail);
+            } else if (stage === 'running') {
+              gameShell.setStatus('running', detail);
+            } else {
+              gameShell.setStatus('booting', detail);
+            }
+          },
+          onStats: (stats) => {
+            gameShell.updateStats(stats);
+          },
+          onLog: (entry) => {
+            gameShell.appendLog(entry);
+          },
+          onWindowTitle: (title) => {
+            gameShell.setWindowTitle(title);
+          },
+          onPointerLockChange: (locked) => {
+            gameShell.setPointerLocked(locked);
+          },
+          onFrameSwapped: () => {
+            if (!firstFrameSeen) {
+              firstFrameSeen = true;
+              gameShell.markFirstFrame();
+            }
+          },
+        },
+      });
+
+      gameShell.setStatus('exited', `終了コード: ${exitCode}`);
+    } catch (err) {
+      if (isAbortError(err)) {
+        launcher.resetProgress();
+        launcher.setError('ダウンロードが中止されました。');
+        showView('launcher');
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        if (gameViewEl.classList.contains('is-hidden')) {
+          launcher.setError(message);
+        } else {
+          const stack = err instanceof Error ? err.stack || err.message : String(err);
+          gameShell.setStatus('error', '起動エラー');
+          gameShell.setErrorBanner(`起動に失敗しました: ${message}`);
+          gameShell.appendLog({
+            timestamp: Date.now(),
+            level: 'error',
+            source: 'launcher',
+            message: stack,
+          });
+          gameShell.openDrawer(true);
+        }
+      }
+    } finally {
+      activeDownloadAbort = null;
+      launcher.setBusy(false);
+    }
+  };
+
+  const launcher = createLauncherView(launcherViewEl, {
+    eulaRecord: getEulaAcceptance(),
+    onClearCache: async () => {
+      await clearCache();
+      await refreshCacheStats(launcher);
+    },
+    onLaunch: (request) => {
+      void handleLaunch(request);
+    },
+    onAbortDownload: () => {
+      activeDownloadAbort?.abort();
+    },
+  });
+
+  showView('launcher');
+  void refreshCacheStats(launcher);
+}
+
+bootstrapApp();

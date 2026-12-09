@@ -1,0 +1,47 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "responseHeaders": [
+        {
+          "header": "Access-Control-Allow-Origin",
+          "operation": "set",
+          "value": "*"
+        },
+        {
+          "header": "Cross-Origin-Resource-Policy",
+          "operation": "set",
+          "value": "cross-origin"
+        },
+        {
+          "header": "Access-Control-Expose-Headers",
+          "operation": "set",
+          "value": "Content-Length, Content-Type, ETag, Cache-Control, Retry-After"
+        }
+      ]
+    },
+    "condition": {
+      "initiatorDomains": [
+        "monalauncher-web.lolipop-now.app",
+        "localhost",
+        "127.0.0.1"
+      ],
+      "requestDomains": [
+        "resources.download.minecraft.net",
+        "libraries.minecraft.net",
+        "piston-meta.mojang.com",
+        "piston-data.mojang.com",
+        "meta.fabricmc.net",
+        "maven.fabricmc.net",
+        "api.modrinth.com",
+        "cdn.modrinth.com"
+      ],
+      "resourceTypes": [
+        "xmlhttprequest",
+        "other"
+      ]
+    }
+  }
+]

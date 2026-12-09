@@ -1,0 +1,61 @@
+{
+  "manifest_version": 3,
+  "default_locale": "en",
+  "name": "__MSG_extName__",
+  "version": "1.0.0",
+  "description": "__MSG_extDescription__",
+  "homepage_url": "https://monalauncher-web.lolipop-now.app/",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "https://piston-meta.mojang.com/*",
+    "https://piston-data.mojang.com/*",
+    "https://libraries.minecraft.net/*",
+    "https://resources.download.minecraft.net/*",
+    "https://meta.fabricmc.net/*",
+    "https://maven.fabricmc.net/*",
+    "https://api.modrinth.com/*",
+    "https://cdn.modrinth.com/*",
+    "https://login.microsoftonline.com/*",
+    "https://user.auth.xboxlive.com/*",
+    "https://xsts.auth.xboxlive.com/*",
+    "https://api.minecraftservices.com/*",
+    "https://sessionserver.mojang.com/*",
+    "https://api.mojang.com/*",
+    "https://discovery.minecraftservices.com/*",
+    "https://monalauncher-web.lolipop-now.app/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "cors_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://monalauncher-web.lolipop-now.app/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -1,0 +1,378 @@
+import type { CanvasMetrics, WorkerAudioCommand, WorkerInputEvent } from '../natives/contracts';
+import { createOpenALController } from '../natives/openal';
+import { isEditableTarget, shouldPreventGameKeyDefault } from '../natives/sdl';
+import { getEffectiveDpr, subscribeRenderScale } from '../ui/renderScale';
+import {
+  AUDIO_SAB_BYTES,
+  AUDIO_SAB_SLOTS,
+  AUDIO_SAB_STRIDE,
+  type WorkerToMainMessage,
+} from './protocol';
+
+export function getCanvasMetricsSnapshot(
+  canvas: HTMLCanvasElement,
+  overrideBufferSize?: { width: number; height: number },
+): CanvasMetrics {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = getEffectiveDpr();
+  const bufW =
+    overrideBufferSize?.width ??
+    (rect.width > 0 ? Math.max(320, Math.round(rect.width * dpr)) : Math.max(320, canvas.width || 854));
+  const bufH =
+    overrideBufferSize?.height ??
+    (rect.height > 0 ? Math.max(240, Math.round(rect.height * dpr)) : Math.max(240, canvas.height || 480));
+  return {
+    rectWidth: rect.width,
+    rectHeight: rect.height,
+    rectLeft: rect.left,
+    rectTop: rect.top,
+    bufferWidth: bufW,
+    bufferHeight: bufH,
+    dpr,
+    screenWidth: typeof window !== 'undefined' && window.screen ? window.screen.width : bufW || 1280,
+    screenHeight: typeof window !== 'undefined' && window.screen ? window.screen.height : bufH || 720,
+    pointerLocked: typeof document !== 'undefined' && document.pointerLockElement === canvas,
+    fullscreen: typeof document !== 'undefined' && Boolean(document.fullscreenElement),
+    visible: typeof document === 'undefined' || document.visibilityState === 'visible',
+  };
+}
+
+export interface MainInputHostHandle {
+  handleControlMessage: (msg: WorkerToMainMessage) => boolean;
+  dispose: () => void;
+}
+
+/**
+ * Forward Main-Thread DOM input, focus, clipboard, pointer-lock, fullscreen, visibility,
+ * and resize metrics to the Dedicated Game Worker without touching canvas pixel dimensions
+ * after transferControlToOffscreen().
+ */
+export function attachMainInputHost(canvas: HTMLCanvasElement, worker: Worker): MainInputHostHandle {
+  let disposed = false;
+  let lastBufferSize: { width: number; height: number } = {
+    width: canvas.width || 854,
+    height: canvas.height || 480,
+  };
+
+  const postInput = (event: WorkerInputEvent): void => {
+    if (!disposed) {
+      worker.postMessage({ type: 'input', event });
+    }
+  };
+
+  const pushMetrics = (): void => {
+    postInput({
+      kind: 'metrics',
+      metrics: getCanvasMetricsSnapshot(canvas, lastBufferSize),
+    });
+  };
+
+  const isLocked = (): boolean =>
+    typeof document !== 'undefined' && document.pointerLockElement === canvas;
+
+  const onKeyDown = (e: KeyboardEvent): void => {
+    const locked = isLocked();
+    if (!locked && isEditableTarget(e.target)) return;
+    if (shouldPreventGameKeyDefault(e, locked)) {
+      e.preventDefault();
+    }
+    postInput({
+      kind: 'key',
+      down: true,
+      code: e.code,
+      key: e.key,
+      repeat: e.repeat,
+      shiftKey: e.shiftKey,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      metaKey: e.metaKey,
+      isComposing: e.isComposing,
+    });
+  };
+
+  const onKeyUp = (e: KeyboardEvent): void => {
+    const locked = isLocked();
+    if (!locked && isEditableTarget(e.target)) return;
+    if (shouldPreventGameKeyDefault(e, locked)) {
+      e.preventDefault();
+    }
+    postInput({
+      kind: 'key',
+      down: false,
+      code: e.code,
+      key: e.key,
+      repeat: false,
+      shiftKey: e.shiftKey,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      metaKey: e.metaKey,
+      isComposing: e.isComposing,
+    });
+  };
+
+  const onCompositionEnd = (e: CompositionEvent): void => {
+    if (e.data) {
+      postInput({ kind: 'composition', text: e.data });
+    }
+  };
+
+  const onPaste = (e: ClipboardEvent): void => {
+    const text = e.clipboardData?.getData('text/plain');
+    if (typeof text === 'string') {
+      postInput({ kind: 'paste', text });
+    }
+  };
+
+  const readLiveRect = () => {
+    const r = canvas.getBoundingClientRect();
+    return {
+      rectLeft: r.left,
+      rectTop: r.top,
+      rectWidth: r.width,
+      rectHeight: r.height,
+    };
+  };
+
+  const onMouseMove = (e: MouseEvent): void => {
+    if (!isLocked() && e.target !== canvas && e.buttons === 0) return;
+    postInput({
+      kind: 'mousemove',
+      clientX: e.clientX,
+      clientY: e.clientY,
+      movementX: e.movementX || 0,
+      movementY: e.movementY || 0,
+      ...readLiveRect(),
+    });
+  };
+
+  const onCanvasMouseDown = (e: MouseEvent): void => {
+    if (e.button === 2) {
+      e.preventDefault();
+    }
+    if (typeof canvas.focus === 'function') {
+      canvas.focus({ preventScroll: true });
+    }
+    postInput({
+      kind: 'mousebutton',
+      down: true,
+      button: e.button,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      isTargetCanvas: true,
+      ...readLiveRect(),
+    });
+  };
+
+  const onWindowMouseUp = (e: MouseEvent): void => {
+    postInput({
+      kind: 'mousebutton',
+      down: false,
+      button: e.button,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      isTargetCanvas: e.target === canvas,
+      ...readLiveRect(),
+    });
+  };
+
+  const onCanvasWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    let scale = 1 / 100;
+    if (e.deltaMode === 1) scale = 1 / 3;
+    else if (e.deltaMode === 2) scale = 3;
+    postInput({
+      kind: 'wheel',
+      deltaX: e.deltaX * scale,
+      deltaY: -e.deltaY * scale,
+      ...readLiveRect(),
+    });
+  };
+
+  const onContextMenu = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  const onFocus = (): void => {
+    postInput({ kind: 'focus', focused: true });
+  };
+
+  const onBlur = (): void => {
+    postInput({ kind: 'focus', focused: false });
+  };
+
+  const onPointerLockChange = (): void => {
+    postInput({ kind: 'pointerlock', locked: isLocked() });
+  };
+
+  const onFullscreenChange = (): void => {
+    postInput({
+      kind: 'fullscreen',
+      active: typeof document !== 'undefined' && Boolean(document.fullscreenElement),
+    });
+    pushMetrics();
+  };
+
+  const onVisibilityChange = (): void => {
+    postInput({
+      kind: 'visibility',
+      visible: typeof document === 'undefined' || document.visibilityState === 'visible',
+    });
+  };
+
+  if (canvas.tabIndex < 0) {
+    canvas.tabIndex = 0;
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('compositionend', onCompositionEnd);
+  window.addEventListener('paste', onPaste);
+  window.addEventListener('mousemove', onMouseMove);
+  window.addEventListener('mouseup', onWindowMouseUp);
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('resize', pushMetrics);
+  window.addEventListener('scroll', pushMetrics, { passive: true });
+
+  canvas.addEventListener('mousedown', onCanvasMouseDown);
+  canvas.addEventListener('wheel', onCanvasWheel, { passive: false });
+  canvas.addEventListener('contextmenu', onContextMenu);
+  canvas.addEventListener('focus', onFocus);
+
+  document.addEventListener('pointerlockchange', onPointerLockChange);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => pushMetrics());
+    resizeObserver.observe(canvas);
+    if (canvas.parentElement) {
+      resizeObserver.observe(canvas.parentElement);
+    }
+  }
+  const unsubscribeRenderScale = subscribeRenderScale(() => pushMetrics());
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (!disposed) pushMetrics();
+    });
+  }
+
+  return {
+    handleControlMessage(msg: WorkerToMainMessage): boolean {
+      switch (msg.type) {
+        case 'requestPointerLock':
+          if (typeof document !== 'undefined' && document.pointerLockElement !== canvas) {
+            try {
+              const res = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+              res?.catch?.(() => {});
+            } catch {
+              // Retry on next canvas mousedown.
+            }
+          }
+          return true;
+        case 'exitPointerLock':
+          if (typeof document !== 'undefined' && document.pointerLockElement === canvas) {
+            try {
+              document.exitPointerLock();
+            } catch {
+              // Ignore teardown pointer lock errors.
+            }
+          }
+          return true;
+        case 'setFullscreen':
+          if (typeof document !== 'undefined') {
+            if (msg.enabled && !document.fullscreenElement && canvas.requestFullscreen) {
+              canvas.requestFullscreen().catch(() => {});
+            } else if (!msg.enabled && document.fullscreenElement && document.exitFullscreen) {
+              document.exitFullscreen().catch(() => {});
+            }
+          }
+          return true;
+        case 'setClipboardText':
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(msg.text).catch(() => {});
+          }
+          return true;
+        case 'setCanvasBufferSize':
+          lastBufferSize = { width: msg.width, height: msg.height };
+          return true;
+        default:
+          return false;
+      }
+    },
+
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('compositionend', onCompositionEnd);
+      window.removeEventListener('paste', onPaste);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('resize', pushMetrics);
+      window.removeEventListener('scroll', pushMetrics);
+
+      canvas.removeEventListener('mousedown', onCanvasMouseDown);
+      canvas.removeEventListener('wheel', onCanvasWheel);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+      canvas.removeEventListener('focus', onFocus);
+
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      unsubscribeRenderScale();
+    },
+  };
+}
+
+export interface MainAudioHost {
+  audioStateSab: SharedArrayBuffer | null;
+  handleCommand: (command: WorkerAudioCommand) => void;
+  dispose: () => void;
+}
+
+/**
+ * Host Web Audio API (`OpenALController`) on the Main Thread and publish source playback
+ * state into a SharedArrayBuffer lock-free table read by the Game Worker.
+ */
+export function createMainAudioHost(): MainAudioHost {
+  const audioStateSab =
+    typeof SharedArrayBuffer !== 'undefined' ? new SharedArrayBuffer(AUDIO_SAB_BYTES) : null;
+  const sabView = audioStateSab ? new Int32Array(audioStateSab) : null;
+
+  const slotBase = (sourceId: number): number => (sourceId & (AUDIO_SAB_SLOTS - 1)) * AUDIO_SAB_STRIDE;
+
+  const controller = createOpenALController({
+    onSourceState(sourceId, state, processedTotal) {
+      if (!sabView) return;
+      const base = slotBase(sourceId);
+      Atomics.store(sabView, base + 1, state);
+      Atomics.store(sabView, base + 2, processedTotal);
+      Atomics.store(sabView, base, sourceId);
+    },
+    onSourceDeleted(sourceId) {
+      if (!sabView) return;
+      const base = slotBase(sourceId);
+      if (Atomics.load(sabView, base) === sourceId) {
+        Atomics.store(sabView, base, 0);
+      }
+    },
+  });
+
+  return {
+    audioStateSab,
+    handleCommand(command: WorkerAudioCommand): void {
+      controller.applyCommand(command);
+    },
+    dispose(): void {
+      controller.closeAll();
+    },
+  };
+}

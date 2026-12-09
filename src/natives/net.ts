@@ -1,0 +1,1165 @@
+import { asLongNumber, decodeUtf8Slice, encodeUtf8Int8, type NativeRegistry } from './contracts';
+import {
+  NET_RX_RING_HDR_BYTES,
+  NET_RX_RING_CAP,
+  NET_RX_RING_MASK,
+  NET_IDX_WRITE,
+  NET_IDX_READ,
+  NET_IDX_OVERFLOW,
+  NET_IDX_WAKE,
+  NET_IDX_TX_PAUSED,
+  type NetWorkerReq,
+  type NetWorkerRes,
+} from '../workers/protocol';
+
+export interface MineWebNetConfig {
+  proxyMode: 'direct' | 'custom';
+  proxyUrl: string;
+  proxyToken?: string;
+  quickPlayServer?: string;
+  authMode: 'demo' | 'offline' | 'microsoft';
+  onLog?: (level: 'info' | 'warn' | 'error', msg: string) => void;
+}
+
+export interface MineWebNetStats {
+  connectionsOpened: number;
+  connectionsFailed: number;
+  activeSockets: number;
+  bytesSent: number;
+  bytesReceived: number;
+  lastTarget: string | null;
+  lastError: string | null;
+}
+
+interface CheerpOSInternals {
+  localDnsResolver?: {
+    reverseLookup: (ip: string) => string | null;
+  };
+}
+
+declare global {
+  var __mwCheerpOS: CheerpOSInternals | undefined;
+  var __mwNetStats: MineWebNetStats | undefined;
+  var __mwNetWorkerActive: boolean | undefined;
+}
+
+const OP_READ = 1;
+const OP_WRITE = 4;
+const OP_CONNECT = 8;
+const WS_WRITE_HIGH_WATERMARK = 2 * 1024 * 1024;
+
+interface SelectorState {
+  id: number;
+  interests: Map<number, number>;
+  woken: boolean;
+  closed: boolean;
+  waiter: (() => void) | null;
+  consecutiveImmediateWakes: number;
+}
+
+interface WsChannelState {
+  id: number;
+  state: 'new' | 'connecting' | 'open' | 'closed' | 'error';
+  ws: WebSocket | null;
+  chunks: Uint8Array[];
+  chunksHead: number;
+  queuedBytes: number;
+  rxShutdown: boolean;
+  txShutdown: boolean;
+  localPort: number;
+  lastError: string | null;
+  connectWaiters: Array<(res: number) => void>;
+  readWaiters: Array<() => void>;
+  selectors: Set<SelectorState>;
+  backpressureTimer: number | null;
+  activeCounted: boolean;
+  worker: Worker | null;
+  rxSab: SharedArrayBuffer | null;
+  rxHdr: Int32Array | null;
+  rxData: Uint8Array | null;
+  resolvedHostPort: string;
+}
+
+let activeNetConfig: MineWebNetConfig = {
+  proxyMode: 'direct',
+  proxyUrl: '',
+  proxyToken: '',
+  quickPlayServer: '',
+  authMode: 'demo',
+};
+
+let nextSelectorId = 1;
+let nextChannelId = 1;
+let nextLocalPort = 49152;
+
+const selectors = new Map<number, SelectorState>();
+const channels = new Map<number, WsChannelState>();
+
+function allocLocalPort(): number {
+  const port = nextLocalPort++;
+  if (nextLocalPort > 65000) {
+    nextLocalPort = 49152;
+  }
+  return port;
+}
+
+function getOrCreateStats(): MineWebNetStats {
+  const g = globalThis as unknown as { __mwNetStats?: MineWebNetStats };
+  if (!g.__mwNetStats) {
+    g.__mwNetStats = {
+      connectionsOpened: 0,
+      connectionsFailed: 0,
+      activeSockets: 0,
+      bytesSent: 0,
+      bytesReceived: 0,
+      lastTarget: null,
+      lastError: null,
+    };
+  }
+  return g.__mwNetStats;
+}
+
+export function parseHostPort(raw: string, defaultPort = 25565): { host: string; port: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx === -1) {
+    return /^[a-zA-Z0-9.-]+$/.test(trimmed) ? { host: trimmed, port: defaultPort } : null;
+  }
+
+  const host = trimmed.slice(0, colonIdx).trim();
+  const portStr = trimmed.slice(colonIdx + 1).trim();
+  if (!host || !/^[a-zA-Z0-9.-]+$/.test(host) || !/^\d+$/.test(portStr)) {
+    return null;
+  }
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  return { host, port };
+}
+
+/**
+ * Expose CheerpOS's internal LocalDnsResolver so hostname reverse-lookup works
+ * seamlessly when InetAddress resolves through CheerpJ's 198.18.0.0/16 DNS responder.
+ */
+export function patchCheerpOSSource(source: string): {
+  code: string;
+  patchedDns: boolean;
+  patchedInternalWake: boolean;
+} {
+  const dnsDeclAnchor = 'const localDnsResolver = new LocalDnsResolver();';
+  const patchedDns = source.includes(dnsDeclAnchor);
+  let code = patchedDns
+    ? source.replace(
+        dnsDeclAnchor,
+        `${dnsDeclAnchor}\nself.__mwCheerpOS = Object.assign(self.__mwCheerpOS || {}, { localDnsResolver });`,
+      )
+    : source;
+
+  // Dedicated Worker lacks `window`; CheerpOS builds HTTP URLs via `window.location.protocol`.
+  code = code.replace('window.location.protocol', 'globalThis.location.protocol');
+
+  return { code, patchedDns, patchedInternalWake: false };
+}
+
+export function configureMineWebNet(config: MineWebNetConfig): void {
+  activeNetConfig = { ...config };
+  getOrCreateStats();
+  config.onLog?.(
+    'info',
+    `[WS-TCP] MineWebSelectorProvider net config ready (mode=${config.proxyMode}, auth=${config.authMode})`,
+  );
+}
+
+function canWriteNow(ch: WsChannelState): boolean {
+  if (ch.state !== 'open' || ch.txShutdown) return false;
+  if (ch.worker) {
+    return ch.rxHdr ? Atomics.load(ch.rxHdr, NET_IDX_TX_PAUSED) === 0 : true;
+  }
+  return Boolean(
+    ch.ws &&
+      ch.ws.readyState === WebSocket.OPEN &&
+      ch.ws.bufferedAmount < WS_WRITE_HIGH_WATERMARK,
+  );
+}
+
+function hasRxData(ch: WsChannelState): boolean {
+  if (ch.rxHdr) {
+    if (Atomics.load(ch.rxHdr, NET_IDX_WRITE) !== Atomics.load(ch.rxHdr, NET_IDX_READ)) {
+      return true;
+    }
+  }
+  return ch.queuedBytes > 0;
+}
+
+function computeReadyOps(ch: WsChannelState, interestOps: number): number {
+  if (interestOps === 0) return 0;
+  let ready = 0;
+  const isTerminal = ch.state === 'closed' || ch.state === 'error';
+
+  if ((interestOps & OP_CONNECT) !== 0 && (ch.state === 'open' || isTerminal)) {
+    ready |= OP_CONNECT;
+  }
+  if ((interestOps & OP_READ) !== 0 && (hasRxData(ch) || ch.rxShutdown || isTerminal)) {
+    ready |= OP_READ;
+  }
+  if (
+    (interestOps & OP_WRITE) !== 0 &&
+    ((ch.state === 'open' && !ch.txShutdown && canWriteNow(ch)) || isTerminal)
+  ) {
+    ready |= OP_WRITE;
+  }
+  return ready;
+}
+
+function hasAnyReady(sel: SelectorState): boolean {
+  for (const [chId, ops] of sel.interests.entries()) {
+    if (ops === 0) continue;
+    const ch = channels.get(chId);
+    if (ch && computeReadyOps(ch, ops) !== 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function notifyChannelSelectors(ch: WsChannelState): void {
+  for (const sel of ch.selectors) {
+    if (sel.closed || !sel.waiter) continue;
+    const interest = sel.interests.get(ch.id) ?? 0;
+    if (computeReadyOps(ch, interest) !== 0) {
+      const wake = sel.waiter;
+      sel.waiter = null;
+      wake();
+    }
+  }
+}
+
+function wakeChannelReaders(ch: WsChannelState): void {
+  if (ch.readWaiters.length === 0) return;
+  const waiters = ch.readWaiters.splice(0, ch.readWaiters.length);
+  for (const wake of waiters) {
+    wake();
+  }
+}
+
+function flushConnectWaiters(ch: WsChannelState, res: number): void {
+  if (ch.connectWaiters.length === 0) return;
+  const waiters = ch.connectWaiters.splice(0, ch.connectWaiters.length);
+  for (const resolve of waiters) {
+    resolve(res);
+  }
+}
+
+function readFromChannel(ch: WsChannelState, dst: Int8Array, off: number, len: number): number {
+  if (ch.rxHdr && ch.rxData) {
+    const hdr = ch.rxHdr;
+    const ring = ch.rxData;
+    Atomics.store(hdr, NET_IDX_WAKE, 0);
+    const wp = Atomics.load(hdr, NET_IDX_WRITE);
+    let rp = Atomics.load(hdr, NET_IDX_READ);
+    const avail = (wp - rp) & NET_RX_RING_MASK;
+    if (avail > 0) {
+      const toCopy = avail < len ? avail : len;
+      const firstPart = Math.min(toCopy, NET_RX_RING_CAP - rp);
+      const dstOff = dst.byteOffset + off;
+      new Uint8Array(dst.buffer, dstOff, firstPart).set(ring.subarray(rp, rp + firstPart));
+      if (toCopy > firstPart) {
+        const rem = toCopy - firstPart;
+        new Uint8Array(dst.buffer, dstOff + firstPart, rem).set(ring.subarray(0, rem));
+      }
+      rp = (rp + toCopy) & NET_RX_RING_MASK;
+      Atomics.store(hdr, NET_IDX_READ, rp);
+      getOrCreateStats().bytesReceived += toCopy;
+      if (Atomics.load(hdr, NET_IDX_OVERFLOW) !== 0) {
+        ch.worker?.postMessage({ type: 'rxDrained', chId: ch.id } satisfies NetWorkerReq);
+      }
+      return toCopy;
+    }
+  }
+
+  if (ch.chunksHead >= ch.chunks.length) {
+    if (ch.state === 'error') return -2;
+    if (ch.state === 'closed' || ch.rxShutdown) return -1;
+    return 0;
+  }
+
+  let written = 0;
+  while (written < len && ch.chunksHead < ch.chunks.length) {
+    const head = ch.chunks[ch.chunksHead];
+    const toCopy = Math.min(len - written, head.length);
+    const slice = head.subarray(0, toCopy);
+    const target = new Uint8Array(dst.buffer, dst.byteOffset + off + written, toCopy);
+    target.set(slice);
+
+    if (toCopy === head.length) {
+      ch.chunks[ch.chunksHead] = undefined as unknown as Uint8Array;
+      ch.chunksHead++;
+    } else {
+      ch.chunks[ch.chunksHead] = head.subarray(toCopy);
+    }
+    ch.queuedBytes -= toCopy;
+    written += toCopy;
+  }
+  if (ch.chunksHead >= ch.chunks.length) {
+    ch.chunks.length = 0;
+    ch.chunksHead = 0;
+  } else if (ch.chunksHead >= 32 && ch.chunksHead * 2 >= ch.chunks.length) {
+    ch.chunks = ch.chunks.slice(ch.chunksHead);
+    ch.chunksHead = 0;
+  }
+  return written;
+}
+
+export interface QuickPlayTarget {
+  mcArg: string;
+  directWsUrl: string | null;
+  host: string;
+  port: number;
+}
+
+export function resolveQuickPlayTarget(raw: string): QuickPlayTarget | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^wss?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const port = u.port ? Number(u.port) : u.protocol === 'wss:' ? 443 : 80;
+      if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
+        return null;
+      }
+      return {
+        mcArg: `${u.hostname}:${port}`,
+        directWsUrl: u.toString(),
+        host: u.hostname.toLowerCase(),
+        port,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const parsed = parseHostPort(trimmed, 25565);
+  if (!parsed) return null;
+  return {
+    mcArg: trimmed,
+    directWsUrl: null,
+    host: parsed.host.toLowerCase(),
+    port: parsed.port,
+  };
+}
+
+function getRuntimeLocation(): Location | undefined {
+  if (typeof globalThis !== 'undefined' && globalThis.location) {
+    return globalThis.location;
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    return window.location;
+  }
+  return undefined;
+}
+
+interface WsCandidate {
+  url: string;
+  redactedUrl: string;
+}
+
+export function buildWebSocketCandidates(
+  host: string,
+  port: number,
+): { urls: WsCandidate[] } | { error: string } {
+  const lowerHost = host.toLowerCase();
+  const loc = getRuntimeLocation();
+
+  if (activeNetConfig.proxyMode === 'direct') {
+    const qp = activeNetConfig.quickPlayServer
+      ? resolveQuickPlayTarget(activeNetConfig.quickPlayServer)
+      : null;
+    if (qp?.directWsUrl && qp.host === lowerHost && qp.port === port) {
+      if (
+        loc?.protocol === 'https:' &&
+        qp.directWsUrl.startsWith('ws://') &&
+        !/^(127\.0\.0\.1|localhost)$/i.test(qp.host)
+      ) {
+        activeNetConfig.onLog?.(
+          'warn',
+          `[WS] HTTPS ページから非 TLS (ws://) "${qp.directWsUrl}" へ接続しています。Mixed Content で拒否される場合は wss:// を使用してください。`,
+        );
+      }
+      return { urls: [{ url: qp.directWsUrl, redactedUrl: qp.directWsUrl }] };
+    }
+
+    if (lowerHost === 'localhost' || lowerHost === '127.0.0.1') {
+      const url = `ws://${host}:${port}/`;
+      return { urls: [{ url, redactedUrl: url }] };
+    }
+
+    if (port === 443) {
+      const url = `wss://${host}/`;
+      return { urls: [{ url, redactedUrl: url }] };
+    }
+    if (port === 25565) {
+      const primary = `wss://${host}/`;
+      const fallback = `wss://${host}:25565/`;
+      return {
+        urls: [
+          { url: primary, redactedUrl: primary },
+          { url: fallback, redactedUrl: fallback },
+        ],
+      };
+    }
+
+    const url = `wss://${host}:${port}/`;
+    return { urls: [{ url, redactedUrl: url }] };
+  }
+
+  let wsUrlObj: URL;
+  try {
+    const rawProxy = activeNetConfig.proxyUrl.trim();
+    if (!rawProxy) {
+      return { error: 'Custom WS-TCP proxy URL is empty' };
+    }
+    wsUrlObj = new URL(rawProxy);
+    if (wsUrlObj.protocol !== 'ws:' && wsUrlObj.protocol !== 'wss:') {
+      return { error: `Proxy URL must use ws:// or wss:// scheme: "${rawProxy}"` };
+    }
+    if (
+      loc?.protocol === 'https:' &&
+      wsUrlObj.protocol === 'ws:' &&
+      !/^(127\.0\.0\.1|localhost)$/i.test(wsUrlObj.hostname)
+    ) {
+      activeNetConfig.onLog?.(
+        'warn',
+        `[WS-TCP] HTTPS ページから非 TLS (ws://) プロキシ "${wsUrlObj.origin}" へ接続しています。Mixed Content で拒否される場合は wss:// を使用してください。`,
+      );
+    }
+  } catch (err) {
+    return {
+      error: `Invalid proxy URL "${activeNetConfig.proxyUrl}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  wsUrlObj.searchParams.set('host', host);
+  wsUrlObj.searchParams.set('port', String(port));
+  const token = activeNetConfig.proxyToken?.trim();
+  if (token) {
+    wsUrlObj.searchParams.set('token', token);
+  }
+
+  const redacted = new URL(wsUrlObj.toString());
+  if (redacted.searchParams.has('token')) {
+    redacted.searchParams.set('token', '***');
+  }
+  return { urls: [{ url: wsUrlObj.toString(), redactedUrl: redacted.toString() }] };
+}
+
+function scheduleBackpressureCheck(ch: WsChannelState): void {
+  if (ch.backpressureTimer !== null || ch.state !== 'open') return;
+  ch.backpressureTimer = globalThis.setTimeout(() => {
+    ch.backpressureTimer = null;
+    if (ch.state === 'open' && canWriteNow(ch)) {
+      notifyChannelSelectors(ch);
+    }
+  }, 16) as unknown as number;
+}
+
+let activeNetWorker: Worker | null = null;
+let netWorkerFailed = false;
+
+function setNetWorkerActive(active: boolean): void {
+  (globalThis as unknown as { __mwNetWorkerActive?: boolean }).__mwNetWorkerActive = active;
+}
+
+export function terminateNetWorker(): void {
+  if (activeNetWorker) {
+    try {
+      activeNetWorker.postMessage({ type: 'dispose' } satisfies NetWorkerReq);
+    } catch {
+      // Ignore postMessage failure on shutdown
+    }
+    try {
+      activeNetWorker.terminate();
+    } catch {
+      // Ignore terminate failure
+    }
+    activeNetWorker = null;
+  }
+  for (const ch of channels.values()) {
+    ch.worker = null;
+    ch.rxSab = null;
+    ch.rxHdr = null;
+    ch.rxData = null;
+  }
+  netWorkerFailed = false;
+  setNetWorkerActive(false);
+}
+
+function handleNetWorkerMessage(ev: MessageEvent<NetWorkerRes>): void {
+  const msg = ev.data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'log') {
+    activeNetConfig.onLog?.(msg.level, msg.msg);
+    return;
+  }
+
+  const ch = channels.get(msg.chId);
+  if (!ch) return;
+  const stats = getOrCreateStats();
+
+  switch (msg.type) {
+    case 'open': {
+      if (ch.state === 'closed') return;
+      ch.state = 'open';
+      stats.connectionsOpened++;
+      if (!ch.activeCounted) {
+        ch.activeCounted = true;
+        stats.activeSockets++;
+      }
+      flushConnectWaiters(ch, 1);
+      notifyChannelSelectors(ch);
+      break;
+    }
+    case 'rxWake': {
+      if (ch.state === 'closed') return;
+      if (ch.rxHdr) {
+        Atomics.store(ch.rxHdr, NET_IDX_WAKE, 0);
+      }
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+      break;
+    }
+    case 'rxData': {
+      const bytes = new Uint8Array(msg.data);
+      if (bytes.byteLength === 0 || ch.state === 'closed' || ch.rxShutdown) return;
+      ch.chunks.push(bytes);
+      ch.queuedBytes += bytes.byteLength;
+      stats.bytesReceived += bytes.byteLength;
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+      break;
+    }
+    case 'txReady': {
+      if (ch.state === 'open') {
+        notifyChannelSelectors(ch);
+      }
+      break;
+    }
+    case 'closed': {
+      if (ch.state === 'closed') return;
+      if (ch.activeCounted) {
+        ch.activeCounted = false;
+        stats.activeSockets = Math.max(0, stats.activeSockets - 1);
+      }
+      if (msg.failedDuringConnect) {
+        const errMsg = msg.error ?? `WebSocket connection failed to ${ch.resolvedHostPort}`;
+        ch.state = 'error';
+        ch.lastError = errMsg;
+        stats.connectionsFailed++;
+        stats.lastError = errMsg;
+        activeNetConfig.onLog?.('warn', `[WS] ${errMsg}`);
+        flushConnectWaiters(ch, -1);
+      } else {
+        ch.state = 'closed';
+        if (msg.error) {
+          ch.lastError = msg.error;
+          stats.lastError = msg.error;
+        }
+      }
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+      break;
+    }
+  }
+}
+
+function ensureNetWorker(): Worker | null {
+  if (netWorkerFailed || typeof Worker === 'undefined') return null;
+  if (activeNetWorker) return activeNetWorker;
+  try {
+    const worker = new Worker(new URL('../workers/netWorker.ts', import.meta.url), {
+      type: 'module',
+      name: 'mineweb-net',
+    });
+    worker.addEventListener('message', handleNetWorkerMessage);
+    worker.addEventListener('error', (ev) => {
+      netWorkerFailed = true;
+      setNetWorkerActive(false);
+      activeNetConfig.onLog?.('warn', `[WS] Network worker error: ${ev.message || 'unknown'}`);
+      for (const ch of channels.values()) {
+        if (ch.worker === worker && ch.state !== 'closed') {
+          const wasConnecting = ch.state === 'connecting';
+          ch.state = 'error';
+          ch.lastError = 'Network worker terminated';
+          ch.worker = null;
+          if (ch.activeCounted) {
+            ch.activeCounted = false;
+            getOrCreateStats().activeSockets = Math.max(0, getOrCreateStats().activeSockets - 1);
+          }
+          if (wasConnecting) flushConnectWaiters(ch, -1);
+          wakeChannelReaders(ch);
+          notifyChannelSelectors(ch);
+        }
+      }
+      if (activeNetWorker === worker) {
+        activeNetWorker = null;
+      }
+    });
+    activeNetWorker = worker;
+    setNetWorkerActive(true);
+    return worker;
+  } catch {
+    netWorkerFailed = true;
+    setNetWorkerActive(false);
+    return null;
+  }
+}
+
+/**
+ * Create CheerpJ native bindings for org.lwjgl.system.MineWebNetBridge.
+ * NOTE: Async Promise-returning methods (selectorWait, socketWaitConnect, socketReadBlocking)
+ * MUST NOT be marked with `__mwSyncDirect = 1`.
+ */
+export function createNetNatives(): NativeRegistry {
+  const stats = getOrCreateStats();
+  let txScratch = new Uint8Array(65536);
+
+  return {
+    Java_org_lwjgl_system_MineWebNetBridge_selectorCreate(_lib: unknown): number {
+      const id = nextSelectorId++;
+      selectors.set(id, {
+        id,
+        interests: new Map(),
+        woken: false,
+        closed: false,
+        waiter: null,
+        consecutiveImmediateWakes: 0,
+      });
+      return id;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_selectorClose(_lib: unknown, selectorId: number): void {
+      const sel = selectors.get(selectorId);
+      if (!sel) return;
+      sel.closed = true;
+      for (const chId of sel.interests.keys()) {
+        channels.get(chId)?.selectors.delete(sel);
+      }
+      sel.interests.clear();
+      if (sel.waiter) {
+        const wake = sel.waiter;
+        sel.waiter = null;
+        wake();
+      }
+      selectors.delete(selectorId);
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_selectorSetInterest(
+      _lib: unknown,
+      selectorId: number,
+      chId: number,
+      interestOps: number,
+    ): void {
+      const sel = selectors.get(selectorId);
+      const ch = channels.get(chId);
+      if (!sel || sel.closed) return;
+
+      if (interestOps === 0) {
+        sel.interests.delete(chId);
+        ch?.selectors.delete(sel);
+        return;
+      }
+
+      sel.interests.set(chId, interestOps);
+      if (ch) {
+        ch.selectors.add(sel);
+        if (sel.waiter && computeReadyOps(ch, interestOps) !== 0) {
+          const wake = sel.waiter;
+          sel.waiter = null;
+          wake();
+        }
+      }
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_selectorWakeup(_lib: unknown, selectorId: number): void {
+      const sel = selectors.get(selectorId);
+      if (!sel || sel.closed) return;
+      if (sel.waiter) {
+        sel.woken = false;
+        const wake = sel.waiter;
+        sel.waiter = null;
+        wake();
+      } else {
+        sel.woken = true;
+      }
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_selectorPollReady(
+      _lib: unknown,
+      selectorId: number,
+      chIdsOut: Int32Array | null,
+      readyOpsOut: Int32Array | null,
+    ): number {
+      const sel = selectors.get(selectorId);
+      if (!sel || sel.closed || !chIdsOut || !readyOpsOut) return 0;
+
+      const cap = Math.min(chIdsOut.length, readyOpsOut.length);
+      let count = 0;
+      for (const [chId, ops] of sel.interests.entries()) {
+        if (count >= cap) break;
+        if (ops === 0) continue;
+        const ch = channels.get(chId);
+        if (!ch) continue;
+        const ready = computeReadyOps(ch, ops);
+        if (ready !== 0) {
+          chIdsOut[count] = chId | 0;
+          readyOpsOut[count] = ready | 0;
+          count++;
+        }
+      }
+      return count;
+    },
+
+    async Java_org_lwjgl_system_MineWebNetBridge_selectorWait(
+      _lib: unknown,
+      selectorId: number,
+      timeoutMsRaw: bigint | number,
+    ): Promise<number> {
+      const sel = selectors.get(selectorId);
+      if (!sel || sel.closed) return 0;
+      if (sel.woken) {
+        sel.woken = false;
+        sel.consecutiveImmediateWakes++;
+        if (sel.consecutiveImmediateWakes >= 8) {
+          sel.consecutiveImmediateWakes = 0;
+          await new Promise<void>((r) => globalThis.setTimeout(r, 0));
+        }
+        return 1;
+      }
+      if (hasAnyReady(sel)) {
+        sel.consecutiveImmediateWakes++;
+        if (sel.consecutiveImmediateWakes >= 8) {
+          sel.consecutiveImmediateWakes = 0;
+          await new Promise<void>((r) => globalThis.setTimeout(r, 0));
+        }
+        return 1;
+      }
+
+      const timeoutMs = asLongNumber(timeoutMsRaw);
+      if (timeoutMs === 0) {
+        return 0;
+      }
+
+      return await new Promise<number>((resolve) => {
+        let settled = false;
+        let timerId: number | null = null;
+
+        const finish = (ret: number): void => {
+          if (settled) return;
+          settled = true;
+          sel.consecutiveImmediateWakes = 0;
+          if (sel.waiter === onWake) {
+            sel.waiter = null;
+          }
+          if (timerId !== null) {
+            globalThis.clearTimeout(timerId);
+            timerId = null;
+          }
+          resolve(ret);
+        };
+
+        const onWake = (): void => finish(1);
+        sel.waiter = onWake;
+
+        if (sel.woken) {
+          sel.woken = false;
+          finish(1);
+          return;
+        }
+        if (hasAnyReady(sel)) {
+          finish(1);
+          return;
+        }
+
+        if (timeoutMs > 0) {
+          timerId = globalThis.setTimeout(() => finish(0), Math.min(timeoutMs, 2147483647)) as unknown as number;
+        }
+      });
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketCreate(_lib: unknown): number {
+      const id = nextChannelId++;
+      channels.set(id, {
+        id,
+        state: 'new',
+        ws: null,
+        chunks: [],
+        chunksHead: 0,
+        queuedBytes: 0,
+        rxShutdown: false,
+        txShutdown: false,
+        localPort: allocLocalPort(),
+        lastError: null,
+        connectWaiters: [],
+        readWaiters: [],
+        selectors: new Set(),
+        backpressureTimer: null,
+        activeCounted: false,
+        worker: null,
+        rxSab: null,
+        rxHdr: null,
+        rxData: null,
+        resolvedHostPort: '',
+      });
+      return id;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketConnect(
+      _lib: unknown,
+      chId: number,
+      hostUtf8: Int8Array | null,
+      port: number,
+    ): number {
+      const ch = channels.get(chId);
+      if (!ch) return -1;
+
+      const rawHost = decodeUtf8Slice(hostUtf8).trim();
+      const cheerpOs =
+        globalThis.__mwCheerpOS ??
+        (typeof window !== 'undefined'
+          ? (window as unknown as { __mwCheerpOS?: CheerpOSInternals }).__mwCheerpOS
+          : undefined);
+      const resolvedHost = cheerpOs?.localDnsResolver?.reverseLookup(rawHost) || rawHost;
+      const wsInfo = buildWebSocketCandidates(resolvedHost, port);
+
+      if ('error' in wsInfo) {
+        ch.state = 'error';
+        ch.lastError = wsInfo.error;
+        stats.connectionsFailed++;
+        stats.lastError = wsInfo.error;
+        activeNetConfig.onLog?.('error', `[WS] ${wsInfo.error}`);
+        notifyChannelSelectors(ch);
+        return -1;
+      }
+
+      const candidates = wsInfo.urls;
+      const logPrefix = activeNetConfig.proxyMode === 'custom' ? '[WS-TCP]' : '[WS]';
+      const hostPort = `${resolvedHost}:${port}`;
+      stats.lastTarget = hostPort;
+      ch.state = 'connecting';
+      ch.lastError = null;
+      ch.resolvedHostPort = hostPort;
+      activeNetConfig.onLog?.(
+        'info',
+        `${logPrefix} Connecting ${hostPort} via ${candidates[0].redactedUrl}`,
+      );
+
+      const worker = ensureNetWorker();
+      if (worker) {
+        const rxSab =
+          typeof SharedArrayBuffer !== 'undefined'
+            ? new SharedArrayBuffer(NET_RX_RING_HDR_BYTES + NET_RX_RING_CAP)
+            : null;
+        ch.worker = worker;
+        ch.rxSab = rxSab;
+        ch.rxHdr = rxSab ? new Int32Array(rxSab, 0, NET_RX_RING_HDR_BYTES >> 2) : null;
+        ch.rxData = rxSab ? new Uint8Array(rxSab, NET_RX_RING_HDR_BYTES) : null;
+        worker.postMessage({
+          type: 'connect',
+          chId,
+          urls: candidates,
+          rxSab,
+          hostPort,
+          logPrefix,
+        } satisfies NetWorkerReq);
+        return 0;
+      }
+
+      const failConnect = (errMsg: string): void => {
+        ch.state = 'error';
+        ch.lastError = errMsg;
+        stats.connectionsFailed++;
+        stats.lastError = errMsg;
+        activeNetConfig.onLog?.('warn', `${logPrefix} ${errMsg}`);
+        flushConnectWaiters(ch, -1);
+        wakeChannelReaders(ch);
+        notifyChannelSelectors(ch);
+      };
+
+      const openCandidate = (idx: number): boolean => {
+        if (ch.state !== 'connecting') return false;
+        const candidate = candidates[idx];
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(candidate.url);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (idx + 1 < candidates.length) {
+            activeNetConfig.onLog?.(
+              'info',
+              `${logPrefix} Retrying ${resolvedHost}:${port} via ${candidates[idx + 1].redactedUrl}`,
+            );
+            return openCandidate(idx + 1);
+          }
+          failConnect(msg);
+          return false;
+        }
+
+        ws.binaryType = 'arraybuffer';
+        ch.ws = ws;
+
+        ws.onopen = () => {
+          if (ch.ws !== ws || ch.state === 'closed') return;
+          ch.state = 'open';
+          stats.connectionsOpened++;
+          if (!ch.activeCounted) {
+            ch.activeCounted = true;
+            stats.activeSockets++;
+          }
+          flushConnectWaiters(ch, 1);
+          notifyChannelSelectors(ch);
+        };
+
+        ws.onmessage = (ev: MessageEvent) => {
+          if (ch.ws !== ws) return;
+          const pushBytes = (bytes: Uint8Array): void => {
+            if (ch.ws !== ws || bytes.byteLength === 0 || ch.state === 'closed') return;
+            ch.chunks.push(bytes);
+            ch.queuedBytes += bytes.byteLength;
+            stats.bytesReceived += bytes.byteLength;
+            wakeChannelReaders(ch);
+            notifyChannelSelectors(ch);
+          };
+
+          if (ev.data instanceof ArrayBuffer) {
+            pushBytes(new Uint8Array(ev.data));
+          } else if (ev.data instanceof Blob) {
+            void ev.data.arrayBuffer().then((ab) => {
+              pushBytes(new Uint8Array(ab));
+            });
+          }
+        };
+
+        ws.onerror = () => {
+          if (ch.ws !== ws) return;
+          if (ch.state === 'connecting' && idx + 1 >= candidates.length) {
+            ch.lastError = `WebSocket connection failed to ${resolvedHost}:${port}`;
+            stats.lastError = ch.lastError;
+            activeNetConfig.onLog?.('warn', `${logPrefix} ${ch.lastError}`);
+          }
+        };
+
+        ws.onclose = (ev: CloseEvent) => {
+          if (ch.ws !== ws) return;
+          if (ch.backpressureTimer !== null) {
+            globalThis.clearTimeout(ch.backpressureTimer);
+            ch.backpressureTimer = null;
+          }
+          if (ch.activeCounted) {
+            ch.activeCounted = false;
+            stats.activeSockets = Math.max(0, stats.activeSockets - 1);
+          }
+
+          if (ch.state === 'connecting') {
+            if (idx + 1 < candidates.length) {
+              activeNetConfig.onLog?.(
+                'info',
+                `${logPrefix} Retrying ${resolvedHost}:${port} via ${candidates[idx + 1].redactedUrl}`,
+              );
+              openCandidate(idx + 1);
+              return;
+            }
+            failConnect(
+              `Connection refused or closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ''}) for ${resolvedHost}:${port}`,
+            );
+            return;
+          }
+          if (ch.state === 'open') {
+            ch.state = 'closed';
+          }
+          wakeChannelReaders(ch);
+          notifyChannelSelectors(ch);
+        };
+
+        return true;
+      };
+
+      return openCandidate(0) ? 0 : -1;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketFinishConnect(_lib: unknown, chId: number): number {
+      const ch = channels.get(chId);
+      if (!ch) return -1;
+      if (ch.state === 'open') return 1;
+      if (ch.state === 'connecting') return 0;
+      return -1;
+    },
+
+    async Java_org_lwjgl_system_MineWebNetBridge_socketWaitConnect(
+      _lib: unknown,
+      chId: number,
+    ): Promise<number> {
+      const ch = channels.get(chId);
+      if (!ch) return -1;
+      if (ch.state === 'open') return 1;
+      if (ch.state !== 'connecting') return -1;
+
+      return await new Promise<number>((resolve) => {
+        ch.connectWaiters.push(resolve);
+      });
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketRead(
+      _lib: unknown,
+      chId: number,
+      dst: Int8Array | null,
+      off: number,
+      len: number,
+    ): number {
+      const ch = channels.get(chId);
+      if (!ch || !dst) return -2;
+      if (len <= 0) return 0;
+      return readFromChannel(ch, dst, off, len);
+    },
+
+    async Java_org_lwjgl_system_MineWebNetBridge_socketReadBlocking(
+      _lib: unknown,
+      chId: number,
+      dst: Int8Array | null,
+      off: number,
+      len: number,
+    ): Promise<number> {
+      const ch = channels.get(chId);
+      if (!ch || !dst) return -2;
+      if (len <= 0) return 0;
+
+      while (true) {
+        const res = readFromChannel(ch, dst, off, len);
+        if (res !== 0) {
+          return res;
+        }
+        await new Promise<void>((resolve) => {
+          ch.readWaiters.push(resolve);
+        });
+      }
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketWrite(
+      _lib: unknown,
+      chId: number,
+      src: Int8Array | null,
+      off: number,
+      len: number,
+    ): number {
+      const ch = channels.get(chId);
+      if (!ch || !src || ch.state !== 'open' || ch.txShutdown) {
+        return -1;
+      }
+      if (len <= 0) return 0;
+
+      if (ch.worker) {
+        if (ch.rxHdr && Atomics.load(ch.rxHdr, NET_IDX_TX_PAUSED) !== 0) {
+          return 0;
+        }
+        const txBuf = new Uint8Array(len);
+        txBuf.set(new Uint8Array(src.buffer, src.byteOffset + off, len), 0);
+        ch.worker.postMessage(
+          { type: 'tx', chId, data: txBuf.buffer } satisfies NetWorkerReq,
+          [txBuf.buffer],
+        );
+        stats.bytesSent += len;
+        return len;
+      }
+
+      if (!ch.ws || ch.ws.readyState !== WebSocket.OPEN) {
+        return -1;
+      }
+      if (ch.ws.bufferedAmount >= WS_WRITE_HIGH_WATERMARK) {
+        scheduleBackpressureCheck(ch);
+        return 0;
+      }
+
+      // Copy slice into reusable scratch buffer before WebSocket.send (which copies synchronously per spec).
+      if (len > txScratch.byteLength) {
+        let cap = txScratch.byteLength;
+        while (cap < len) cap *= 2;
+        txScratch = new Uint8Array(cap);
+      }
+      txScratch.set(new Uint8Array(src.buffer, src.byteOffset + off, len), 0);
+      ch.ws.send(txScratch.subarray(0, len));
+      stats.bytesSent += len;
+      return len;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketShutdown(_lib: unknown, chId: number, how: number): void {
+      const ch = channels.get(chId);
+      if (!ch) return;
+      if (how === 0 || how === 2) ch.rxShutdown = true;
+      if (how === 1 || how === 2) ch.txShutdown = true;
+      if (ch.worker) {
+        ch.worker.postMessage({ type: 'shutdown', chId, how } satisfies NetWorkerReq);
+      }
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketClose(_lib: unknown, chId: number): void {
+      const ch = channels.get(chId);
+      if (!ch) return;
+
+      const wasConnecting = ch.state === 'connecting';
+      ch.state = 'closed';
+      ch.rxShutdown = true;
+      ch.txShutdown = true;
+      ch.chunks.length = 0;
+      ch.chunksHead = 0;
+      ch.queuedBytes = 0;
+      if (ch.backpressureTimer !== null) {
+        globalThis.clearTimeout(ch.backpressureTimer);
+        ch.backpressureTimer = null;
+      }
+      if (ch.activeCounted) {
+        ch.activeCounted = false;
+        stats.activeSockets = Math.max(0, stats.activeSockets - 1);
+      }
+      if (ch.worker) {
+        ch.worker.postMessage({ type: 'close', chId } satisfies NetWorkerReq);
+        ch.worker = null;
+        ch.rxSab = null;
+        ch.rxHdr = null;
+        ch.rxData = null;
+      }
+      if (ch.ws) {
+        try {
+          if (ch.ws.readyState === WebSocket.OPEN || ch.ws.readyState === WebSocket.CONNECTING) {
+            ch.ws.close(1000);
+          }
+        } catch {
+          // Ignore close errors
+        }
+        ch.ws = null;
+      }
+      if (wasConnecting) {
+        flushConnectWaiters(ch, -1);
+      }
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+      for (const sel of ch.selectors) {
+        sel.interests.delete(chId);
+      }
+      ch.selectors.clear();
+      channels.delete(chId);
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketLocalPort(_lib: unknown, chId: number): number {
+      return channels.get(chId)?.localPort ?? 49152;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_socketLastError(_lib: unknown, chId: number): Int8Array | null {
+      const msg = channels.get(chId)?.lastError;
+      return msg ? encodeUtf8Int8(msg) : null;
+    },
+  };
+}

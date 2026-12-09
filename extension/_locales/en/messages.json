@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "MonaLauncher Web Helper"
+  },
+  "extDescription": {
+    "message": "Companion extension enabling MonaLauncher Web Edition to connect directly to official Mojang, Microsoft, Fabric, and Modrinth APIs."
+  }
+}

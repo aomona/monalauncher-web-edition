@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>プライバシーポリシー / Privacy Policy — MonaLauncher Web</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #fafafa;
+        --surface: #ffffff;
+        --border: #e5e5e5;
+        --text: #111111;
+        --muted: #525252;
+        --code-bg: #f4f4f5;
+        --accent: #111111;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b0b0c;
+          --surface: #141416;
+          --border: #26262a;
+          --text: #f4f4f5;
+          --muted: #a1a1aa;
+          --code-bg: #1e1e22;
+          --accent: #ffffff;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 32px 16px 64px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.7;
+      }
+      main {
+        max-width: 820px;
+        margin: 0 auto;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 32px 28px;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        padding-bottom: 20px;
+        margin-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+      h1 {
+        font-size: 1.45rem;
+        margin: 0;
+        letter-spacing: -0.02em;
+      }
+      h2 {
+        font-size: 1.1rem;
+        margin: 24px 0 8px;
+      }
+      p, li {
+        font-size: 0.94rem;
+        color: var(--muted);
+      }
+      ul {
+        padding-left: 20px;
+        margin: 8px 0 12px;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.85em;
+        background: var(--code-bg);
+        padding: 2px 6px;
+        border-radius: 5px;
+        color: var(--text);
+      }
+      .meta {
+        font-size: 0.84rem;
+        color: var(--muted);
+      }
+      .nav {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+      }
+      .nav a {
+        color: var(--text);
+        text-decoration: none;
+        border: 1px solid var(--border);
+        padding: 6px 12px;
+        border-radius: 8px;
+        font-size: 0.85rem;
+      }
+      .nav a:hover {
+        border-color: var(--accent);
+      }
+      .section-divider {
+        margin: 36px 0 28px;
+        border: 0;
+        border-top: 1px solid var(--border);
+      }
+      .disclaimer {
+        margin-top: 20px;
+        padding: 12px 14px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--code-bg);
+        font-size: 0.86rem;
+        color: var(--text);
+      }
+      footer {
+        margin-top: 28px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+        font-size: 0.84rem;
+        color: var(--muted);
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>プライバシーポリシー / Privacy Policy</h1>
+          <div class="meta">MonaLauncher Web Edition &amp; MonaLauncher Web Helper</div>
+        </div>
+        <nav class="nav">
+          <a href="#en">English</a>
+          <a href="/">← ランチャーに戻る</a>
+        </nav>
+      </header>
+
+      <section id="ja">
+        <h2>1. 適用範囲</h2>
+        <p>
+          本プライバシーポリシーは、静的 Web アプリケーション「MonaLauncher Web Edition」（<code>https://monalauncher-web.lolipop-now.app/</code>）およびコンパニオンブラウザ拡張機能「MonaLauncher Web Helper」（以下「本サービス」）に適用されます。
+        </p>
+
+        <h2>2. 個人情報の収集・保存・第三者提供について</h2>
+        <p>
+          <strong>本サービスは、ユーザーの個人情報、閲覧履歴、位置情報、Cookie、アナリティクス、テレメトリを一切収集しません。</strong>
+          開発者側にはユーザーデータを収集・保存するバックエンドサーバーや中継プロキシは存在せず、いかなるデータも第三者へ販売・共有・送信することはありません。
+        </p>
+
+        <h2>3. 公式サーバーとの直接通信（拡張機能の役割）</h2>
+        <p>
+          拡張機能「MonaLauncher Web Helper」は、CORS 制限を解決し、ユーザーのブラウザが以下の公式エンドポイントへ直接通信できるようにするためだけに動作します：
+        </p>
+        <ul>
+          <li><strong>ゲーム本体・ライブラリ・アセット取得</strong>：<code>piston-meta.mojang.com</code>, <code>piston-data.mojang.com</code>, <code>libraries.minecraft.net</code>, <code>resources.download.minecraft.net</code></li>
+          <li><strong>Mod Loader / 軽量化 Mod 取得</strong>：<code>meta.fabricmc.net</code>, <code>maven.fabricmc.net</code>, <code>api.modrinth.com</code>, <code>cdn.modrinth.com</code></li>
+          <li><strong>Microsoft / Xbox Live / Mojang 認証・セッション・スキン</strong>：<code>login.microsoftonline.com</code>, <code>user.auth.xboxlive.com</code>, <code>xsts.auth.xboxlive.com</code>, <code>api.minecraftservices.com</code>, <code>sessionserver.mojang.com</code>, <code>api.mojang.com</code>, <code>discovery.minecraftservices.com</code></li>
+        </ul>
+
+        <h2>4. 認証トークンの取り扱い</h2>
+        <p>
+          Microsoft ログイン（Device Code フロー）で取得されたアクセストークンやプロファイル情報は、ユーザーのブラウザ内部にのみ保持され、上記の公式認証・セッション API との直接通信にのみ使用されます。開発者または外部の第三者サーバーへ送信されることはありません。
+        </p>
+
+        <h2>5. 動作オリジンの厳格な限定</h2>
+        <p>
+          本拡張機能のコンテンツスクリプトおよびネットワークルールは <code>https://monalauncher-web.lolipop-now.app/*</code> 上でのみ動作し、他のウェブサイトの内容を読み取ったり、通信に干渉したりすることはありません。
+        </p>
+
+        <h2>6. ブラウザ内ローカル保存</h2>
+        <p>
+          ダウンロードされたゲームデータ、ワールドデータ、設定、ローカル認証セッションは、すべてユーザー自身のブラウザ内のストレージ（OPFS / IndexedDB / localStorage）に保存されます。ユーザーはブラウザの設定やサイトデータ削除機能からいつでも完全に削除できます。
+        </p>
+
+        <div class="disclaimer">
+          本サービスおよび本拡張機能は非公式プロジェクトです。NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+        </div>
+      </section>
+
+      <hr class="section-divider" />
+
+      <section id="en" lang="en">
+        <h2>Privacy Policy (English)</h2>
+
+        <h2>1. Scope</h2>
+        <p>
+          This Privacy Policy applies to the web application <strong>MonaLauncher Web Edition</strong> (<code>https://monalauncher-web.lolipop-now.app/</code>) and its companion browser extension <strong>MonaLauncher Web Helper</strong> ("the Extension").
+        </p>
+
+        <h2>2. Data Collection, Storage, and Sharing</h2>
+        <p>
+          <strong>We collect zero user data.</strong> Neither the web app nor the Extension collects, transmits, sells, or stores personal information, browsing history, analytics, telemetry, IP logs, or cookies on any developer server. There is no developer-operated proxy or relay backend.
+        </p>
+
+        <h2>3. Direct Communication Purpose</h2>
+        <p>
+          All API and file downloads are performed directly between your browser and the following official hosts solely to launch and run the game inside the browser:
+        </p>
+        <ul>
+          <li><strong>Game manifests, libraries &amp; assets:</strong> <code>piston-meta.mojang.com</code>, <code>piston-data.mojang.com</code>, <code>libraries.minecraft.net</code>, <code>resources.download.minecraft.net</code></li>
+          <li><strong>Mod loader &amp; optimization mods:</strong> <code>meta.fabricmc.net</code>, <code>maven.fabricmc.net</code>, <code>api.modrinth.com</code>, <code>cdn.modrinth.com</code></li>
+          <li><strong>Authentication, session &amp; skin APIs:</strong> <code>login.microsoftonline.com</code>, <code>user.auth.xboxlive.com</code>, <code>xsts.auth.xboxlive.com</code>, <code>api.minecraftservices.com</code>, <code>sessionserver.mojang.com</code>, <code>api.mojang.com</code>, <code>discovery.minecraftservices.com</code></li>
+        </ul>
+        <p>
+          The Extension strictly uses <code>declarativeNetRequestWithHostAccess</code> and background <code>fetch</code> exclusively for <code>https://monalauncher-web.lolipop-now.app/*</code> to satisfy browser CORS requirements when communicating directly with these hosts.
+        </p>
+
+        <h2>4. Authentication Tokens &amp; Local Storage</h2>
+        <p>
+          Authentication tokens obtained via Microsoft Device Code login remain strictly inside your browser's local storage and are sent only to official Microsoft, Xbox Live, and Mojang endpoints. Downloaded game files, world saves, and preferences are stored locally in your browser (OPFS / IndexedDB / localStorage) and can be cleared by you at any time.
+        </p>
+
+        <h2>5. Restriction to Authorized Origin</h2>
+        <p>
+          Content scripts and background message handlers reject any origin other than <code>https://monalauncher-web.lolipop-now.app</code>. The Extension never reads, modifies, or monitors unrelated tabs or websites.
+        </p>
+
+        <h2>6. Changes to This Policy</h2>
+        <p>
+          If this policy is updated, the revised version will be posted on this page with an updated effective date.
+        </p>
+
+        <div class="disclaimer">
+          Unofficial companion extension. NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+        </div>
+      </section>
+
+      <footer>
+        <span>制定日 / Effective Date: 2026-12-07</span>
+        <span>MonaLauncher Web Project</span>
+      </footer>
+    </main>
+  </body>
+</html>
