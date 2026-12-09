@@ -25,6 +25,9 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     private static final int OP_DRAW = 9;
     private static final int OP_DRAW_INDEXED = 10;
     private static final int OP_SET_VIEWPORT = 11;
+    private static final int OP_DRAW_INDIRECT = 12;
+    private static final int OP_DRAW_INDEXED_INDIRECT = 13;
+    private static final int OP_PUSH_CONSTANTS = 14;
 
     private static final int CAP = 8192;
 
@@ -139,7 +142,23 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void pushConstants(ByteBuffer value) {
-        // RenderPearl 26.4 uniforms use UBOs; push constants unused when size is 0.
+        if (value == null) return;
+        int len = Math.min(256, value.remaining());
+        if (len <= 0) return;
+        int words = (len + 3) >>> 2;
+        ensureRoom(3 + words);
+        cmdBuf[count++] = OP_PUSH_CONSTANTS;
+        cmdBuf[count++] = len;
+        cmdBuf[count++] = words;
+        int pos = value.position();
+        for (int w = 0; w < words; w++) {
+            int base = pos + (w << 2);
+            int b0 = base < pos + len ? (value.get(base) & 0xFF) : 0;
+            int b1 = base + 1 < pos + len ? (value.get(base + 1) & 0xFF) : 0;
+            int b2 = base + 2 < pos + len ? (value.get(base + 2) & 0xFF) : 0;
+            int b3 = base + 3 < pos + len ? (value.get(base + 3) & 0xFF) : 0;
+            cmdBuf[count++] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
     }
 
     @Override
@@ -231,7 +250,12 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void drawIndexedIndirect(GpuBufferSlice commands, int drawCount) {
-        throw new UnsupportedOperationException("drawIndexedIndirect disabled via DeviceFeatures");
+        if (commands == null || drawCount <= 0 || !(commands.buffer() instanceof WebGpuBuffer buf)) return;
+        ensureRoom(5);
+        cmdBuf[count++] = OP_DRAW_INDEXED_INDIRECT;
+        cmdBuf[count++] = buf.id();
+        writeLong(commands.offset());
+        cmdBuf[count++] = drawCount;
     }
 
     @Override
@@ -267,10 +291,19 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void drawIndirect(GpuBufferSlice commands, int drawCount) {
-        throw new UnsupportedOperationException("drawIndirect disabled via DeviceFeatures");
+        if (commands == null || drawCount <= 0 || !(commands.buffer() instanceof WebGpuBuffer buf)) return;
+        ensureRoom(5);
+        cmdBuf[count++] = OP_DRAW_INDIRECT;
+        cmdBuf[count++] = buf.id();
+        writeLong(commands.offset());
+        cmdBuf[count++] = drawCount;
     }
 
     @Override
     public void writeTimestamp(GpuQueryPool pool, int index) {
+        if (pool instanceof WebGpuQueryPool wgPool && wgPool.id() != 0 && index >= 0 && index < wgPool.size()) {
+            flush();
+            WebGpuBridge.writeTimestamp(wgPool.id(), index);
+        }
     }
 }

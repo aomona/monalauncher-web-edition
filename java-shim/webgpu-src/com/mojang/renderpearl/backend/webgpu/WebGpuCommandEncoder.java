@@ -406,6 +406,9 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
 
     @Override
     public void writeTimestamp(GpuQueryPool queryPool, int index) {
-        // Browser WebGPU timestamp-query optional; no-op when unrequested.
+        flushActivePass();
+        if (queryPool instanceof WebGpuQueryPool pool && pool.id() != 0 && index >= 0 && index < pool.size()) {
+            WebGpuBridge.writeTimestamp(pool.id(), index);
+        }
     }
 }

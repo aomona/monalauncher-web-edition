@@ -22,6 +22,12 @@ const OP_DISABLE_SCISSOR = 8;
 const OP_DRAW = 9;
 const OP_DRAW_INDEXED = 10;
 const OP_SET_VIEWPORT = 11;
+const OP_DRAW_INDIRECT = 12;
+const OP_DRAW_INDEXED_INDIRECT = 13;
+const OP_PUSH_CONSTANTS = 14;
+const PUSH_CONST_BINDING = 30;
+const PUSH_CONST_RING_SIZE = 65536;
+const PUSH_CONST_SLICE_SIZE = 256;
 
 // GpuBuffer usage constants (from com.mojang.renderpearl.api.buffers.GpuBuffer)
 const USAGE_MAP_READ = 1;
@@ -254,6 +260,7 @@ interface PipelineRec {
   specialized: Map<string, { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[] }>;
   bindGroups: Map<string, GPUBindGroup>;
   hasTextureUniforms: boolean;
+  hasPushConstants: boolean;
   lastSpecPassSig?: string;
   lastSpec?: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[] };
   lastBg?: GPUBindGroup;
@@ -306,10 +313,14 @@ function expandRgbBytes(src: Uint8Array, spec: FormatSpec, width: number, height
   return { bytes: out, bytesPerRow: dstRowBytes };
 }
 
-function formatSpecFor(formatOrd: number, device: GPUDevice): FormatSpec {
+function formatSpecFor(formatOrd: number, device: GPUDevice, forRenderAttachment = false): FormatSpec {
   const spec = GPU_FORMAT_TABLE[formatOrd] ?? GPU_FORMAT_TABLE[6];
   if (spec.gpu === 'depth32float-stencil8' && !device.features.has('depth32float-stencil8')) {
     return { ...spec, gpu: 'depth24plus-stencil8' };
+  }
+  // OIT depth-bounds passes blend into RGBA32_FLOAT; fall back to rgba16float if adapter lacks float32-blendable.
+  if (forRenderAttachment && spec.gpu === 'rgba32float' && !device.features.has('float32-blendable')) {
+    return GPU_FORMAT_TABLE[43];
   }
   return spec;
 }
@@ -351,7 +362,7 @@ export async function initWebGpuSession(
         : undefined);
 
     const optionalFeatures: string[] = [];
-    for (const feat of ['float32-filterable', 'depth32float-stencil8', 'indirect-first-instance']) {
+    for (const feat of ['float32-filterable', 'float32-blendable', 'depth32float-stencil8', 'indirect-first-instance', 'timestamp-query']) {
       if (adapter.features.has(feat)) optionalFeatures.push(feat);
     }
 
@@ -415,6 +426,7 @@ export async function initWebGpuSession(
 
 export interface WebGpuCoreOptions {
   onReadbackData?: (callbackId: number, dstBufId: number, dstOffset: number, data: Uint8Array) => void;
+  onQueryPoolData?: (poolId: number, values: BigInt64Array, valid: Uint8Array) => void;
   isWorldLoading?: () => boolean;
   isVisible?: () => boolean;
   onPresentComplete?: (frameTris: number) => void;
@@ -466,6 +478,24 @@ export function createWebGpuCore(
   const samplers = new Map<number, SamplerRec>();
   const pipelines = new Map<number, PipelineRec>();
   const shaderModules = new Map<string, { mod: GPUShaderModule; res: WgslTranslationResult }>();
+
+  interface QueryPoolRec {
+    id: number;
+    size: number;
+    querySet: GPUQuerySet | null;
+    resolveBuf: GPUBuffer | null;
+    readbackBuf: GPUBuffer | null;
+    values: BigInt64Array;
+    valid: Uint8Array;
+    dirtyStart: number;
+    dirtyEnd: number;
+    mappingInFlight: boolean;
+  }
+  const queryPools = new Map<number, QueryPoolRec>();
+  let pushConstBuf: GPUBuffer | null = null;
+  let pushConstCursor = 0;
+  let currentPushConstOffset = 0;
+  const pushConstScratch = new Uint32Array(PUSH_CONST_SLICE_SIZE / 4);
 
   let pendingDestroyBuffers: GPUBuffer[] = [];
   let pendingDestroyTextures: GPUTexture[] = [];
@@ -551,10 +581,42 @@ export function createWebGpuCore(
       activePass = null;
     }
     if (activeEncoder) {
+      for (const qp of queryPools.values()) {
+        if (qp.querySet && qp.resolveBuf && qp.readbackBuf && qp.dirtyEnd > qp.dirtyStart && !qp.mappingInFlight) {
+          const first = qp.dirtyStart;
+          const count = qp.dirtyEnd - qp.dirtyStart;
+          activeEncoder.resolveQuerySet(qp.querySet, first, count, qp.resolveBuf, first * 8);
+          activeEncoder.copyBufferToBuffer(qp.resolveBuf, first * 8, qp.readbackBuf, first * 8, count * 8);
+          qp.dirtyStart = qp.size;
+          qp.dirtyEnd = 0;
+          qp.mappingInFlight = true;
+          const capturedPool = qp;
+          pendingReadbackJobs.push(async () => {
+            try {
+              if (!capturedPool.readbackBuf) return;
+              await capturedPool.readbackBuf.mapAsync(GPUMapMode.READ);
+              const mapped = new BigInt64Array(capturedPool.readbackBuf.getMappedRange());
+              capturedPool.values.set(mapped);
+              capturedPool.valid.fill(1, first, first + count);
+              capturedPool.readbackBuf.unmap();
+              options?.onQueryPoolData?.(
+                capturedPool.id,
+                new BigInt64Array(capturedPool.values),
+                new Uint8Array(capturedPool.valid),
+              );
+            } catch {
+              // Pool may have been destroyed before mapAsync completed.
+            } finally {
+              capturedPool.mappingInFlight = false;
+            }
+          });
+        }
+      }
       const cmdBuf = activeEncoder.finish();
       activeEncoder = null;
       dev().queue.submit([cmdBuf]);
     }
+    pushConstCursor = 0;
     activeUsedBuffers.clear();
     activeUsedTextures.clear();
     if (pendingReadbackJobs.length > 0) {
@@ -649,6 +711,17 @@ export function createWebGpuCore(
       dummySampler = d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
     }
     return { buf: dummyUniformBuf, view: dummyTextureView, sampler: dummySampler };
+  }
+
+  function ensurePushConstBuf(): GPUBuffer {
+    if (!pushConstBuf) {
+      pushConstBuf = dev().createBuffer({
+        label: 'MineWeb PushConstRing',
+        size: PUSH_CONST_RING_SIZE,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+    return pushConstBuf;
   }
 
   function ensureBlitPipeline(): { layout: GPUBindGroupLayout; pipeline: GPURenderPipeline; sampler: GPUSampler } {
@@ -996,6 +1069,13 @@ struct _ClearParams {
         });
       }
     }
+    if (pipe.hasPushConstants) {
+      entries.push({
+        binding: PUSH_CONST_BINDING,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: 'uniform', hasDynamicOffset: true },
+      });
+    }
 
     const bgl = d.createBindGroupLayout({
       label: `BGL:${pipe.name}`,
@@ -1074,7 +1154,7 @@ struct _ClearParams {
   }
 
   function bindCurrentUniformGroup(pipe: PipelineRec, specPipe: { bgl: GPUBindGroupLayout; uboSlots: number[] }): void {
-    if (!activePass || pipe.uniforms.length === 0) return;
+    if (!activePass || (pipe.uniforms.length === 0 && !pipe.hasPushConstants)) return;
 
     const computeUboBindSize = (b: { bufId: number; offset: number; size: number } | null | undefined, bufRec: BufferRec | undefined): number => {
       if (!bufRec) return 256;
@@ -1128,6 +1208,15 @@ struct _ClearParams {
           cacheMatch = false;
         }
       }
+    }
+
+    if (pipe.hasPushConstants) {
+      if (dynCount >= dynamicOffsetScratch.length) {
+        const grown = new Uint32Array(dynamicOffsetScratch.length * 2);
+        grown.set(dynamicOffsetScratch);
+        dynamicOffsetScratch = grown;
+      }
+      dynamicOffsetScratch[dynCount++] = currentPushConstOffset;
     }
 
     if (cacheMatch) {
@@ -1204,6 +1293,16 @@ struct _ClearParams {
           entries.push({ binding: u.slot * 2, resource: viewRec ? viewRec.gpuView : dummy.view });
           entries.push({ binding: u.slot * 2 + 1, resource: sampRec ? sampRec.gpuSampler : dummy.sampler });
         }
+      }
+      if (pipe.hasPushConstants) {
+        entries.push({
+          binding: PUSH_CONST_BINDING,
+          resource: {
+            buffer: ensurePushConstBuf(),
+            offset: 0,
+            size: PUSH_CONST_SLICE_SIZE,
+          },
+        });
       }
       if (pipe.bindGroups.size > 128) pipe.bindGroups.clear();
       bg = dev().createBindGroup({ label: `BG:${pipe.name}`, layout: specPipe.bgl, entries });
@@ -1385,7 +1484,7 @@ struct _ClearParams {
 
     createTexture(_lib, label: string | null, usage: number, formatOrd: number, width: number, height: number, depthOrLayers: number, mipLevels: number): number {
       const d = dev();
-      const spec = formatSpecFor(formatOrd, d);
+      const spec = formatSpecFor(formatOrd, d, Boolean(usage & TEX_USAGE_RENDER_ATTACHMENT));
       const isCubemap = Boolean(usage & TEX_USAGE_CUBEMAP_COMPATIBLE) || depthOrLayers === 6;
       const layers = Math.max(1, depthOrLayers);
       let gpuUsage = GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
@@ -1858,6 +1957,9 @@ struct _ClearParams {
         specialized: new Map(),
         bindGroups: new Map(),
         hasTextureUniforms: uniforms.some((u) => u.type === UNI_COMBINED_IMAGE_SAMPLER),
+        hasPushConstants:
+          vert.res.bindings.some((b) => b.kind === 'push_constant') ||
+          Boolean(frag?.res.bindings.some((b) => b.kind === 'push_constant')),
       });
       return id;
     },
@@ -2465,6 +2567,66 @@ struct _ClearParams {
             recordDrawStats(1, Math.floor(indexCount / 3) * instanceCount);
             break;
           }
+          case OP_DRAW_INDIRECT: {
+            const bufId = cmdBuf[idx++];
+            const offLo = cmdBuf[idx++] >>> 0;
+            const offHi = cmdBuf[idx++];
+            const drawCount = cmdBuf[idx++];
+            const bRec = buffers.get(bufId);
+            if (!ensureBound() || !bRec || drawCount <= 0) break;
+            activeUsedBuffers.add(bufId);
+            const baseOff = offLo + offHi * 4294967296;
+            for (let di = 0; di < drawCount; di++) {
+              pass.drawIndirect(bRec.gpuBuffer, baseOff + di * 16);
+            }
+            recordDrawStats(drawCount, 0);
+            break;
+          }
+          case OP_DRAW_INDEXED_INDIRECT: {
+            const bufId = cmdBuf[idx++];
+            const offLo = cmdBuf[idx++] >>> 0;
+            const offHi = cmdBuf[idx++];
+            const drawCount = cmdBuf[idx++];
+            const bRec = buffers.get(bufId);
+            if (!ensureBound() || !currentIndexBuf || !bRec || drawCount <= 0) break;
+            if (quadIndexOverride) {
+              const ib = buffers.get(currentIndexBuf.bufId);
+              if (ib) pass.setIndexBuffer(ib.gpuBuffer, currentIndexBuf.format);
+              quadIndexOverride = false;
+            }
+            activeUsedBuffers.add(bufId);
+            const baseOff = offLo + offHi * 4294967296;
+            for (let di = 0; di < drawCount; di++) {
+              pass.drawIndexedIndirect(bRec.gpuBuffer, baseOff + di * 20);
+            }
+            recordDrawStats(drawCount, 0);
+            break;
+          }
+          case OP_PUSH_CONSTANTS: {
+            const byteLen = cmdBuf[idx++];
+            const words = cmdBuf[idx++];
+            const clampedWords = Math.min(words, pushConstScratch.length);
+            for (let wi = 0; wi < clampedWords; wi++) {
+              pushConstScratch[wi] = cmdBuf[idx + wi] >>> 0;
+            }
+            idx += words;
+            if (byteLen > 0) {
+              if (pushConstCursor + PUSH_CONST_SLICE_SIZE > PUSH_CONST_RING_SIZE) {
+                pushConstCursor = 0;
+              }
+              currentPushConstOffset = pushConstCursor;
+              pushConstCursor += PUSH_CONST_SLICE_SIZE;
+              dev().queue.writeBuffer(
+                ensurePushConstBuf(),
+                currentPushConstOffset,
+                pushConstScratch.buffer,
+                0,
+                Math.min(PUSH_CONST_SLICE_SIZE, (byteLen + 3) & ~3),
+              );
+              uniformDirty = true;
+            }
+            break;
+          }
           default:
             idx = count;
             break;
@@ -2625,6 +2787,99 @@ struct _ClearParams {
       options?.onPresentComplete?.(frameTris);
       void lastSubmitAt;
       return true;
+    },
+
+    createQueryPool(_lib, size: number): number {
+      const count = Math.max(1, size | 0);
+      const id = allocId();
+      const d = dev();
+      let querySet: GPUQuerySet | null = null;
+      let resolveBuf: GPUBuffer | null = null;
+      let readbackBuf: GPUBuffer | null = null;
+      if (d.features.has('timestamp-query') && typeof d.createQuerySet === 'function') {
+        try {
+          querySet = d.createQuerySet({ label: `MineWeb QP#${id}`, type: 'timestamp', count });
+          resolveBuf = d.createBuffer({
+            label: `MineWeb QPResolve#${id}`,
+            size: count * 8,
+            usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+          });
+          readbackBuf = d.createBuffer({
+            label: `MineWeb QPReadback#${id}`,
+            size: count * 8,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          });
+        } catch {
+          querySet?.destroy();
+          resolveBuf?.destroy();
+          readbackBuf?.destroy();
+          querySet = null;
+          resolveBuf = null;
+          readbackBuf = null;
+        }
+      }
+      queryPools.set(id, {
+        id,
+        size: count,
+        querySet,
+        resolveBuf,
+        readbackBuf,
+        values: new BigInt64Array(count),
+        valid: new Uint8Array(count),
+        dirtyStart: count,
+        dirtyEnd: 0,
+        mappingInFlight: false,
+      });
+      return id;
+    },
+
+    destroyQueryPool(_lib, poolId: number) {
+      const qp = queryPools.get(poolId);
+      if (!qp) return;
+      queryPools.delete(poolId);
+      if (qp.querySet) qp.querySet.destroy();
+      if (qp.resolveBuf) pendingDestroyBuffers.push(qp.resolveBuf);
+      if (qp.readbackBuf) pendingDestroyBuffers.push(qp.readbackBuf);
+      qp.readbackBuf = null;
+    },
+
+    writeTimestamp(_lib, poolId: number, index: number) {
+      const qp = queryPools.get(poolId);
+      if (!qp || index < 0 || index >= qp.size) return;
+      const enc = ensureEncoder();
+      if (qp.querySet && !activePass && typeof enc.writeTimestamp === 'function') {
+        try {
+          enc.writeTimestamp(qp.querySet, index);
+          if (index < qp.dirtyStart) qp.dirtyStart = index;
+          if (index + 1 > qp.dirtyEnd) qp.dirtyEnd = index + 1;
+          return;
+        } catch {
+          // Fall back to high-res monotonic clock below.
+        }
+      }
+      const ns = BigInt(Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) * 1_000_000));
+      qp.values[index] = ns;
+      qp.valid[index] = 1;
+      options?.onQueryPoolData?.(qp.id, new BigInt64Array(qp.values), new Uint8Array(qp.valid));
+    },
+
+    readQueryPool(_lib, poolId: number, start: number, count: number, outLo: Int32Array, outHi: Int32Array, outValid: Int32Array) {
+      const qp = queryPools.get(poolId);
+      if (!qp || !outLo || !outHi || !outValid) return;
+      const n = Math.min(count, qp.size - start, outLo.length, outHi.length, outValid.length);
+      for (let i = 0; i < n; i++) {
+        const idx = start + i;
+        if (idx >= 0 && qp.valid[idx]) {
+          const v = qp.values[idx];
+          outLo[i] = Number(BigInt.asIntN(32, v));
+          outHi[i] = Number(BigInt.asIntN(32, v >> 32n));
+          outValid[i] = 1;
+        } else {
+          outLo[i] = 0;
+          outHi[i] = 0;
+          outValid[i] = 0;
+        }
+      }
     },
   };
 

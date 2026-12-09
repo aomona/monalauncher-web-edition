@@ -21,7 +21,7 @@ import {
 
 export interface WgslBindingDesc {
   slot: number;
-  kind: 'uniform' | 'texture' | 'texel_buffer' | 'sampler';
+  kind: 'uniform' | 'push_constant' | 'texture' | 'texel_buffer' | 'sampler';
   binding: number;
   name: string;
 }
@@ -386,7 +386,8 @@ function translateBody(
     if (res.kind === UNIFORM_BUFFER || res.kind === PUSH_CONSTANT) {
       if (seenUbos.has(res.name)) continue;
       seenUbos.add(res.name);
-      const slot = allocateSlot(res);
+      const isPushConst = res.kind === PUSH_CONSTANT;
+      const slot = isPushConst ? 15 : allocateSlot(res);
       const uboVar = `_ubo_${slot}`;
       const structName = `_UboStruct_${slot}`;
       const fieldsOut: string[] = [];
@@ -417,7 +418,7 @@ function translateBody(
       }
       uboDecls.push(`struct ${structName} {\n${fieldsOut.join('\n')}\n};`);
       uboDecls.push(`@group(0) @binding(${slot * 2}) var<uniform> ${uboVar}: ${structName};`);
-      bindings.push({ slot, kind: 'uniform', binding: slot * 2, name: res.name });
+      bindings.push({ slot, kind: isPushConst ? 'push_constant' : 'uniform', binding: slot * 2, name: res.name });
     } else if (res.kind === SAMPLED_IMAGE || res.kind === SUBPASS_INPUT) {
       if (seenSamplers.has(res.name)) continue;
       seenSamplers.add(res.name);

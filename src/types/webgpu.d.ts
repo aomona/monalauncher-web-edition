@@ -194,6 +194,11 @@ interface GPUSampler {}
 interface GPUBindGroupLayout {}
 interface GPUPipelineLayout {}
 interface GPUBindGroup {}
+interface GPUQuerySet {
+  readonly type: 'occlusion' | 'timestamp';
+  readonly count: number;
+  destroy(): void;
+}
 
 interface GPUCompilationMessage {
   readonly message: string;
@@ -303,6 +308,8 @@ interface GPURenderPassEncoder {
   setStencilReference(reference: number): void;
   draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
   drawIndexed(indexCount: number, instanceCount?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number): void;
+  drawIndirect(indirectBuffer: GPUBuffer, indirectOffset: number): void;
+  drawIndexedIndirect(indirectBuffer: GPUBuffer, indirectOffset: number): void;
   pushDebugGroup(groupLabel: string): void;
   popDebugGroup(): void;
   end(): void;
@@ -334,6 +341,8 @@ interface GPUCommandEncoder {
   copyBufferToTexture(source: GPUImageCopyBuffer, destination: GPUImageCopyTexture, copySize: [number, number, number]): void;
   copyTextureToBuffer(source: GPUImageCopyTexture, destination: GPUImageCopyBuffer, copySize: [number, number, number]): void;
   copyTextureToTexture(source: GPUImageCopyTexture, destination: GPUImageCopyTexture, copySize: [number, number, number]): void;
+  writeTimestamp?(querySet: GPUQuerySet, queryIndex: number): void;
+  resolveQuerySet(querySet: GPUQuerySet, firstQuery: number, queryCount: number, destination: GPUBuffer, destinationOffset: number): void;
   finish(): GPUCommandBuffer;
 }
 
@@ -398,6 +407,7 @@ interface GPUDevice extends EventTarget {
   createPipelineLayout(descriptor: { label?: string; bindGroupLayouts: GPUBindGroupLayout[] }): GPUPipelineLayout;
   createBindGroup(descriptor: { label?: string; layout: GPUBindGroupLayout; entries: GPUBindGroupEntry[] }): GPUBindGroup;
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline;
+  createQuerySet(descriptor: { label?: string; type: 'occlusion' | 'timestamp'; count: number }): GPUQuerySet;
   createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
   destroy(): void;
 }

@@ -116,6 +116,7 @@ export async function initWebGpuRenderWorker(
   let markedRenderThread = false;
 
   const mapReadShadows = new Map<number, Uint8Array>();
+  const queryPoolCache = new Map<number, { values: BigInt64Array; valid: Uint8Array }>();
   const completedCallbackIds: number[] = [];
   const pendingErrors: string[] = [];
   const frameWaiters = new Map<number, () => void>();
@@ -187,6 +188,13 @@ export async function initWebGpuRenderWorker(
             shadow.set(bytes, msg.dstOffset);
           }
           completedCallbackIds.push(msg.callbackId);
+          break;
+        }
+        case 'queryPoolData': {
+          queryPoolCache.set(msg.poolId, {
+            values: new BigInt64Array(msg.values),
+            valid: new Uint8Array(msg.valid),
+          });
           break;
         }
         case 'stats': {
@@ -779,6 +787,50 @@ export async function initWebGpuRenderWorker(
       maybeFinishWorldLoading(lastFrameTris);
       setWantRender?.(true);
       return true;
+    },
+
+    createQueryPool(_lib: unknown, size: number): number {
+      const count = Math.max(1, size | 0);
+      const id = nextId++;
+      queryPoolCache.set(id, { values: new BigInt64Array(count), valid: new Uint8Array(count) });
+      pushOp({ op: 'createQueryPool', id, size: count });
+      return id;
+    },
+
+    destroyQueryPool(_lib: unknown, poolId: number): void {
+      queryPoolCache.delete(poolId);
+      pushOp({ op: 'destroyQueryPool', poolId });
+    },
+
+    writeTimestamp(_lib: unknown, poolId: number, index: number): void {
+      pushOp({ op: 'writeTimestamp', poolId, index });
+    },
+
+    readQueryPool(
+      _lib: unknown,
+      poolId: number,
+      start: number,
+      count: number,
+      outLo: Int32Array,
+      outHi: Int32Array,
+      outValid: Int32Array,
+    ): void {
+      const rec = queryPoolCache.get(poolId);
+      if (!rec || !outLo || !outHi || !outValid) return;
+      const n = Math.min(count, rec.values.length - start, outLo.length, outHi.length, outValid.length);
+      for (let i = 0; i < n; i++) {
+        const idx = start + i;
+        if (idx >= 0 && rec.valid[idx]) {
+          const v = rec.values[idx];
+          outLo[i] = Number(BigInt.asIntN(32, v));
+          outHi[i] = Number(BigInt.asIntN(32, v >> 32n));
+          outValid[i] = 1;
+        } else {
+          outLo[i] = 0;
+          outHi[i] = 0;
+          outValid[i] = 0;
+        }
+      }
     },
   };
 

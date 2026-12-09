@@ -66,7 +66,7 @@ public final class WebGpuDevice implements GpuDeviceBackend {
             true,  // multiDrawDirectInterleaved
             true,  // multiDrawDirectSeparate
             false, // multiDrawIndirect
-            false, // drawIndirect
+            true,  // drawIndirect
             true,  // nonZeroFirstInstance
             false  // persistentMapping
         );

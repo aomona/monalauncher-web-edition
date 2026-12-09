@@ -96,4 +96,9 @@ public final class WebGpuBridge {
     public static native void configureSurface(int width, int height);
     public static native void blitSurfaceFromTexture(int srcViewId);
     public static native boolean presentSurface();
+
+    public static native int createQueryPool(int size);
+    public static native void destroyQueryPool(int poolId);
+    public static native void writeTimestamp(int poolId, int index);
+    public static native void readQueryPool(int poolId, int start, int count, int[] outLo, int[] outHi, int[] outValid);
 }

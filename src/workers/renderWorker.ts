@@ -155,7 +155,10 @@ export type RenderWorkerOp =
   | { op: 'endRenderPass' }
   | { op: 'submitEncoder' }
   | { op: 'configureSurface'; width: number; height: number }
-  | { op: 'blitSurfaceFromTexture'; srcViewId: number };
+  | { op: 'blitSurfaceFromTexture'; srcViewId: number }
+  | { op: 'createQueryPool'; id: number; size: number }
+  | { op: 'destroyQueryPool'; poolId: number }
+  | { op: 'writeTimestamp'; poolId: number; index: number };
 
 export type RenderWorkerReq =
   | { type: 'init'; canvas: OffscreenCanvas }
@@ -180,6 +183,7 @@ export type RenderWorkerRes =
   | { type: 'initResult'; ok: false; error: string }
   | { type: 'frameDone'; frameSeq: number; frameTris: number }
   | { type: 'readback'; callbackId: number; dstBufId: number; dstOffset: number; data: ArrayBuffer }
+  | { type: 'queryPoolData'; poolId: number; values: ArrayBuffer; valid: ArrayBuffer }
   | { type: 'stats'; stats: Partial<MineWebRuntimeStats> }
   | { type: 'diagnostics'; diag: Partial<WorkerDiagnostics> }
   | { type: 'canvasBufferSize'; width: number; height: number }
@@ -446,6 +450,16 @@ function executeOp(op: RenderWorkerOp): void {
     case 'blitSurfaceFromTexture':
       n.Java_org_lwjgl_webgpu_WebGpuBridge_blitSurfaceFromTexture(null, op.srcViewId);
       break;
+    case 'createQueryPool':
+      core.setForcedNextId(op.id);
+      n.Java_org_lwjgl_webgpu_WebGpuBridge_createQueryPool(null, op.size);
+      break;
+    case 'destroyQueryPool':
+      n.Java_org_lwjgl_webgpu_WebGpuBridge_destroyQueryPool(null, op.poolId);
+      break;
+    case 'writeTimestamp':
+      n.Java_org_lwjgl_webgpu_WebGpuBridge_writeTimestamp(null, op.poolId, op.index);
+      break;
   }
 }
 
@@ -495,6 +509,17 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
           post({ type: 'readback', callbackId, dstBufId, dstOffset, data: data.buffer as ArrayBuffer }, [
             data.buffer as ArrayBuffer,
           ]);
+        },
+        onQueryPoolData: (poolId, values, valid) => {
+          post(
+            {
+              type: 'queryPoolData',
+              poolId,
+              values: values.buffer as ArrayBuffer,
+              valid: valid.buffer as ArrayBuffer,
+            },
+            [values.buffer as ArrayBuffer, valid.buffer as ArrayBuffer],
+          );
         },
       });
 
