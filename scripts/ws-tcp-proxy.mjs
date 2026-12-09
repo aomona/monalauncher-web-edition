@@ -297,9 +297,21 @@ const allowedListLabels = fixedTarget
 let activeConnections = 0;
 
 const server = http.createServer((req, res) => {
-  const pathname = (req.url || '/').split('?')[0];
+  const parsedReqUrl = (() => {
+    try {
+      return new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+  })();
+  const pathname = parsedReqUrl ? parsedReqUrl.pathname : (req.url || '/').split('?')[0];
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Type, ETag, Last-Modified, Content-Disposition, X-MineWeb-Http-Proxy',
+  );
   res.setHeader('Cache-Control', 'no-store');
 
   if ((req.method || 'GET').toUpperCase() === 'OPTIONS') {
@@ -321,6 +333,7 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         enabled: true,
+        httpProxy: true,
         path: config.path,
         mode: fixedTarget ? 'fixed-target' : 'allowlist',
         allowedServers: allowedListLabels,
@@ -328,6 +341,113 @@ const server = http.createServer((req, res) => {
         activeConnections,
       }),
     );
+    return;
+  }
+
+  if (pathname === '/http-proxy') {
+    res.setHeader('X-MineWeb-Http-Proxy', '1');
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.statusCode = 405;
+      res.end('Method Not Allowed\n');
+      return;
+    }
+    if (config.token) {
+      const providedToken = parsedReqUrl?.searchParams.get('token') || '';
+      if (!tokensEqual(providedToken, config.token)) {
+        res.statusCode = 403;
+        res.end('Invalid or missing proxy token\n');
+        return;
+      }
+    }
+    const targetRaw = (parsedReqUrl?.searchParams.get('url') || '').trim();
+    let targetUrl;
+    try {
+      targetUrl = new URL(targetRaw);
+    } catch {
+      res.statusCode = 400;
+      res.end('Invalid target URL\n');
+      return;
+    }
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+      res.statusCode = 400;
+      res.end('Only http/https URLs are allowed\n');
+      return;
+    }
+
+    const fwdHeaders = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      if (lower === 'x-mineweb-user-agent') {
+        fwdHeaders.set('user-agent', v);
+      } else if (
+        lower.startsWith('x-minecraft-') ||
+        lower === 'accept' ||
+        lower === 'if-none-match' ||
+        lower === 'if-modified-since'
+      ) {
+        fwdHeaders.set(lower, v);
+      }
+    }
+    if (!fwdHeaders.has('user-agent')) {
+      fwdHeaders.set('user-agent', 'Minecraft Java/26.4');
+    }
+
+    const ac = new AbortController();
+    const timeout = setTimeout(() => ac.abort(), 60_000);
+    req.once('close', () => ac.abort());
+
+    void (async () => {
+      try {
+        const upstream = await fetch(targetUrl.toString(), {
+          method,
+          headers: fwdHeaders,
+          redirect: 'follow',
+          signal: ac.signal,
+        });
+        clearTimeout(timeout);
+
+        res.statusCode = upstream.status;
+        for (const h of ['content-type', 'content-length', 'etag', 'last-modified', 'content-disposition']) {
+          const val = upstream.headers.get(h);
+          if (val) res.setHeader(h, val);
+        }
+
+        if (method === 'HEAD' || !upstream.body) {
+          res.end();
+          return;
+        }
+
+        const reader = upstream.body.getReader();
+        const MAX_HTTP_PROXY_BYTES = 265 * 1024 * 1024;
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > MAX_HTTP_PROXY_BYTES) {
+            reader.cancel().catch(() => {});
+            res.destroy(new Error('Upstream response exceeded 265 MiB limit'));
+            return;
+          }
+          if (!res.write(value)) {
+            await new Promise((resolve) => res.once('drain', resolve));
+          }
+        }
+        res.end();
+      } catch (err) {
+        clearTimeout(timeout);
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end(`HTTP proxy error: ${err instanceof Error ? err.message : String(err)}\n`);
+        } else {
+          res.destroy();
+        }
+      }
+    })();
     return;
   }
 

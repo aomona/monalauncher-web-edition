@@ -2,7 +2,7 @@ import { extensionFetch, extensionFetchRaw } from '../extension/bridge';
 import { createAllWebNatives } from '../natives/index';
 import { initWebGpuSession } from '../natives/webgpu';
 import { initWebGpuRenderWorker, type WebGpuWorkerHandle } from '../natives/webgpuProxy';
-import { configureMineWebNet, patchCheerpOSSource, resolveQuickPlayTarget } from '../natives/net';
+import { configureMineWebNet, fetchJavaHttp, patchCheerpOSSource, resolveQuickPlayTarget } from '../natives/net';
 import { createAes128Cfb8 } from '../natives/aesCfb8';
 import { preloadShaderCache } from '../natives/shader';
 import { getActiveCacheBackend, getCachedFile } from '../mojang/cache';
@@ -823,6 +823,7 @@ const CHEERPJ_UNSAFE_EXPORTS_PATCHED =
 const CHEERPJ_EXT_FETCH_TARGET =
   'c=aly;a=fetch(f,{method:r,body:p,headers:a}).then(c);return a;}';
 const CHEERPJ_EXT_FETCH_PATCHED =
+  'if(typeof globalThis.__mwFetchJavaHttp==="function"){c=aly;a=globalThis.__mwFetchJavaHttp(f,{method:r,body:p,headers:a}).then(c);return a;}' +
   'if(typeof f==="string"&&f.startsWith("http://textures.minecraft.net/"))f="https://"+f.slice(7);' +
   'var _ef=(typeof f==="string"&&(f.startsWith("https://discovery.minecraftservices.com/")||f.startsWith("https://sessionserver.mojang.com/")||f.startsWith("https://api.minecraftservices.com/")||f.startsWith("https://api.mojang.com/"))&&typeof globalThis.__mwExtensionFetch==="function")?globalThis.__mwExtensionFetch:fetch;' +
   'if(_ef!==fetch)self.__mwMojangExtFetched=(self.__mwMojangExtFetched||0)+1;' +
@@ -2043,6 +2044,8 @@ export async function runMinecraftRuntime(
     authMode: auth.mode,
     onLog: (level, msg) => log(level, msg),
   });
+  (globalThis as unknown as { __mwFetchJavaHttp?: typeof fetchJavaHttp }).__mwFetchJavaHttp =
+    fetchJavaHttp;
   (globalThis as unknown as { __mwCreateAes128Cfb8?: typeof createAes128Cfb8 }).__mwCreateAes128Cfb8 =
     createAes128Cfb8;
 

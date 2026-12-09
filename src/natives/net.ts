@@ -173,6 +173,138 @@ export function configureMineWebNet(config: MineWebNetConfig): void {
   );
 }
 
+function deriveHttpProxyBase(): string | null {
+  if (activeNetConfig.proxyMode !== 'custom') return null;
+  const raw = activeNetConfig.proxyUrl?.trim();
+  if (!raw) return null;
+  try {
+    const normalized = raw.replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:');
+    const u = new URL(normalized);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    u.pathname = '/http-proxy';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeInitHeaders(headers: HeadersInit | undefined): [string, string][] {
+  if (!headers) return [];
+  if (headers instanceof Headers) {
+    const out: [string, string][] = [];
+    headers.forEach((v, k) => out.push([k, v]));
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    return headers.map(([k, v]) => [String(k), String(v)]);
+  }
+  return Object.entries(headers).map(([k, v]) => [k, String(v)]);
+}
+
+const MOJANG_EXT_FETCH_PREFIXES = [
+  'https://discovery.minecraftservices.com/',
+  'https://sessionserver.mojang.com/',
+  'https://api.minecraftservices.com/',
+  'https://api.mojang.com/',
+];
+
+/**
+ * Fetch wrapper for CheerpJ Java `HttpURLConnection` requests.
+ * - Routes Mojang API hosts through the browser extension bridge.
+ * - Routes arbitrary external HTTP(S) URLs (such as Minecraft server resource packs)
+ *   through the configured WS-TCP proxy's `/http-proxy` endpoint to bypass CORS/Mixed-Content,
+ *   forwarding `X-Minecraft-*` and `User-Agent` headers.
+ * - Falls back to header-sanitized direct browser `fetch()` when no proxy is configured.
+ */
+export async function fetchJavaHttp(
+  rawUrl: string,
+  init?: RequestInit,
+): Promise<Response> {
+  let url = typeof rawUrl === 'string' ? rawUrl : String(rawUrl);
+  if (url.startsWith('http://textures.minecraft.net/')) {
+    url = 'https://' + url.slice(7);
+  }
+
+  const g = globalThis as unknown as {
+    __mwExtensionFetch?: (u: string, i?: RequestInit) => Promise<Response>;
+    __mwMojangExtFetched?: number;
+  };
+  if (
+    MOJANG_EXT_FETCH_PREFIXES.some((p) => url.startsWith(p)) &&
+    typeof g.__mwExtensionFetch === 'function'
+  ) {
+    g.__mwMojangExtFetched = (g.__mwMojangExtFetched || 0) + 1;
+    return await g.__mwExtensionFetch(url, init);
+  }
+
+  // Textures & same-origin URLs work directly via browser fetch
+  if (url.startsWith('https://textures.minecraft.net/')) {
+    return await fetch(url, init);
+  }
+
+  const method = (init?.method || 'GET').toUpperCase();
+  const isHttp = url.startsWith('http://') || url.startsWith('https://');
+  const httpProxyBase = isHttp && (method === 'GET' || method === 'HEAD') ? deriveHttpProxyBase() : null;
+
+  if (httpProxyBase) {
+    try {
+      const proxyUrl = new URL(httpProxyBase);
+      proxyUrl.searchParams.set('url', url);
+      if (activeNetConfig.proxyToken) {
+        proxyUrl.searchParams.set('token', activeNetConfig.proxyToken);
+      }
+      const fwdHeaders: Record<string, string> = {};
+      for (const [k, v] of normalizeInitHeaders(init?.headers)) {
+        const lower = k.toLowerCase();
+        if (lower === 'user-agent') {
+          fwdHeaders['X-MineWeb-User-Agent'] = v;
+        } else if (
+          lower.startsWith('x-minecraft-') ||
+          lower === 'accept' ||
+          lower === 'if-none-match' ||
+          lower === 'if-modified-since'
+        ) {
+          fwdHeaders[k] = v;
+        }
+      }
+      activeNetConfig.onLog?.('info', `[HTTP-Proxy] Downloading via local proxy: ${url}`);
+      const res = await fetch(proxyUrl.toString(), {
+        method,
+        headers: fwdHeaders,
+      });
+      if (res.headers.get('x-mineweb-http-proxy') === '1' || res.status !== 404) {
+        return res;
+      }
+    } catch (err) {
+      activeNetConfig.onLog?.(
+        'warn',
+        `[HTTP-Proxy] Proxy fetch failed for ${url}, falling back to direct fetch: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // Direct fallback: strip custom X-Minecraft-* / User-Agent headers on GET/HEAD to avoid
+  // unnecessary CORS preflights on CDNs that allow simple cross-origin GET requests.
+  if (isHttp && (method === 'GET' || method === 'HEAD')) {
+    try {
+      return await fetch(url, { method });
+    } catch (firstErr) {
+      if (url.startsWith('http://')) {
+        try {
+          return await fetch('https://' + url.slice(7), { method });
+        } catch {
+          // Throw original error below
+        }
+      }
+      throw firstErr;
+    }
+  }
+
+  return await fetch(url, init);
+}
+
 function canWriteNow(ch: WsChannelState): boolean {
   if (ch.state !== 'open' || ch.txShutdown) return false;
   if (ch.worker) {
