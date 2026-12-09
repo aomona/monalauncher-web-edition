@@ -26,15 +26,18 @@ import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.nio.file.ProviderMismatchException;
+import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
+import java.nio.file.Watchable;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.FileAttributeView;
 import java.nio.file.attribute.UserPrincipalLookupService;
 import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -42,6 +45,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * DefaultFileSystemProvider wrapper that supplies JVM-wide in-process FileLock tracking
@@ -322,7 +326,7 @@ public final class MineWebFileSystemProvider extends FileSystemProvider {
         @Override public String getSeparator() { return delegate.getSeparator(); }
         @Override public Iterable<FileStore> getFileStores() { return delegate.getFileStores(); }
         @Override public Set<String> supportedFileAttributeViews() { return delegate.supportedFileAttributeViews(); }
-        @Override public WatchService newWatchService() throws IOException { return delegate.newWatchService(); }
+        @Override public WatchService newWatchService() throws IOException { return new MineWebWatchService(); }
         @Override public UserPrincipalLookupService getUserPrincipalLookupService() {
             return delegate.getUserPrincipalLookupService();
         }
@@ -421,6 +425,9 @@ public final class MineWebFileSystemProvider extends FileSystemProvider {
         @Override
         public WatchKey register(WatchService watcher, WatchEvent.Kind<?>[] events, WatchEvent.Modifier... modifiers)
             throws IOException {
+            if (watcher instanceof MineWebWatchService mwWatcher) {
+                return mwWatcher.registerDir(this);
+            }
             return delegate.register(watcher, events, modifiers);
         }
 
@@ -606,5 +613,143 @@ public final class MineWebFileSystemProvider extends FileSystemProvider {
                 owner.removeLock(this);
             }
         }
+    }
+
+    /**
+     * Pure-Java polling WatchService so Resource Packs / Datapacks screens never invoke
+     * Linux inotify syscalls in CheerpJ, while still detecting live VFS uploads/deletions.
+     */
+    private static final class MineWebWatchService implements WatchService {
+        private volatile boolean closed = false;
+        private final List<PollingWatchKey> keys = new ArrayList<>();
+        private long lastScanMs = 0L;
+
+        synchronized WatchKey registerDir(Path dir) {
+            PollingWatchKey key = new PollingWatchKey(dir);
+            keys.add(key);
+            return key;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            synchronized (this) {
+                for (PollingWatchKey key : keys) {
+                    key.cancel();
+                }
+                keys.clear();
+            }
+        }
+
+        @Override
+        public synchronized WatchKey poll() {
+            if (closed) return null;
+            long now = System.currentTimeMillis();
+            if (now - lastScanMs < 500L) {
+                return null;
+            }
+            lastScanMs = now;
+            for (PollingWatchKey key : keys) {
+                if (key.isValid() && key.checkForChanges()) {
+                    return key;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public WatchKey poll(long timeout, TimeUnit unit) throws InterruptedException {
+            WatchKey k = poll();
+            if (k != null) return k;
+            long ms = Math.min(250L, Math.max(0L, unit.toMillis(timeout)));
+            if (ms > 0L) Thread.sleep(ms);
+            return poll();
+        }
+
+        @Override
+        public WatchKey take() throws InterruptedException {
+            while (!closed) {
+                WatchKey k = poll();
+                if (k != null) return k;
+                Thread.sleep(250L);
+            }
+            throw new java.nio.file.ClosedWatchServiceException();
+        }
+    }
+
+    private static final class PollingWatchKey implements WatchKey {
+        private final Path dir;
+        private volatile boolean valid = true;
+        private Map<String, Long> snapshot;
+        private List<WatchEvent<?>> pending = new ArrayList<>();
+
+        PollingWatchKey(Path dir) {
+            this.dir = dir;
+            this.snapshot = scanDir(dir);
+        }
+
+        private static Map<String, Long> scanDir(Path dir) {
+            Map<String, Long> map = new HashMap<>();
+            try (DirectoryStream<Path> ds = java.nio.file.Files.newDirectoryStream(dir)) {
+                for (Path child : ds) {
+                    Path fn = child.getFileName();
+                    if (fn == null) continue;
+                    long sig = 0L;
+                    try {
+                        sig = java.nio.file.Files.getLastModifiedTime(child).toMillis()
+                            ^ (java.nio.file.Files.isDirectory(child) ? 1L : java.nio.file.Files.size(child) * 31L);
+                    } catch (Throwable ignored) {}
+                    map.put(fn.toString(), sig);
+                }
+            } catch (Throwable ignored) {}
+            return map;
+        }
+
+        synchronized boolean checkForChanges() {
+            Map<String, Long> next = scanDir(dir);
+            if (next.equals(snapshot)) {
+                return !pending.isEmpty();
+            }
+            List<WatchEvent<?>> events = new ArrayList<>();
+            for (Map.Entry<String, Long> e : next.entrySet()) {
+                Long prev = snapshot.get(e.getKey());
+                if (prev == null) {
+                    events.add(new SimpleWatchEvent(StandardWatchEventKinds.ENTRY_CREATE, dir.getFileSystem().getPath(e.getKey())));
+                } else if (!prev.equals(e.getValue())) {
+                    events.add(new SimpleWatchEvent(StandardWatchEventKinds.ENTRY_MODIFY, dir.getFileSystem().getPath(e.getKey())));
+                }
+            }
+            for (String oldName : snapshot.keySet()) {
+                if (!next.containsKey(oldName)) {
+                    events.add(new SimpleWatchEvent(StandardWatchEventKinds.ENTRY_DELETE, dir.getFileSystem().getPath(oldName)));
+                }
+            }
+            snapshot = next;
+            pending.addAll(events);
+            return !pending.isEmpty();
+        }
+
+        @Override public boolean isValid() { return valid; }
+        @Override public synchronized List<WatchEvent<?>> pollEvents() {
+            if (pending.isEmpty()) return Collections.emptyList();
+            List<WatchEvent<?>> out = pending;
+            pending = new ArrayList<>();
+            return out;
+        }
+        @Override public boolean reset() { return valid; }
+        @Override public void cancel() { valid = false; }
+        @Override public Watchable watchable() { return dir; }
+    }
+
+    private static final class SimpleWatchEvent implements WatchEvent<Path> {
+        private final Kind<Path> kind;
+        private final Path context;
+        SimpleWatchEvent(Kind<Path> kind, Path context) {
+            this.kind = kind;
+            this.context = context;
+        }
+        @Override public Kind<Path> kind() { return kind; }
+        @Override public int count() { return 1; }
+        @Override public Path context() { return context; }
     }
 }
