@@ -6,6 +6,7 @@ import {
 import { installConsoleLogCapture, runMinecraftRuntime } from '../launcher/boot';
 import { ensureStorageReady } from '../mojang/cache';
 import type {
+  AudioOutputDeviceInfo,
   CanvasMetrics,
   VfsBridge,
   WorkerAudioBridge,
@@ -26,6 +27,7 @@ import {
 
 let launched = false;
 let activeVfsBridge: VfsBridge | null = null;
+let workerAudioDevices: AudioOutputDeviceInfo[] = [];
 let currentMetrics: CanvasMetrics = {
   rectWidth: 854,
   rectHeight: 480,
@@ -130,6 +132,9 @@ function handleInputMessage(event: WorkerInputEvent): void {
       currentMetrics.visible = event.visible;
       (globalThis as unknown as { __mwPageHidden?: boolean }).__mwPageHidden = !event.visible;
       break;
+    case 'audioDevices':
+      workerAudioDevices = event.devices;
+      return;
   }
   for (const listener of inputListeners) {
     listener(event);
@@ -227,6 +232,7 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
           processed: Atomics.load(sabView, base + 2),
         };
       },
+      getAudioDevices: () => workerAudioDevices,
     };
 
     emitDiagnostics();

@@ -96,6 +96,7 @@ export interface BootCallbacks {
   onDiagnostics?: (diag: Partial<WorkerDiagnostics>) => void;
   onOpenFileManager?: (path: string) => void;
   onVfsBridgeReady?: (bridge: VfsBridge) => void;
+  onGamepadChange?: (connected: boolean, name?: string) => void;
 }
 
 export interface LaunchOptions {
@@ -1869,6 +1870,7 @@ export async function runMinecraftRuntime(
     onDiagnostics: callbacks?.onDiagnostics,
     onOpenFileManager: callbacks?.onOpenFileManager,
     onVfsBridgeReady: callbacks?.onVfsBridgeReady,
+    onGamepadChange: callbacks?.onGamepadChange,
   };
 
   if (graphicsPref === 'auto' || graphicsPref === 'webgpu') {
@@ -2426,6 +2428,7 @@ export async function launchMinecraft263(
   });
   const inputHost = attachMainInputHost(canvas, worker, {
     onOpenFileManager: callbacks?.onOpenFileManager,
+    onGamepadChange: callbacks?.onGamepadChange,
   });
   const audioHost = createMainAudioHost();
 

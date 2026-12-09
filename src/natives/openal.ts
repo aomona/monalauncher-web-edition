@@ -1,9 +1,34 @@
 import {
   asLongNumber,
+  type AudioOutputDeviceInfo,
   type NativeRegistry,
   type WorkerAudioBridge,
   type WorkerAudioCommand,
 } from './contracts';
+
+export const DEFAULT_AUDIO_DEVICE_LABEL = 'Web Audio OpenAL (Default)';
+
+export async function enumerateAudioOutputDevices(): Promise<AudioOutputDeviceInfo[]> {
+  const result: AudioOutputDeviceInfo[] = [{ sinkId: '', label: DEFAULT_AUDIO_DEVICE_LABEL }];
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return result;
+  }
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const seenIds = new Set<string>(['', 'default']);
+    let unnamedIdx = 1;
+    for (const d of devs) {
+      if (d.kind !== 'audiooutput') continue;
+      if (!d.deviceId || seenIds.has(d.deviceId)) continue;
+      seenIds.add(d.deviceId);
+      const label = (d.label && d.label.trim()) || `Audio Output ${unnamedIdx++}`;
+      result.push({ sinkId: d.deviceId, label });
+    }
+  } catch {
+    // Permission or unsupported context -> keep default entry only.
+  }
+  return result;
+}
 
 type Long = bigint | number;
 
@@ -138,6 +163,7 @@ interface SourceRecord {
 
 export interface OpenALController {
   ensureAudioContext(): AudioContext | null;
+  setSinkId(sinkId: string): void;
   getSampleRate(): number;
   closeAll(): void;
   genBuffers(count: number): number[];
@@ -198,6 +224,21 @@ export function createOpenALController(options?: {
   let audioCtx: AudioContext | null = null;
   let masterGain: GainNode | null = null;
   let gestureInstalled = false;
+  let desiredSinkId = '';
+
+  function applySinkId(ctx: AudioContext | null, sinkId: string): void {
+    if (!ctx) return;
+    const sinkCtx = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+    if (typeof sinkCtx.setSinkId !== 'function') return;
+    try {
+      const p = sinkCtx.setSinkId(sinkId);
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch {
+      // Ignore unsupported/permission errors on setSinkId.
+    }
+  }
 
   let nextBufferId = 1;
   let nextSourceId = 1;
@@ -247,6 +288,9 @@ export function createOpenALController(options?: {
       masterGain = audioCtx.createGain();
       masterGain.gain.value = 1;
       masterGain.connect(audioCtx.destination);
+      if (desiredSinkId) {
+        applySinkId(audioCtx, desiredSinkId);
+      }
       installGestureResume();
       resumeAudio();
       return audioCtx;
@@ -503,6 +547,11 @@ export function createOpenALController(options?: {
 
   const controller: OpenALController = {
     ensureAudioContext,
+
+    setSinkId(sinkId: string): void {
+      desiredSinkId = sinkId || '';
+      applySinkId(audioCtx, desiredSinkId);
+    },
 
     getSampleRate(): number {
       return audioCtx?.sampleRate ?? 48000;
@@ -975,9 +1024,16 @@ export function createOpenALController(options?: {
 
     applyCommand(command: WorkerAudioCommand): void {
       switch (command.cmd) {
-        case 'alcOpen':
-          ensureAudioContext();
+        case 'alcOpen': {
+          const ctx = ensureAudioContext();
+          if (command.sinkId !== undefined) {
+            desiredSinkId = command.sinkId || '';
+          }
+          if (desiredSinkId) {
+            applySinkId(ctx, desiredSinkId);
+          }
           break;
+        }
         case 'alcClose':
           controller.closeAll();
           break;
@@ -1061,6 +1117,28 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
   const remoteSources = new Map<number, WorkerSourceMirror>();
   const controller = audioBridge ? null : createOpenALController();
 
+  let mainThreadDevices: AudioOutputDeviceInfo[] = [
+    { sinkId: '', label: DEFAULT_AUDIO_DEVICE_LABEL },
+  ];
+  let activeDeviceLabel = DEFAULT_AUDIO_DEVICE_LABEL;
+  if (!audioBridge) {
+    const refreshMainDevices = () => {
+      void enumerateAudioOutputDevices().then((list) => {
+        if (list.length > 0) mainThreadDevices = list;
+      });
+    };
+    refreshMainDevices();
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', refreshMainDevices);
+    }
+  }
+
+  function getKnownDevices(): AudioOutputDeviceInfo[] {
+    const list = audioBridge?.getAudioDevices?.();
+    if (list && list.length > 0) return list;
+    return mainThreadDevices;
+  }
+
   let lastAlcError = ALC_NO_ERROR;
   let lastAlError = AL_NO_ERROR;
 
@@ -1092,13 +1170,20 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
   return {
     Java_org_lwjgl_openal_OpenALBridge_alcOpenDevice(
       _lib: unknown,
-      _devName: string | null,
+      devName: string | null,
     ): number {
       lastAlcError = ALC_NO_ERROR;
+      const list = getKnownDevices();
+      const matched = devName
+        ? list.find((d) => d.label === devName || d.sinkId === devName)
+        : list[0];
+      const sinkId = matched?.sinkId ?? '';
+      activeDeviceLabel = matched?.label ?? list[0]?.label ?? DEFAULT_AUDIO_DEVICE_LABEL;
       if (audioBridge) {
-        audioBridge.send({ cmd: 'alcOpen', sampleRate: 48000 });
+        audioBridge.send({ cmd: 'alcOpen', sampleRate: 48000, sinkId });
       } else {
         controller!.ensureAudioContext();
+        controller!.setSinkId(sinkId);
       }
       const id = nextDeviceId++;
       devices.add(id);
@@ -1181,16 +1266,22 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
 
     Java_org_lwjgl_openal_OpenALBridge_alcGetString(
       _lib: unknown,
-      _dev: Long,
+      dev: Long,
       param: number,
     ): string {
+      const list = getKnownDevices();
+      const devId = asLongNumber(dev);
       switch (param) {
         case ALC_DEVICE_SPECIFIER:
+          if (devId !== 0) {
+            return activeDeviceLabel;
+          }
+          return `${list.map((d) => d.label).join('\0')}\0`;
         case ALC_ALL_DEVICES_SPECIFIER:
-          return 'Web Audio OpenAL\0';
+          return `${list.map((d) => d.label).join('\0')}\0`;
         case ALC_DEFAULT_DEVICE_SPECIFIER:
         case ALC_DEFAULT_ALL_DEVICES_SPECIFIER:
-          return 'Web Audio OpenAL';
+          return list[0]?.label ?? DEFAULT_AUDIO_DEVICE_LABEL;
         case ALC_EXTENSIONS:
           return Array.from(SUPPORTED_ALC_EXTENSIONS).join(' ');
         default:

@@ -45,6 +45,11 @@ export interface CanvasMetrics {
   speechAvailable?: boolean;
 }
 
+export interface AudioOutputDeviceInfo {
+  sinkId: string;
+  label: string;
+}
+
 export type WorkerInputEvent =
   | {
       kind: 'key';
@@ -98,7 +103,8 @@ export type WorkerInputEvent =
   | { kind: 'visibility'; visible: boolean }
   | { kind: 'metrics'; metrics: CanvasMetrics }
   | { kind: 'clipboard'; text: string }
-  | { kind: 'dropFiles'; files: { name: string; data: ArrayBuffer }[] };
+  | { kind: 'dropFiles'; files: { name: string; data: ArrayBuffer }[] }
+  | { kind: 'audioDevices'; devices: AudioOutputDeviceInfo[] };
 
 export type VfsOp = 'list' | 'read' | 'write' | 'delete' | 'mkdir';
 
@@ -137,7 +143,7 @@ export interface WorkerInputBridge {
 }
 
 export type WorkerAudioCommand =
-  | { cmd: 'alcOpen'; sampleRate: number }
+  | { cmd: 'alcOpen'; sampleRate: number; sinkId?: string }
   | { cmd: 'alcClose' }
   | { cmd: 'alBufferData'; bufferId: number; format: number; freq: number; pcm: ArrayBuffer }
   | { cmd: 'alDeleteBuffers'; bufferIds: number[] }
@@ -157,6 +163,7 @@ export type WorkerAudioCommand =
 export interface WorkerAudioBridge {
   send(command: WorkerAudioCommand, transfer?: Transferable[]): void;
   readSourceState(sourceId: number): { state: number; processed: number } | null;
+  getAudioDevices?(): AudioOutputDeviceInfo[];
 }
 
 export interface WorkerDiagnostics {
@@ -193,6 +200,7 @@ export interface MineWebCanvasHost {
   mountVfsFile?: (fullPath: string, data: Uint8Array) => void;
   onOpenFileManager?: (path: string) => void;
   onVfsBridgeReady?: (bridge: VfsBridge) => void;
+  onGamepadChange?: (connected: boolean, name?: string) => void;
 }
 
 /**

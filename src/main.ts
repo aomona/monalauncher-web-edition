@@ -228,6 +228,9 @@ function bootstrapApp(): void {
           onVfsBridgeReady: (bridge) => {
             gameShell.setVfsBridge(bridge);
           },
+          onGamepadChange: (connected, name) => {
+            gameShell.setGamepadConnected(connected, name);
+          },
         },
       });
 

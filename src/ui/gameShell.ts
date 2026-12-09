@@ -23,6 +23,7 @@ export interface GameShellController {
   setErrorBanner: (message: string | null) => void;
   setVfsBridge: (bridge: VfsBridge | null) => void;
   openFileManager: (path?: string) => void;
+  setGamepadConnected: (connected: boolean, name?: string) => void;
 }
 
 const MAX_LOG_LINES = 1500;
@@ -49,6 +50,7 @@ export function createGameShell(
           <span class="mw-stat-chip">Shaders <strong id="mw-stat-shaders">0</strong></span>
           <span class="mw-stat-chip">Tex <strong id="mw-stat-tex">0</strong></span>
           <span class="mw-stat-chip">GL Err <strong id="mw-stat-glerr">0</strong></span>
+          <span id="mw-gamepad-chip" class="mw-stat-chip is-hidden" title="Gamepad connected">Pad <strong>ON</strong></span>
         </div>
 
         <div class="mw-hud-actions">
@@ -132,6 +134,7 @@ export function createGameShell(
   const statShaders = root.querySelector<HTMLElement>('#mw-stat-shaders')!;
   const statTex = root.querySelector<HTMLElement>('#mw-stat-tex')!;
   const statGlErr = root.querySelector<HTMLElement>('#mw-stat-glerr')!;
+  const gamepadChip = root.querySelector<HTMLElement>('#mw-gamepad-chip')!;
 
   const bootOverlay = root.querySelector<HTMLElement>('#mw-boot-overlay')!;
   const bootOverlayText = root.querySelector<HTMLElement>('#mw-boot-overlay-text')!;
@@ -400,6 +403,12 @@ export function createGameShell(
     },
     openFileManager(path) {
       fileManager.open(path);
+    },
+    setGamepadConnected(connected, name) {
+      gamepadChip.classList.toggle('is-hidden', !connected);
+      if (connected && name) {
+        gamepadChip.title = `Gamepad: ${name}`;
+      }
     },
   };
 }

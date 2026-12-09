@@ -1,6 +1,7 @@
 import type { CanvasMetrics, WorkerAudioCommand, WorkerInputEvent } from '../natives/contracts';
-import { createOpenALController } from '../natives/openal';
+import { createOpenALController, enumerateAudioOutputDevices } from '../natives/openal';
 import { isEditableTarget, shouldPreventGameKeyDefault } from '../natives/sdl';
+import { attachGamepadController } from '../ui/gamepad';
 import { getEffectiveDpr, subscribeRenderScale } from '../ui/renderScale';
 import {
   AUDIO_SAB_BYTES,
@@ -43,6 +44,7 @@ export function getCanvasMetricsSnapshot(
 
 export interface MainInputHostOptions {
   onOpenFileManager?: (path: string) => void;
+  onGamepadChange?: (connected: boolean, name?: string) => void;
 }
 
 export interface MainInputHostHandle {
@@ -327,6 +329,19 @@ export function attachMainInputHost(
     }
   }
   const unsubscribeRenderScale = subscribeRenderScale(() => pushMetrics());
+  const gamepadHandle = attachGamepadController(canvas, postInput, options?.onGamepadChange);
+
+  const pushAudioDevices = (): void => {
+    void enumerateAudioOutputDevices().then((devices) => {
+      if (!disposed) {
+        postInput({ kind: 'audioDevices', devices });
+      }
+    });
+  };
+  pushAudioDevices();
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', pushAudioDevices);
+  }
   if (typeof requestAnimationFrame === 'function') {
     requestAnimationFrame(() => {
       if (!disposed) pushMetrics();
@@ -452,6 +467,10 @@ export function attachMainInputHost(
       resizeObserver?.disconnect();
       resizeObserver = null;
       unsubscribeRenderScale();
+      gamepadHandle.dispose();
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener) {
+        navigator.mediaDevices.removeEventListener('devicechange', pushAudioDevices);
+      }
     },
   };
 }

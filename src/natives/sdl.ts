@@ -9,6 +9,7 @@ import {
   type WorkerInputEvent,
 } from './contracts';
 import { getEffectiveDpr, subscribeRenderScale } from '../ui/renderScale';
+import { attachGamepadController, type GamepadControllerHandle } from '../ui/gamepad';
 
 type Long = bigint | number;
 
@@ -465,6 +466,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
   let lastEventText: string | null = null;
   let listenersInstalled = false;
   let unsubscribeInputBridge: (() => void) | null = null;
+  let domGamepadHandle: GamepadControllerHandle | null = null;
   let isPageVisible = host.inputBridge ? host.inputBridge.getMetrics().visible : true;
   let resizeObserver: ResizeObserver | null = null;
   let unsubscribeRenderScale: (() => void) | null = null;
@@ -1374,6 +1376,9 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
         }
       });
     }
+    if (!domGamepadHandle) {
+      domGamepadHandle = attachGamepadController(canvas, handleWorkerInputEvent, host.onGamepadChange);
+    }
   }
 
   function removeListeners(): void {
@@ -1423,6 +1428,10 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     if (unsubscribeRenderScale) {
       unsubscribeRenderScale();
       unsubscribeRenderScale = null;
+    }
+    if (domGamepadHandle) {
+      domGamepadHandle.dispose();
+      domGamepadHandle = null;
     }
   }
 
