@@ -7,6 +7,7 @@ import com.mojang.renderpearl.util.UncheckedAutoCloseable;
 import java.util.Collection;
 
 public interface GpuSurfaceBackend extends UncheckedAutoCloseable {
+    boolean isDXGI();
     void configure(GpuSurface.Configuration configuration) throws SurfaceException;
     boolean isSuboptimal();
     void acquireNextTexture() throws SurfaceException;

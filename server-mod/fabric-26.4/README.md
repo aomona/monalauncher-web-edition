@@ -1,6 +1,6 @@
-# MonaLauncher WebSocket Bridge (Fabric 26.3 Server Mod)
+# MonaLauncher WebSocket Bridge (Fabric 26.4 Server Mod)
 
-Minecraft 26.3 Fabric サーバーにそのまま `mods/` へ導入するだけで、**従来の Java Edition (TCP) クライアントと MonaLauncher Web Edition (WebSocket) クライアントの両方を同じサーバーポート (例: 25565) で受け付けられる**軽量 Mod です。
+Minecraft 26.4 Fabric サーバーにそのまま `mods/` へ導入するだけで、**従来の Java Edition (TCP) クライアントと MonaLauncher Web Edition (WebSocket) クライアントの両方を同じサーバーポート (例: 25565) で受け付けられる**軽量 Mod です。
 
 ## 特徴
 - **追加ポート・中央プロキシ不要**: `ServerConnectionListener` の Netty パイプライン先頭で通信を自動判別します。
@@ -9,8 +9,8 @@ Minecraft 26.3 Fabric サーバーにそのまま `mods/` へ導入するだけ�
 - **HTTPS (`wss://`) 対応**: Caddy / Nginx などのリバースプロキシを前段に置くだけで、`https://monalauncher-web.lolipop-now.app` から追加設定なしで接続できます。
 
 ## 導入手順
-1. [ランチャー設定] → [マルチプレイ] またはビルド済み `public/monalauncher-ws-server-fabric-26.3.jar` から JAR を取得します。
-2. Fabric Loader (`>=0.16.0`) を導入した **Minecraft 26.3** サーバーの `mods/` フォルダへコピーします。
+1. [ランチャー設定] → [マルチプレイ] またはビルド済み `public/monalauncher-ws-server-fabric-26.4.jar` から JAR を取得します。
+2. Fabric Loader (`>=0.16.0`) を導入した **Minecraft 26.4** サーバーの `mods/` フォルダへコピーします。
 3. サーバーを起動します（クライアント側の WebGPU 等は不要で、サーバー専用で動作します）。
 
 ## HTTPS (`wss://`) 公開設定例（Caddy）
@@ -42,4 +42,4 @@ example.com {
 ```bash
 pnpm run build:server-mod
 ```
-成果物は `public/monalauncher-ws-server-fabric-26.3.jar` に生成されます（JDK 21 以上が必要）。
+成果物は `public/monalauncher-ws-server-fabric-26.4.jar` に生成されます（JDK 21 以上が必要）。

@@ -2,6 +2,7 @@ package org.lwjgl.sdl;
 
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryUtil;
+import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -226,8 +227,20 @@ public final class SDLVideo {
     public static long SDL_GL_GetProcAddress(CharSequence name) {
         return "glGetError".contentEquals(name) ? 1L : SdlBridge.glGetProcAddress(name.toString());
     }
+    public static long SDL_GL_GetProcAddress(ByteBuffer name) {
+        if (name == null) return 0L;
+        String decoded = MemoryUtil.memASCII(name);
+        int nul = decoded.indexOf('\0');
+        return SDL_GL_GetProcAddress(nul >= 0 ? decoded.substring(0, nul) : decoded);
+    }
     public static boolean SDL_GL_LoadLibrary(CharSequence path) {
         return SdlBridge.glLoadLibrary(path == null ? null : path.toString());
+    }
+    public static boolean SDL_GL_LoadLibrary(ByteBuffer path) {
+        if (path == null) return SdlBridge.glLoadLibrary(null);
+        String decoded = MemoryUtil.memUTF8(path);
+        int nul = decoded.indexOf('\0');
+        return SdlBridge.glLoadLibrary(nul >= 0 ? decoded.substring(0, nul) : decoded);
     }
     public static boolean SDL_GL_MakeCurrent(long window, long context) { return SdlBridge.glMakeCurrent(window, context); }
     public static boolean SDL_GL_SetAttribute(int attr, int value) { return SdlBridge.glSetAttribute(attr, value); }
@@ -277,6 +290,7 @@ public final class SDLVideo {
     public static SDL_DisplayMode SDL_GetWindowFullscreenMode(long window) { return null; }
     public static boolean SDL_SetWindowFullscreenMode(long window, SDL_DisplayMode mode) { return mode == null; }
     public static long SDL_GetWindowFlags(long window) { return SdlBridge.getWindowFlags(window); }
+    public static int SDL_GetWindowProperties(long window) { return 0; }
     public static float SDL_GetWindowPixelDensity(long window) { return SdlBridge.getWindowPixelDensity(window); }
     public static boolean SDL_GetWindowPosition(long window, IntBuffer x, IntBuffer y) {
         int[] position = new int[2];
@@ -329,5 +343,6 @@ public final class SDLVideo {
         SdlBridge.setWindowTitle(window, title.toString());
         return true;
     }
+    public static boolean SDL_ShowWindow(long window) { return SdlBridge.showWindow(window); }
     public static boolean SDL_SyncWindow(long window) { return true; }
 }

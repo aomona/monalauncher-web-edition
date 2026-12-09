@@ -1346,6 +1346,42 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       return id;
     },
 
+    Java_org_lwjgl_sdl_SdlBridge_showWindow(_lib: unknown, win: Long): boolean {
+      const id = asLongNumber(win);
+      const record = windows.get(id);
+      if (!record) return false;
+      const wasHidden = record.hidden;
+      record.hidden = false;
+      visibleWindowId = id;
+      const canvas = host.canvas;
+      if (isDomCanvas(canvas) && canvas.tabIndex < 0) {
+        canvas.tabIndex = 0;
+      }
+      const { width: targetW, height: targetH } = getTargetCanvasSize(record.width, record.height);
+      record.width = targetW;
+      record.height = targetH;
+      canvas.width = targetW;
+      canvas.height = targetH;
+      host.inputBridge?.setCanvasBufferSize(targetW, targetH);
+      record.flags =
+        (record.flags | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_INPUT_FOCUS) &
+        ~SDL_WINDOW_HIDDEN;
+      host.onWindowTitle?.(record.title || 'Minecraft');
+      if (wasHidden) {
+        pushEvent({ type: SDL_EVENT_WINDOW_SHOWN, windowId: id });
+        pushEvent({ type: SDL_EVENT_WINDOW_EXPOSED, windowId: id });
+        pushEvent({ type: SDL_EVENT_WINDOW_FOCUS_GAINED, windowId: id });
+        pushEvent({ type: SDL_EVENT_WINDOW_RESIZED, windowId: id, data1: targetW, data2: targetH });
+        pushEvent({
+          type: SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
+          windowId: id,
+          data1: targetW,
+          data2: targetH,
+        });
+      }
+      return true;
+    },
+
     Java_org_lwjgl_sdl_SdlBridge_destroyWindow(_lib: unknown, win: Long): void {
       const winId = asLongNumber(win);
       const record = windows.get(winId);

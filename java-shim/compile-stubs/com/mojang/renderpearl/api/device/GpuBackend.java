@@ -5,5 +5,5 @@ public interface GpuBackend {
     void loadLibrary() throws BackendCreationException;
     void unloadLibrary();
     long createWindow(String title, int width, int height, long flags);
-    GpuDevice createDevice(GpuDebugOptions debugOptions) throws BackendCreationException;
+    GpuDevice createDevice(String appName, int appVersion, GpuDebugOptions debugOptions) throws BackendCreationException;
 }

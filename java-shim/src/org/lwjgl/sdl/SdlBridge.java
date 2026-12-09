@@ -8,6 +8,7 @@ public final class SdlBridge {
     public static native String getPlatform();
     public static native String getCurrentVideoDriver();
     public static native long createWindow(String title, int w, int h, long flags);
+    public static native boolean showWindow(long win);
     public static native void destroyWindow(long win);
     public static native long glCreateContext(long win);
     public static native boolean glDestroyContext(long ctx);

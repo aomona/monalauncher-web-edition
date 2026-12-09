@@ -4,15 +4,17 @@ const IR_MAGIC = 0x4d575350;
 export const LOCATION = 30;
 export const BINDING = 33;
 export const DESCRIPTOR_SET = 34;
+export const INPUT_ATTACHMENT_INDEX = 43;
 export const UNIFORM_BUFFER = 1;
 export const STAGE_INPUT = 3;
 export const STAGE_OUTPUT = 4;
+export const SUBPASS_INPUT = 5;
 export const SAMPLED_IMAGE = 7;
 export const PUSH_CONSTANT = 9;
 
 const SHADER_CACHE_DB = 'mineweb-shader-cache-v1';
 const SHADER_CACHE_STORE = 'entries';
-const SHADER_CACHE_VERSION = 'v1';
+const SHADER_CACHE_VERSION = 'v2';
 const MAX_SHADER_CACHE_ENTRIES = 600;
 
 interface ShaderCacheRecord {
@@ -497,6 +499,7 @@ const uniformBlockPattern = new RegExp(layoutPattern + String.raw`uniform\s+(\w+
 const interfacePattern = new RegExp(layoutPattern + '(' + qualifiersPattern + String.raw`)(in|out|uniform)\s+(` + qualifiersPattern
   + String.raw`)(\w+)\s+(\w+)` + arrayPattern + String.raw`\s*;`, 'y');
 const samplerType = /^[iu]?sampler(?:2D(?:Array|Shadow|ArrayShadow)?|3D|Cube(?:Shadow)?|Buffer)$/;
+const subpassType = /^[iu]?subpassInput$/;
 
 function dimensions(source: string, constants: Map<string, number>): number[] {
   return Array.from(source.matchAll(/\[([^\]]*)\]/g), match => evaluateInteger(tokens(match[1]), constants));
@@ -613,13 +616,23 @@ export function reflect(source: string): Resource[] {
       const variable = interfacePattern.exec(declarations);
       if (variable) {
         const [, layout = '', before, storage, after, type, name, array] = variable;
-        const kind = storage === 'in' ? STAGE_INPUT : storage === 'out' ? STAGE_OUTPUT : SAMPLED_IMAGE;
+        const kind = storage === 'in'
+          ? STAGE_INPUT
+          : storage === 'out'
+            ? STAGE_OUTPUT
+            : subpassType.test(type)
+              ? SUBPASS_INPUT
+              : SAMPLED_IMAGE;
         if (kind === SAMPLED_IMAGE && !samplerType.test(type)) continue;
         const location = layoutValue(layout, 'location', constants);
         add({
           start, end: interfacePattern.lastIndex, kind, name, type, qualifiers: (before + after).trim(), layout,
           array: dimensions(array, constants),
-          decoration: kind === SAMPLED_IMAGE ? {
+          decoration: kind === SUBPASS_INPUT ? {
+            [BINDING]: layoutValue(layout, 'binding', constants) ?? 0,
+            [DESCRIPTOR_SET]: layoutValue(layout, 'set', constants) ?? 0,
+            [INPUT_ATTACHMENT_INDEX]: layoutValue(layout, 'input_attachment_index', constants) ?? 0,
+          } : kind === SAMPLED_IMAGE ? {
             [BINDING]: layoutValue(layout, 'binding', constants) ?? 0,
             [DESCRIPTOR_SET]: layoutValue(layout, 'set', constants) ?? 0,
           } : location === undefined ? {} : { [LOCATION]: location },
@@ -820,7 +833,7 @@ function rewriteExpressions(source: string, renames: Map<string, string>): strin
   let expectedResult: GlslType | undefined;
   let index = 0;
   const peek = (ahead = 0) => stream[index + ahead]?.text ?? '';
-  const atType = (token: string) => scalarTypes.test(token) || samplerType.test(token) || structures.has(token);
+  const atType = (token: string) => scalarTypes.test(token) || samplerType.test(token) || subpassType.test(token) || structures.has(token);
   const consume = (token: string) => {
     if (!token || peek() !== token) return false;
     index++;
@@ -893,6 +906,24 @@ function rewriteExpressions(source: string, renames: Map<string, string>): strin
 
     const first = args[0]?.type;
     if (name === 'textureSize') return /(?:3D|Array)/.test(first ?? '') ? 'ivec3' : 'ivec2';
+    if (name === 'subpassLoad') {
+      return first?.startsWith('isubpass') || first?.startsWith('isampler') ? 'ivec4'
+        : first?.startsWith('usubpass') || first?.startsWith('usampler') ? 'uvec4' : 'vec4';
+    }
+    if (name === 'uintBitsToFloat' || name === 'intBitsToFloat') {
+      return first ? floatType(first) : 'float';
+    }
+    if (name === 'floatBitsToUint') {
+      return first?.startsWith('vec') ? 'u' + first : 'uint';
+    }
+    if (name === 'floatBitsToInt') {
+      return first?.startsWith('vec') ? 'i' + first : 'int';
+    }
+    if (name === 'inverse') return first;
+    if (name === 'transpose') {
+      const m = /^mat([234])x([234])$/.exec(first ?? '');
+      return m ? 'mat' + m[2] + 'x' + m[1] : first;
+    }
     if (/^(?:texture(?:Lod|Grad|Proj|Offset|LodOffset|ProjLod|ProjOffset)?|texelFetch(?:Offset)?)$/.test(name)) {
       if (name === 'textureLod' || name === 'textureLodOffset' || name === 'texture' || name === 'textureProj') coerce(args[2], 'float');
       return first?.includes('Shadow') ? 'float' : first?.startsWith('isampler') ? 'ivec4'
@@ -1154,7 +1185,21 @@ function rewriteExpressions(source: string, renames: Map<string, string>): strin
 
 
 function rewriteTextureBufferFetches(source: string, buffers: Set<string>): string {
-  const stream = tokenize(source);
+  // Rewrite [iu]?samplerBuffer function parameters to [iu]?sampler2D and track their names
+  const paramStream = tokenize(source);
+  const paramEdits: Edit[] = [];
+  for (let i = 0; i < paramStream.length; i++) {
+    const tok = paramStream[i];
+    if (/^[iu]?samplerBuffer$/.test(tok.text)) {
+      paramEdits.push({ start: tok.start, end: tok.end, text: tok.text.replace('Buffer', '2D') });
+      const nextTok = paramStream[i + 1];
+      if (nextTok && identifier.test(nextTok.text)) {
+        buffers.add(nextTok.text);
+      }
+    }
+  }
+  const normalized = paramEdits.length ? applyEdits(source, paramEdits) : source;
+  const stream = tokenize(normalized);
   const edits: Edit[] = [];
   let needsHelper = false;
   for (let i = 0; i + 5 < stream.length; i++) {
@@ -1165,7 +1210,7 @@ function rewriteTextureBufferFetches(source: string, buffers: Set<string>): stri
     const indexTokens = stream.slice(i + 4, close);
     const start = indexTokens[0].start;
     const end = indexTokens.at(-1)!.end;
-    const index = source.slice(start, end);
+    const index = normalized.slice(start, end);
     // Evaluate indices with a call or side effect only once.
     const needsSingleEvaluation = indexTokens.some((token, j) => /^(?:\+\+|--)$/.test(token.text) ||
       assignments.test(token.text) || (identifier.test(token.text) && indexTokens[j + 1]?.text === '('));
@@ -1175,10 +1220,28 @@ function rewriteTextureBufferFetches(source: string, buffers: Set<string>): stri
     edits.push({ start, end, text: coordinate + ', 0' });
     i = close;
   }
-  const rewritten = applyEdits(source, edits);
+  const rewritten = applyEdits(normalized, edits);
   return needsHelper
     ? 'ivec2 _mineweb_tbo_coord(int index) { return ivec2(index & 1023, index >> 10); }\n' + rewritten
     : rewritten;
+}
+
+function rewriteSubpassLoads(source: string): string {
+  const stream = tokenize(source);
+  const edits: Edit[] = [];
+  for (let i = 0; i + 3 < stream.length; i++) {
+    if (stream[i].text !== 'subpassLoad' || stream[i + 1].text !== '(') continue;
+    const close = matching(stream, i + 1, '(', ')');
+    if (close <= i + 2) continue;
+    const argText = source.slice(stream[i + 2].start, stream[close - 1].end);
+    edits.push({
+      start: stream[i].start,
+      end: stream[close].end,
+      text: 'texelFetch(' + argText + ', ivec2(gl_FragCoord.xy), 0)',
+    });
+    i = close;
+  }
+  return edits.length ? applyEdits(source, edits) : source;
 }
 
 function translate(compiler: Compiler): string {
@@ -1189,6 +1252,7 @@ function translate(compiler: Compiler): string {
     ['gl_InstanceIndex', 'gl_InstanceID'],
   ]);
   const buffers = new Set<string>();
+  let hasSubpassInput = false;
   const outputCopies: string[] = [];
 
   for (const resource of compiler.resources) {
@@ -1198,7 +1262,7 @@ function translate(compiler: Compiler): string {
     const explicitBinding = /\bbinding\b/.test(resource.layout) ||
       Boolean(resource.decoration[DESCRIPTOR_SET] || resource.decoration[BINDING]);
     const uniformName = explicitBinding ? '_uniform_' + descriptor : resource.name;
-    const name = compiler.names.get(resource.id) ?? (block ? resource.instance : resource.kind === SAMPLED_IMAGE
+    const name = compiler.names.get(resource.id) ?? (block ? resource.instance : (resource.kind === SAMPLED_IMAGE || resource.kind === SUBPASS_INPUT)
       ? uniformName : resource.name);
     const array = resource.array.map(size => '[' + size + ']').join('');
     let text: string;
@@ -1209,6 +1273,11 @@ function translate(compiler: Compiler): string {
       text = 'layout(' + packing + ') uniform ' + blockName + ' {' + resource.fields + '}' +
         (resource.instance ? ' ' + name + array : '') + ';';
       if (resource.instance && name && name !== resource.instance) renames.set(resource.instance, name);
+    } else if (resource.kind === SUBPASS_INPUT) {
+      const type = resource.type.replace('subpassInput', 'sampler2D');
+      text = 'uniform highp ' + type + ' ' + name + array + ';';
+      hasSubpassInput = true;
+      if (name && name !== resource.name) renames.set(resource.name, name);
     } else if (resource.kind === SAMPLED_IMAGE) {
       const buffer = resource.type.endsWith('Buffer');
       const type = buffer ? resource.type.replace('Buffer', '2D') : resource.type;
@@ -1250,6 +1319,7 @@ function translate(compiler: Compiler): string {
   body = sizeConstArrays(body);
 
   body = rewriteExpressions(body, renames);
+  if (hasSubpassInput) body = rewriteSubpassLoads(body);
   if (buffers.size) body = rewriteTextureBufferFetches(body, buffers);
   if (outputCopies.length) {
     body += '\nvoid main() {\n  _mineweb_fragment_main();\n  ' + outputCopies.join('\n  ') + '\n}\n';
@@ -1262,6 +1332,7 @@ function baseType(resource?: Resource): number {
   if (!resource) return 0;
   const type = resource.type;
   if (type === 'struct') return 15;
+  if (subpassType.test(type)) return 16;
   if (samplerType.test(type)) return 17;
   if (/^(?:bool|bvec)/.test(type)) return 2;
   if (/^(?:int|ivec)/.test(type)) return 7;
@@ -1370,6 +1441,7 @@ export function createShaderNatives(): NativeRegistry {
     getTypeArrayDim: (_lib, id: Long, typeId: number, dim: number) => byType(id, typeId)?.array[dim] ?? 0,
     getTypeImageDim(_lib, id: Long, typeId: number) {
       const type = byType(id, typeId)?.type ?? '';
+      if (subpassType.test(type)) return 6;
       if (type.endsWith('Buffer')) return 5;
       if (type.includes('Cube')) return 3;
       return type.endsWith('3D') ? 2 : 1;

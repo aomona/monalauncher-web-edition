@@ -8,8 +8,8 @@ public record DeviceLimits(
     int maxTextureSize,
     long maxMemoryAllocationSize,
     int maxMultiDrawDirectInterleavedDrawCount,
-    int maxColorAttachments,
-    int maxDrawIndirectDrawCount
+    int maxDrawIndirectDrawCount,
+    int maxTexelBufferElements
 ) {
     public int maxTextureSizeForFormat(GpuFormat format) {
         return maxTextureSize;

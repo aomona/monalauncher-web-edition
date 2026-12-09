@@ -93,6 +93,22 @@ type GPUPrimitiveTopology = 'point-list' | 'line-list' | 'line-strip' | 'triangl
 type GPUFrontFace = 'ccw' | 'cw';
 type GPUCullMode = 'none' | 'front' | 'back';
 type GPUCompareFunction = 'never' | 'less' | 'equal' | 'less-equal' | 'greater' | 'not-equal' | 'greater-equal' | 'always';
+type GPUStencilOperation =
+  | 'keep'
+  | 'zero'
+  | 'replace'
+  | 'invert'
+  | 'increment-clamp'
+  | 'decrement-clamp'
+  | 'increment-wrap'
+  | 'decrement-wrap';
+
+interface GPUStencilFaceState {
+  compare?: GPUCompareFunction;
+  failOp?: GPUStencilOperation;
+  depthFailOp?: GPUStencilOperation;
+  passOp?: GPUStencilOperation;
+}
 type GPUAddressMode = 'clamp-to-edge' | 'repeat' | 'mirror-repeat';
 type GPUFilterMode = 'nearest' | 'linear';
 type GPUBlendFactor =
@@ -238,6 +254,10 @@ interface GPURenderPipelineDescriptor {
     format: GPUTextureFormat;
     depthWriteEnabled?: boolean;
     depthCompare?: GPUCompareFunction;
+    stencilFront?: GPUStencilFaceState;
+    stencilBack?: GPUStencilFaceState;
+    stencilReadMask?: number;
+    stencilWriteMask?: number;
     depthBias?: number;
     depthBiasSlopeScale?: number;
     depthBiasClamp?: number;
@@ -280,6 +300,7 @@ interface GPURenderPassEncoder {
   setIndexBuffer(buffer: GPUBuffer, indexFormat: GPUIndexFormat, offset?: number, size?: number): void;
   setViewport(x: number, y: number, width: number, height: number, minDepth: number, maxDepth: number): void;
   setScissorRect(x: number, y: number, width: number, height: number): void;
+  setStencilReference(reference: number): void;
   draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
   drawIndexed(indexCount: number, instanceCount?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number): void;
   pushDebugGroup(groupLabel: string): void;

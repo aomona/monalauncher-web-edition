@@ -10,12 +10,17 @@ const webgpuSrcDir = join(root, 'java-shim', 'webgpu-src');
 const webgpuVanillaDir = join(root, 'java-shim', 'webgpu-vanilla');
 const webgpuFabricDir = join(root, 'java-shim', 'webgpu-fabric');
 const webgpuFabricResources = join(webgpuFabricDir, 'resources');
+const compatFabricDir = join(root, 'java-shim', 'compat-fabric');
+const compatFabricResources = join(compatFabricDir, 'resources');
+const compatVanillaDir = join(root, 'java-shim', 'compat-vanilla');
 
 const buildDir = join(root, 'java-shim', 'build');
 const outJar = join(root, 'public', 'lwjgl-web-shim.jar');
 const gameShimOutJar = join(root, 'public', 'mineweb-game-shim.jar');
 const webgpuVanillaOutJar = join(root, 'public', 'mineweb-webgpu-shim.jar');
 const webgpuFabricOutJar = join(root, 'public', 'mineweb-webgpu-fabric.jar');
+const compatFabricOutJar = join(root, 'public', 'mineweb-compat-fabric.jar');
+const compatVanillaOutJar = join(root, 'public', 'mineweb-compat-vanilla.jar');
 
 function collectJavaFiles(dir) {
   const files = [];
@@ -48,19 +53,26 @@ const vanillaClasses = join(workRoot, 'webgpu-vanilla');
 const fabricClasses = join(workRoot, 'webgpu-fabric');
 const vanillaStage = join(workRoot, 'stage-vanilla');
 const fabricStage = join(workRoot, 'stage-fabric');
+const compatClasses = join(workRoot, 'compat-fabric');
+const compatStage = join(workRoot, 'stage-compat');
+const compatVanillaClasses = join(workRoot, 'compat-vanilla');
 
-for (const d of [stubClasses, webgpuClasses, vanillaClasses, fabricClasses, vanillaStage, fabricStage]) {
+for (const d of [stubClasses, webgpuClasses, vanillaClasses, fabricClasses, vanillaStage, fabricStage, compatClasses, compatStage, compatVanillaClasses]) {
   mkdirSync(d, { recursive: true });
 }
 
 try {
   const allStubs = collectJavaFiles(stubsDir);
   const vkStubPrefix = join(stubsDir, 'org', 'lwjgl', 'vulkan');
-  const vkStubs = allStubs.filter((f) => f.startsWith(vkStubPrefix));
-  const otherStubs = allStubs.filter((f) => !f.startsWith(vkStubPrefix));
+  const jnaStubPrefix = join(stubsDir, 'com', 'sun', 'jna');
+  const authlibStubPrefix = join(stubsDir, 'com', 'mojang', 'authlib');
+  const isPreSrcStub = (f) =>
+    f.startsWith(vkStubPrefix) || f.startsWith(jnaStubPrefix) || f.startsWith(authlibStubPrefix);
+  const preSrcStubs = allStubs.filter(isPreSrcStub);
+  const otherStubs = allStubs.filter((f) => !isPreSrcStub(f));
 
-  if (vkStubs.length > 0) {
-    execFileSync('javac', ['--release', '21', '-d', stubClasses, ...vkStubs], {
+  if (preSrcStubs.length > 0) {
+    execFileSync('javac', ['--release', '21', '-d', stubClasses, ...preSrcStubs], {
       stdio: 'inherit',
     });
   }
@@ -68,7 +80,7 @@ try {
     stdio: 'inherit',
   });
   execFileSync('jar', ['cf', outJar, '-C', buildDir, '.'], { stdio: 'inherit' });
-  execFileSync('jar', ['cf', gameShimOutJar, '-C', buildDir, 'oshi'], { stdio: 'inherit' });
+  execFileSync('jar', ['cf', gameShimOutJar, '-C', buildDir, 'oshi', '-C', buildDir, 'com'], { stdio: 'inherit' });
 
   if (otherStubs.length > 0) {
     execFileSync(
@@ -121,10 +133,50 @@ try {
       execFileSync('jar', ['cf', webgpuFabricOutJar, '-C', fabricStage, '.'], { stdio: 'inherit' });
     }
   }
+
+  const compatFiles = collectJavaFiles(compatFabricDir).filter((f) => !f.startsWith(compatFabricResources));
+  if (compatFiles.length > 0) {
+    execFileSync(
+      'javac',
+      [
+        '--release',
+        '21',
+        '-cp',
+        [buildDir, stubClasses].join(delimiter),
+        '-d',
+        compatClasses,
+        ...compatFiles,
+      ],
+      { stdio: 'inherit' },
+    );
+    cpSync(compatClasses, compatStage, { recursive: true });
+    if (existsSync(compatFabricResources)) {
+      cpSync(compatFabricResources, compatStage, { recursive: true });
+    }
+    execFileSync('jar', ['cf', compatFabricOutJar, '-C', compatStage, '.'], { stdio: 'inherit' });
+  }
+
+  const compatVanillaFiles = collectJavaFiles(compatVanillaDir);
+  if (compatVanillaFiles.length > 0) {
+    execFileSync(
+      'javac',
+      [
+        '--release',
+        '21',
+        '-cp',
+        [buildDir, stubClasses].join(delimiter),
+        '-d',
+        compatVanillaClasses,
+        ...compatVanillaFiles,
+      ],
+      { stdio: 'inherit' },
+    );
+    execFileSync('jar', ['cf', compatVanillaOutJar, '-C', compatVanillaClasses, '.'], { stdio: 'inherit' });
+  }
 } finally {
   rmSync(workRoot, { recursive: true, force: true });
 }
 
 console.log(
-  `Built ${outJar}, ${gameShimOutJar}, ${webgpuVanillaOutJar}, and ${webgpuFabricOutJar} from ${javaFiles.length} base Java sources.`,
+  `Built ${outJar}, ${gameShimOutJar}, ${webgpuVanillaOutJar}, ${webgpuFabricOutJar}, ${compatFabricOutJar}, and ${compatVanillaOutJar} from ${javaFiles.length} base Java sources.`,
 );

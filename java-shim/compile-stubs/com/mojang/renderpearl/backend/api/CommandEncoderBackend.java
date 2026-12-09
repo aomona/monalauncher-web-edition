@@ -17,15 +17,14 @@ public interface CommandEncoderBackend {
     void submitRenderPass();
     void clearColorTexture(GpuTexture texture, Vector4fc color);
     void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc color, GpuTexture depthTexture, double depth);
-    void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc color, GpuTexture depthTexture, double depth, int x, int y, int width, int height, int mipLevel);
     void clearDepthTexture(GpuTexture texture, double depth);
+    void clearStencilTexture(GpuTexture texture, byte stencil);
     void writeToBuffer(GpuBufferSlice slice, ByteBuffer data);
     void copyToBuffer(GpuBufferSlice source, GpuBufferSlice destination);
     void writeToTexture(GpuTexture texture, ByteBuffer data, int mipLevel, int x, int y, int width, int height, int rowLength);
-    void copyBufferToTexture(GpuBufferSlice source, int offset, int rowStride, int imageHeight, int mipLevel, GpuTexture destination, int x, int y, int z, int width, int height, int depth);
-    void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, Runnable onComplete, int mipLevel);
-    void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, Runnable onComplete, int mipLevel, int x, int y, int width, int height, int z);
-    void copyTextureToTexture(GpuTexture source, GpuTexture destination, int mipLevel, int srcX, int srcY, int dstX, int dstY, int width, int height);
+    void copyBufferToTexture(GpuBufferSlice source, int sourceX, int sourceY, int sourceWidth, int sourceHeight, GpuTexture destination, int destinationX, int destinationY, int copyWidth, int copyHeight, int mipLevel, int arrayLayer);
+    void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, int mipLevel, int x, int y, int width, int height);
+    void copyTextureToTexture(GpuTexture source, GpuTexture destination, int mipLevel, int destX, int destY, int sourceX, int sourceY, int width, int height);
     GpuFence createFence();
     void writeTimestamp(GpuQueryPool queryPool, int index);
 }

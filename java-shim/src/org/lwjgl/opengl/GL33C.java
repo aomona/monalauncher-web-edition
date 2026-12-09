@@ -1521,6 +1521,11 @@ public final class GL33C {
         emit2(OP_CLEAR_DEPTH, (int) db, (int) (db >>> 32));
     }
 
+    public static void glClearStencil(int s) {
+        flushCommands();
+        WebGLBridge.glClearStencil(s);
+    }
+
     public static int glClientWaitSync(long sync, int flags, long timeout) {
         flushCommands();
         return WebGLBridge.glClientWaitSync(sync, flags, timeout);
@@ -1656,6 +1661,11 @@ public final class GL33C {
 
     public static void glDrawBuffer(int buf) {
         emit1(OP_DRAW_BUFFER, buf);
+    }
+
+    public static void glDrawBuffers(int buf) {
+        flushCommands();
+        WebGLBridge.glDrawBuffers(new int[]{ buf });
     }
 
     public static void glDrawBuffers(int[] bufs) {
@@ -1940,5 +1950,25 @@ public final class GL33C {
         viewportW = width;
         viewportH = height;
         emit4(OP_VIEWPORT, x, y, width, height);
+    }
+
+    public static void glStencilFuncSeparate(int face, int func, int ref, int mask) {
+        flushCommands();
+        WebGLBridge.glStencilFuncSeparate(face, func, ref, mask);
+    }
+
+    public static void glStencilMask(int mask) {
+        flushCommands();
+        WebGLBridge.glStencilMask(mask);
+    }
+
+    public static void glStencilMaskSeparate(int face, int mask) {
+        flushCommands();
+        WebGLBridge.glStencilMaskSeparate(face, mask);
+    }
+
+    public static void glStencilOpSeparate(int face, int sfail, int dpfail, int dppass) {
+        flushCommands();
+        WebGLBridge.glStencilOpSeparate(face, sfail, dpfail, dppass);
     }
 }

@@ -1,22 +1,33 @@
 package com.mojang.renderpearl.api.commands;
 
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import org.joml.Vector4fc;
 import java.util.List;
-import java.util.Optional;
-import java.util.OptionalDouble;
 import java.util.function.Supplier;
 
 public record RenderPassDescriptor(
     Supplier<String> label,
-    List<Attachment<Optional<Vector4fc>>> colorAttachments,
-    Attachment<OptionalDouble> depthAttachment,
+    RenderPassLayout layout,
+    List<Attachment> attachments,
     RenderPass.RenderArea renderArea
 ) {
-    public static Builder builder(Supplier<String> label) {
+    public static Builder builder(RenderPassLayout layout) {
         return new Builder();
     }
 
-    public record Attachment<T>(GpuTextureView textureView, T clearValue) {}
+    public static Builder builder(Supplier<String> label, RenderPassLayout layout) {
+        return new Builder();
+    }
+
+    public record Attachment(
+        GpuTextureView textureView,
+        boolean load,
+        boolean store,
+        ClearValue clearValue
+    ) {
+        public record ClearValue(Vector4fc color, float depth, byte stencil) {}
+    }
+
     public static final class Builder {}
 }

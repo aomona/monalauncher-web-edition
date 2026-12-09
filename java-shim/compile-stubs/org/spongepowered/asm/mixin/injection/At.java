@@ -7,5 +7,7 @@ import java.lang.annotation.RetentionPolicy;
 public @interface At {
     String value();
     String target() default "";
+    int opcode() default -1;
+    int ordinal() default -1;
     boolean remap() default true;
 }

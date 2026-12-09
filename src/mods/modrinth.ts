@@ -133,7 +133,7 @@ async function resolveModrinthVersionMeta(
   spec: OptimizationModSpec,
   mcVersion: string,
   signal?: AbortSignal,
-): Promise<ResolvedModFileMeta> {
+): Promise<ResolvedModFileMeta | null> {
   const stored = readStoredMeta(mcVersion, spec.slug);
   if (stored && Date.now() - stored.cachedAt < META_TTL_MS) {
     return stored;
@@ -148,9 +148,10 @@ async function resolveModrinthVersionMeta(
     const { response } = await fetchDirectResponse(directUrl, signal);
     const versions = (await response.json()) as ModrinthVersionEntry[];
     if (!Array.isArray(versions) || versions.length === 0) {
-      throw new Error(
-        `Modrinth に Minecraft ${mcVersion} (Fabric) 対応の ${spec.name} が見つかりませんでした。`,
+      console.warn(
+        `[MineWeb] Modrinth に Minecraft ${mcVersion} (Fabric) 対応の ${spec.name} がまだ公開されていないためスキップします。`,
       );
+      return null;
     }
 
     const picked = versions[0];
@@ -188,13 +189,13 @@ export async function downloadOptimizationMods(options: {
   onProgress?: (progress: DownloadProgress) => void;
 }): Promise<MountedModJar[]> {
   const { mcVersion, signal, onProgress } = options;
-  const totalCount = OPTIMIZATION_MOD_SPECS.length;
+  const specCount = OPTIMIZATION_MOD_SPECS.length;
 
   onProgress?.({
     stage: 'libraries',
     currentFile: 'Modrinth 軽量化 Mod 一覧を確認中...',
     completedFiles: 0,
-    totalFiles: totalCount,
+    totalFiles: specCount,
     downloadedBytes: 0,
     totalBytes: OPTIMIZATION_PACK_ESTIMATE_BYTES,
     sourceOrigin: 'api.modrinth.com',
@@ -205,9 +206,12 @@ export async function downloadOptimizationMods(options: {
   for (const spec of OPTIMIZATION_MOD_SPECS) {
     throwIfAborted(signal);
     const meta = await resolveModrinthVersionMeta(spec, mcVersion, signal);
-    resolvedList.push({ spec, meta });
+    if (meta) {
+      resolvedList.push({ spec, meta });
+    }
   }
 
+  const totalCount = resolvedList.length;
   const totalBytesEstimate = resolvedList.reduce((sum, item) => sum + item.meta.size, 0);
   const mods: MountedModJar[] = [];
   let completedFiles = 0;

@@ -32,7 +32,7 @@ public class VulkanBackend implements GpuBackend {
     }
 
     @Override
-    public GpuDevice createDevice(GpuDebugOptions debugOptions) throws BackendCreationException {
-        return WebGpuBackend.INSTANCE.createDevice(debugOptions);
+    public GpuDevice createDevice(String appName, int appVersion, GpuDebugOptions debugOptions) throws BackendCreationException {
+        return WebGpuBackend.INSTANCE.createDevice(appName, appVersion, debugOptions);
     }
 }

@@ -1,9 +1,8 @@
 package com.mojang.renderpearl.api.pipeline;
 
-import com.mojang.renderpearl.api.GpuFormat;
 import java.util.Optional;
 
-public record ColorTargetState(Optional<BlendFunction> blendFunction, GpuFormat format, int writeMask) {
+public record ColorTargetState(Optional<BlendFunction> blendFunction, int writeMask) {
     public static final int WRITE_RED = 1;
     public static final int WRITE_GREEN = 2;
     public static final int WRITE_BLUE = 4;

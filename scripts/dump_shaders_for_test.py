@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 from zipfile import ZipFile
 
-ROOT = Path("/tmp/mc263_inspect")
+ROOT = Path("/tmp/mc264_inspect")
 SHADER_PATH = re.compile(r"assets/[^/]+/shaders/.+\.(?:vsh|fsh|glsl)$")
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+(?:<([^>\n]+)>|"([^"\n]+)")[ \t]*(?://[^\n]*)?$', re.MULTILINE)
 

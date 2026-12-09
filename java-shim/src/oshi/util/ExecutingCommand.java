@@ -30,4 +30,12 @@ public final class ExecutingCommand {
     public static String getAnswerAt(String cmd2launch, int answerIdx) {
         return "";
     }
+
+    public static List<String> runPrivilegedNative(String cmdToRun) {
+        return Collections.emptyList();
+    }
+
+    public static String getFirstPrivilegedAnswer(String cmd2launch) {
+        return "";
+    }
 }

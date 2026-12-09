@@ -1,15 +1,15 @@
-package com.mojang.renderpearl.backend.api;
+package com.mojang.renderpearl.api.pipeline;
 
-import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.util.ShaderCompileException;
+import com.mojang.renderpearl.util.UncheckedAutoCloseable;
 import java.nio.ByteBuffer;
 import java.util.List;
 
-public interface SpvModule extends AutoCloseable {
-    @Override
-    void close();
+public interface SpvModule extends UncheckedAutoCloseable {
+    String name();
     ByteBuffer spv();
     ShaderType type();
+    String entryPoint();
     Reflection reflect() throws ShaderCompileException;
     Reflection getReflectionInfoIfAvailable();
 
@@ -28,6 +28,7 @@ public interface SpvModule extends AutoCloseable {
             void descriptorSetIndex(int set);
             int binding();
             void binding(int binding);
+            int inputAttachmentIndex();
         }
 
         interface InterfaceVariable {

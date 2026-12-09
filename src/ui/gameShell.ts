@@ -34,7 +34,7 @@ export function createGameShell(
         <div class="mw-hud-left">
           <span id="mw-game-dot" class="mw-status-dot is-booting" aria-hidden="true"></span>
           <div class="mw-hud-titles">
-            <span id="mw-game-title" class="mw-hud-title">MonaLauncher Web Edition · 26.3</span>
+            <span id="mw-game-title" class="mw-hud-title">MonaLauncher Web Edition · 26.4</span>
             <span id="mw-game-status" class="mw-hud-status mw-mono">初期化待機中...</span>
           </div>
         </div>

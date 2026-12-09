@@ -45,8 +45,8 @@ public final class WebGpuBackend implements GpuBackend {
     }
 
     @Override
-    public GpuDevice createDevice(GpuDebugOptions debugOptions) throws BackendCreationException {
+    public GpuDevice createDevice(String appName, int appVersion, GpuDebugOptions debugOptions) throws BackendCreationException {
         loadLibrary();
-        return new FrontendGpuDevice(new WebGpuDevice(debugOptions));
+        return new FrontendGpuDevice(new WebGpuDevice(debugOptions), debugOptions);
     }
 }

@@ -408,7 +408,7 @@ export function createOnboardingWidget(
             <span class="ml-badge ml-mono">はじめてのガイド</span>
           </div>
           <p class="ml-muted" style="margin:0;">
-            ブラウザだけで Minecraft: Java Edition 26.3 を始めるための 3 ステップ案内です（所要時間 約 1〜2 分）。
+            ブラウザだけで Minecraft: Java Edition 26.4 を始めるための 3 ステップ案内です（所要時間 約 1〜2 分）。
           </p>
         </header>
       `
@@ -443,7 +443,7 @@ export function createOnboardingWidget(
           <li class="ml-onboarding-point">
             <span class="ml-point-index" aria-hidden="true">01</span>
             <div class="ml-point-body">
-              <div class="ml-point-title">ブラウザだけで Java 版 26.3 が動作</div>
+              <div class="ml-point-title">ブラウザだけで Java 版 26.4 が動作</div>
               <div class="ml-muted">
                 WebAssembly (CheerpJ 5.0) と WebGPU / WebGL2 により、Java 実行環境を別途入れずにプレイできます。
               </div>

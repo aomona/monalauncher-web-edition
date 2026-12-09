@@ -9,7 +9,7 @@ import {
 
 export const MOJANG_VERSION_MANIFEST_URL =
   'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json';
-export const TARGET_MC_VERSION = '26.3';
+export const TARGET_MC_VERSION = '26.4';
 
 export type DownloadStage =
   | 'manifest'
@@ -186,6 +186,11 @@ export function shouldIncludeLibrary(lib: MojangLibraryEntry): boolean {
   }
   const name = lib.name ?? '';
   if (name.includes(':natives-') || name.includes('java-objc-bridge')) {
+    return false;
+  }
+  // Minecraft 26.4 splits OSHI 7.7 into oshi-common (includes pure-Java native-free Linux provider)
+  // and oshi-core-ffm (Java 25 Foreign Function & Memory native bindings unavailable in CheerpJ).
+  if (name.includes('oshi-core-ffm')) {
     return false;
   }
   // Skip platform-specific Netty or native classifier artifacts (e.g. :linux-x86_64, :osx-aarch_64)
@@ -432,7 +437,7 @@ export async function downloadMinecraft263(
     throw new Error(`公式マニフェストから Minecraft ${TARGET_MC_VERSION} が見つかりませんでした。`);
   }
 
-  // Stage 2: 26.3.json (direct from piston-meta.mojang.com + optional SHA-1 & cache)
+  // Stage 2: 26.4.json (direct from piston-meta.mojang.com + optional SHA-1 & cache)
   throwIfAborted(signal);
   emit({
     stage: 'version',
@@ -605,7 +610,7 @@ export async function downloadMinecraft263(
     }
   });
 
-  // Stage 5: Asset Index (34.json)
+  // Stage 5: Asset Index (36.json)
   throwIfAborted(signal);
   emit({
     stage: 'asset-index',

@@ -21,6 +21,7 @@ const OP_ENABLE_SCISSOR = 7;
 const OP_DISABLE_SCISSOR = 8;
 const OP_DRAW = 9;
 const OP_DRAW_INDEXED = 10;
+const OP_SET_VIEWPORT = 11;
 
 // GpuBuffer usage constants (from com.mojang.renderpearl.api.buffers.GpuBuffer)
 const USAGE_MAP_READ = 1;
@@ -41,6 +42,7 @@ const TEX_USAGE_CUBEMAP_COMPATIBLE = 16;
 const UNI_COMBINED_IMAGE_SAMPLER = 0;
 const UNI_UNIFORM_BUFFER = 1;
 const UNI_TEXEL_BUFFER = 2;
+const UNI_INPUT_ATTACHMENT = 3;
 
 const TBO_WIDTH = 1024;
 const SLAB_SHIFT = 30n;
@@ -154,6 +156,17 @@ const COMPARE_FUNCS: GPUCompareFunction[] = [
   'never',         // 7 NEVER_PASS
 ];
 
+const STENCIL_OPS: GPUStencilOperation[] = [
+  'keep',            // 0 KEEP
+  'zero',            // 1 ZERO
+  'replace',         // 2 REPLACE
+  'increment-clamp', // 3 INCREMENT_CLAMP
+  'decrement-clamp', // 4 DECREEMENT_CLAMP
+  'invert',          // 5 INVERT
+  'increment-wrap',  // 6 INCREMENT_WRAP
+  'decrement-wrap',  // 7 DECREMENT_WRAP
+];
+
 // Matches explicit codes from WebGpuBridge.java
 const TOPO_LINES = 0;
 const TOPO_DEBUG_LINES = 1;
@@ -187,6 +200,8 @@ interface TextureRec {
   mipLevels: number;
   usage: number;
   isCubemap: boolean;
+  destroyed: boolean;
+  liveViews: number;
 }
 
 interface TextureViewRec {
@@ -227,6 +242,12 @@ interface PipelineRec {
   depthWrite: boolean;
   depthBiasScale: number;
   depthBiasConst: number;
+  stencilEnabled: boolean;
+  stencilFront?: GPUStencilFaceState;
+  stencilBack?: GPUStencilFaceState;
+  stencilReadMask: number;
+  stencilWriteMask: number;
+  stencilRef: number;
   cullMode: GPUCullMode;
   topology: number;
   colorTargets: (Omit<GPUColorTargetState, 'format'> | null)[];
@@ -726,8 +747,11 @@ struct _ClearParams {
     colorFormat: GPUTextureFormat | null,
     depthFormat: GPUTextureFormat | null,
     hasStencil: boolean,
+    writeColor = true,
+    writeDepth = true,
+    writeStencil = hasStencil,
   ): GPURenderPipeline {
-    const key = `${colorFormat ?? 'none'}|${depthFormat ?? 'none'}|${hasStencil ? 1 : 0}`;
+    const key = `${colorFormat ?? 'none'}|${depthFormat ?? 'none'}|${hasStencil ? 1 : 0}|${writeColor ? 1 : 0}${writeDepth ? 1 : 0}${writeStencil ? 1 : 0}`;
     const existing = clearRectPipelines.get(key);
     if (existing) return existing;
 
@@ -742,7 +766,7 @@ struct _ClearParams {
             fragment: {
               module: mod,
               entryPoint: 'fsMain',
-              targets: [{ format: colorFormat, writeMask: GPUColorWrite.ALL }],
+              targets: [{ format: colorFormat, writeMask: writeColor ? GPUColorWrite.ALL : 0 }],
             },
           }
         : {}),
@@ -750,13 +774,13 @@ struct _ClearParams {
         ? {
             depthStencil: {
               format: depthFormat,
-              depthWriteEnabled: true,
+              depthWriteEnabled: writeDepth,
               depthCompare: 'always',
               ...(hasStencil
                 ? {
-                    stencilFront: { compare: 'always', passOp: 'zero' },
-                    stencilBack: { compare: 'always', passOp: 'zero' },
-                    stencilWriteMask: 0xff,
+                    stencilFront: { compare: 'always', passOp: writeStencil ? 'replace' : 'keep' },
+                    stencilBack: { compare: 'always', passOp: writeStencil ? 'replace' : 'keep' },
+                    stencilWriteMask: writeStencil ? 0xff : 0,
                   }
                 : {}),
             },
@@ -929,6 +953,23 @@ struct _ClearParams {
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
           texture: { sampleType: isInt ? 'sint' : isUint ? 'uint' : 'float', viewDimension: '2d' },
         });
+      } else if (u.type === UNI_INPUT_ATTACHMENT) {
+        const texBinding = pipe.fragWgsl?.bindings.find((b) => b.slot === u.slot && b.kind === 'texture') ??
+          pipe.vertWgsl.bindings.find((b) => b.slot === u.slot && b.kind === 'texture');
+        const texName = texBinding?.name ?? u.name;
+        const hasWgslDecl = (needle: string): boolean => Boolean(
+          pipe.fragWgsl?.wgsl.includes(needle) || pipe.vertWgsl.wgsl.includes(needle),
+        );
+        const isIntTex = hasWgslDecl(`var ${texName}: texture_2d<i32>`);
+        const isUintTex = hasWgslDecl(`var ${texName}: texture_2d<u32>`);
+        entries.push({
+          binding: u.slot * 2,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          texture: {
+            sampleType: isIntTex ? 'sint' : isUintTex ? 'uint' : 'unfilterable-float',
+            viewDimension: '2d',
+          },
+        });
       } else {
         const texBinding = pipe.fragWgsl?.bindings.find((b) => b.slot === u.slot && b.kind === 'texture') ??
           pipe.vertWgsl.bindings.find((b) => b.slot === u.slot && b.kind === 'texture');
@@ -992,12 +1033,24 @@ struct _ClearParams {
 
     if (activePassDepthFormat) {
       const hasBias = pipe.depthBiasConst !== 0 || pipe.depthBiasScale !== 0;
+      const isStencilOnly = activePassDepthFormat === 'stencil8';
+      const hasStencilFmt = isStencilOnly || activePassDepthFormat === 'depth24plus-stencil8' || activePassDepthFormat === 'depth32float-stencil8';
       desc.depthStencil = {
         format: activePassDepthFormat,
-        depthWriteEnabled: pipe.depthWrite,
-        depthCompare: pipe.depthCompare,
-        ...(hasBias && gpuTopo === 'triangle-list'
+        ...(isStencilOnly ? {} : {
+          depthWriteEnabled: pipe.depthWrite,
+          depthCompare: pipe.depthCompare,
+        }),
+        ...(hasBias && !isStencilOnly && gpuTopo === 'triangle-list'
           ? { depthBias: Math.round(pipe.depthBiasConst), depthBiasSlopeScale: pipe.depthBiasScale }
+          : {}),
+        ...(hasStencilFmt && pipe.stencilEnabled
+          ? {
+              stencilFront: pipe.stencilFront,
+              stencilBack: pipe.stencilBack,
+              stencilReadMask: pipe.stencilReadMask,
+              stencilWriteMask: pipe.stencilWriteMask,
+            }
           : {}),
       };
     }
@@ -1140,6 +1193,10 @@ struct _ClearParams {
           const fmtOrd = u.formatOrd >= 0 ? u.formatOrd : 25;
           const tView = bufRec ? ensureTboView(bufRec, fmtOrd) : dummy.view;
           entries.push({ binding: u.slot * 2, resource: tView });
+        } else if (u.type === UNI_INPUT_ATTACHMENT) {
+          const tv = currentBoundTexs[u.slot];
+          const viewRec = tv ? textureViews.get(tv.viewId) : undefined;
+          entries.push({ binding: u.slot * 2, resource: viewRec ? viewRec.gpuView : dummy.view });
         } else {
           const tv = currentBoundTexs[u.slot];
           const viewRec = tv ? textureViews.get(tv.viewId) : undefined;
@@ -1334,7 +1391,7 @@ struct _ClearParams {
       let gpuUsage = GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
       if (usage & TEX_USAGE_COPY_SRC) gpuUsage |= GPUTextureUsage.COPY_SRC;
       if (usage & TEX_USAGE_TEXTURE_BINDING) gpuUsage |= GPUTextureUsage.TEXTURE_BINDING;
-      if ((usage & TEX_USAGE_RENDER_ATTACHMENT) || spec.isDepth) gpuUsage |= GPUTextureUsage.RENDER_ATTACHMENT;
+      if ((usage & TEX_USAGE_RENDER_ATTACHMENT) || spec.isDepth || spec.hasStencil) gpuUsage |= GPUTextureUsage.RENDER_ATTACHMENT;
 
       const id = allocId();
       const tex = d.createTexture({
@@ -1356,16 +1413,21 @@ struct _ClearParams {
         mipLevels: Math.max(1, mipLevels),
         usage,
         isCubemap,
+        destroyed: false,
+        liveViews: 0,
       });
       return id;
     },
 
     destroyTexture(_lib, texId: number) {
       const rec = textures.get(texId);
-      if (!rec) return;
-      textures.delete(texId);
-      resourceDestroyEpoch++;
-      pendingDestroyTextures.push(rec.gpuTexture);
+      if (!rec || rec.destroyed) return;
+      rec.destroyed = true;
+      if (rec.liveViews <= 0) {
+        textures.delete(texId);
+        resourceDestroyEpoch++;
+        pendingDestroyTextures.push(rec.gpuTexture);
+      }
     },
 
     createTextureView(_lib, texId: number, baseMipLevel: number, mipLevels: number): number {
@@ -1381,6 +1443,7 @@ struct _ClearParams {
         baseArrayLayer: 0,
         arrayLayerCount: tex.depthOrLayers,
       });
+      tex.liveViews++;
       const id = allocId();
       textureViews.set(id, {
         id,
@@ -1401,6 +1464,14 @@ struct _ClearParams {
       if (rec) {
         blitBgCache.delete(rec.gpuView);
         resourceDestroyEpoch++;
+        const tex = textures.get(rec.texId);
+        if (tex) {
+          tex.liveViews = Math.max(0, tex.liveViews - 1);
+          if (tex.destroyed && tex.liveViews === 0) {
+            textures.delete(tex.id);
+            pendingDestroyTextures.push(tex.gpuTexture);
+          }
+        }
       }
       textureViews.delete(viewId);
     },
@@ -1437,39 +1508,41 @@ struct _ClearParams {
       }
     },
 
-    writeTextureAddr(_lib, texId: number, mipLevel: number, x: number, y: number, w: number, h: number, srcStride: number, formatOrd: number, memAddr: Long, byteLen: number) {
+    writeTextureAddr(_lib, texId: number, mipLevel: number, x: number, y: number, z: number, w: number, h: number, srcStride: number, formatOrd: number, memAddr: Long, byteLen: number) {
       const tex = textures.get(texId);
       if (!tex || w <= 0 || h <= 0) return;
       if (activeEncoder && !activePass && activeUsedTextures.has(texId)) {
         flushSubmit();
       }
+      const layer = Math.max(0, Math.min(tex.depthOrLayers - 1, z | 0));
       const spec = formatSpecFor(formatOrd, dev());
       const src = getArenaMemorySlice(memAddr, byteLen);
       const d = dev();
       if (spec.expandRgbToRgba) {
         const exp = expandRgbBytes(src, spec, w, h, srcStride);
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, 0] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: h }, [w, h, 1]);
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: h }, [w, h, 1]);
       } else {
         const bpr = (srcStride > 0 ? srcStride : w) * spec.bytesPerBlock;
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, 0] }, src, { bytesPerRow: bpr, rowsPerImage: h }, [w, h, 1]);
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, src, { bytesPerRow: bpr, rowsPerImage: h }, [w, h, 1]);
       }
     },
 
-    writeTextureBytes(_lib, texId: number, mipLevel: number, x: number, y: number, w: number, h: number, srcStride: number, formatOrd: number, data: Int8Array, srcOffset: number, byteLen: number) {
+    writeTextureBytes(_lib, texId: number, mipLevel: number, x: number, y: number, z: number, w: number, h: number, srcStride: number, formatOrd: number, data: Int8Array, srcOffset: number, byteLen: number) {
       const tex = textures.get(texId);
       if (!tex || !data || w <= 0 || h <= 0) return;
       if (activeEncoder && !activePass && activeUsedTextures.has(texId)) {
         flushSubmit();
       }
+      const layer = Math.max(0, Math.min(tex.depthOrLayers - 1, z | 0));
       const spec = formatSpecFor(formatOrd, dev());
       const src = new Uint8Array(data.buffer, data.byteOffset + srcOffset, byteLen);
       const d = dev();
       if (spec.expandRgbToRgba) {
         const exp = expandRgbBytes(src, spec, w, h, srcStride);
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, 0] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: h }, [w, h, 1]);
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: h }, [w, h, 1]);
       } else {
         const bpr = (srcStride > 0 ? srcStride : w) * spec.bytesPerBlock;
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, 0] }, src, { bytesPerRow: bpr, rowsPerImage: h }, [w, h, 1]);
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, src, { bytesPerRow: bpr, rowsPerImage: h }, [w, h, 1]);
       }
     },
 
@@ -1500,13 +1573,22 @@ struct _ClearParams {
       // or compute 256-aligned bytesPerRow copy if aligned, else temporary aligned staging buffer
       if (buf.shadow) {
         const sub = buf.shadow.subarray(off);
-        const bytes = spec.expandRgbToRgba ? expandRgbBytes(sub, spec, width, height, bufStride).bytes : sub;
-        dev().queue.writeTexture(
-          { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
-          bytes,
-          { bytesPerRow: width * spec.bytesPerBlock, rowsPerImage: height },
-          [width, height, depth],
-        );
+        if (spec.expandRgbToRgba) {
+          const exp = expandRgbBytes(sub, spec, width, height, bufStride);
+          dev().queue.writeTexture(
+            { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
+            exp.bytes,
+            { bytesPerRow: exp.bytesPerRow, rowsPerImage: height },
+            [width, height, depth],
+          );
+        } else {
+          dev().queue.writeTexture(
+            { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
+            sub,
+            { bytesPerRow: rawRowBytes, rowsPerImage: bufHeight > 0 ? bufHeight : height },
+            [width, height, depth],
+          );
+        }
         return;
       }
 
@@ -1613,6 +1695,7 @@ struct _ClearParams {
       vertIrBytes: Int8Array,
       fragIrBytes: Int8Array | null,
       uniformNamesJoined: string | null,
+      uniformBindings: Int32Array,
       uniformTypes: Int32Array,
       uniformFormats: Int32Array,
       vbSlots: Int32Array,
@@ -1626,6 +1709,7 @@ struct _ClearParams {
       depthWrite: number,
       depthBiasScale: number,
       depthBiasConst: number,
+      stencilParams: Int32Array,
       cull: number,
       topology: number,
       colorCount: number,
@@ -1638,10 +1722,11 @@ struct _ClearParams {
       const uLen = uniformTypes?.length ?? splitNames.length;
       for (let i = 0; i < uLen; i++) {
         const uName = splitNames[i] || `u_${i}`;
+        const slot = uniformBindings && i < uniformBindings.length ? uniformBindings[i] : i;
         const uType = uniformTypes?.[i] ?? UNI_UNIFORM_BUFFER;
         const formatOrd = uniformFormats?.[i] ?? -1;
-        uniforms.push({ slot: i, name: uName, type: uType, formatOrd });
-        uniformBindingMap.set(uName, i);
+        uniforms.push({ slot, name: uName, type: uType, formatOrd });
+        uniformBindingMap.set(uName, slot);
       }
 
       const d = dev();
@@ -1726,6 +1811,27 @@ struct _ClearParams {
         });
       }
 
+      const stencilEnabled = Boolean(stencilParams && stencilParams.length >= 15 && stencilParams[0] === 1);
+      const stencilFront: GPUStencilFaceState | undefined = stencilEnabled
+        ? {
+            failOp: STENCIL_OPS[stencilParams[1]] ?? 'keep',
+            passOp: STENCIL_OPS[stencilParams[2]] ?? 'keep',
+            depthFailOp: STENCIL_OPS[stencilParams[3]] ?? 'keep',
+            compare: COMPARE_FUNCS[stencilParams[4]] ?? 'always',
+          }
+        : undefined;
+      const stencilBack: GPUStencilFaceState | undefined = stencilEnabled
+        ? {
+            failOp: STENCIL_OPS[stencilParams[8]] ?? 'keep',
+            passOp: STENCIL_OPS[stencilParams[9]] ?? 'keep',
+            depthFailOp: STENCIL_OPS[stencilParams[10]] ?? 'keep',
+            compare: COMPARE_FUNCS[stencilParams[11]] ?? 'always',
+          }
+        : undefined;
+      const stencilReadMask = stencilEnabled ? (stencilParams[5] & 0xff) : 0xff;
+      const stencilWriteMask = stencilEnabled ? (stencilParams[6] & 0xff) : 0xff;
+      const stencilRef = stencilEnabled ? (stencilParams[7] & 0xff) : 0;
+
       const id = allocId();
       pipelines.set(id, {
         id,
@@ -1740,6 +1846,12 @@ struct _ClearParams {
         depthWrite: depthWrite !== 0,
         depthBiasScale,
         depthBiasConst,
+        stencilEnabled,
+        stencilFront,
+        stencilBack,
+        stencilReadMask,
+        stencilWriteMask,
+        stencilRef,
         cullMode: cull ? 'back' : 'none',
         topology,
         colorTargets,
@@ -1802,7 +1914,39 @@ struct _ClearParams {
           depthClearValue: clampedDepth,
           depthLoadOp: 'clear',
           depthStoreOp: 'store',
-          ...(spec.hasStencil ? { stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: 'store' } : {}),
+          ...(spec.hasStencil ? { stencilLoadOp: 'load', stencilStoreOp: 'store' } : {}),
+        },
+      });
+      pass.end();
+    },
+
+    clearStencilTexture(_lib, texId: number, stencil: number) {
+      const tex = textures.get(texId);
+      if (!tex) return;
+      if (activePass) {
+        activePass.end();
+        activePass = null;
+      }
+      activeUsedTextures.add(texId);
+      const spec = formatSpecFor(tex.formatOrd, dev());
+      if (!spec.hasStencil) return;
+      const view = tex.gpuTexture.createView({
+        dimension: '2d',
+        aspect: 'all',
+        baseMipLevel: 0,
+        mipLevelCount: 1,
+        baseArrayLayer: 0,
+        arrayLayerCount: 1,
+      });
+      const pass = ensureEncoder().beginRenderPass({
+        label: 'ClearStencil',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view,
+          ...(spec.isDepth ? { depthLoadOp: 'load', depthStoreOp: 'store' } : {}),
+          stencilClearValue: stencil & 0xff,
+          stencilLoadOp: 'clear',
+          stencilStoreOp: 'store',
         },
       });
       pass.end();
@@ -1969,6 +2113,8 @@ struct _ClearParams {
       depthViewId: number,
       hasDepthClear: number,
       depthClear: number,
+      hasStencilClear: number,
+      stencilClear: number,
       areaX: number,
       areaY: number,
       areaW: number,
@@ -1983,6 +2129,8 @@ struct _ClearParams {
       const colorFormats: (GPUTextureFormat | null)[] = [];
       let targetW = 1;
       let targetH = 1;
+      let anyColorClear = false;
+      let firstClearColor: [number, number, number, number] = [0, 0, 0, 0];
 
       for (let i = 0; i < colorCount; i++) {
         const vid = colorViewIds[i];
@@ -1998,6 +2146,12 @@ struct _ClearParams {
         colorFormats.push(vRec.format);
         const clear = Boolean(hasColorClear?.[i]);
         const cBase = i * 4;
+        if (clear) {
+          anyColorClear = true;
+          if (i === 0 && colorClears) {
+            firstClearColor = [colorClears[cBase], colorClears[cBase + 1], colorClears[cBase + 2], colorClears[cBase + 3]];
+          }
+        }
         colorAttachments.push({
           view: vRec.gpuView,
           loadOp: clear ? 'clear' : 'load',
@@ -2008,6 +2162,9 @@ struct _ClearParams {
 
       let depthStencilAttachment: GPURenderPassDepthStencilAttachment | undefined;
       let depthFormat: GPUTextureFormat | null = null;
+      let depthHasStencil = false;
+      const dClear = hasDepthClear !== 0;
+      const sClear = hasStencilClear !== 0;
       if (depthViewId) {
         const dvRec = textureViews.get(depthViewId);
         if (dvRec) {
@@ -2019,18 +2176,62 @@ struct _ClearParams {
           const dTex = textures.get(dvRec.texId);
           const spec = dTex ? formatSpecFor(dTex.formatOrd, dev()) : undefined;
           depthFormat = dvRec.format;
+          depthHasStencil = Boolean(spec?.hasStencil);
           // For depth+stencil attachments in WebGPU, use the full-aspect texture view for RenderPass
           const passDepthView = dTex && spec?.hasStencil
             ? dTex.gpuTexture.createView({ aspect: 'all', baseMipLevel: dvRec.baseMip, mipLevelCount: dvRec.mipLevels })
             : dvRec.gpuView;
-          const dClear = hasDepthClear !== 0;
           depthStencilAttachment = {
             view: passDepthView,
-            depthLoadOp: dClear ? 'clear' : 'load',
-            depthStoreOp: 'store',
-            ...(dClear ? { depthClearValue: depthClear } : {}),
-            ...(spec?.hasStencil ? { stencilLoadOp: dClear ? 'clear' : 'load', stencilStoreOp: 'store', ...(dClear ? { stencilClearValue: 0 } : {}) } : {}),
+            ...(spec?.isDepth !== false
+              ? {
+                  depthLoadOp: dClear ? 'clear' : 'load',
+                  depthStoreOp: 'store',
+                  ...(dClear ? { depthClearValue: depthClear } : {}),
+                }
+              : {}),
+            ...(spec?.hasStencil
+              ? {
+                  stencilLoadOp: sClear ? 'clear' : 'load',
+                  stencilStoreOp: 'store',
+                  ...(sClear ? { stencilClearValue: stencilClear & 0xff } : {}),
+                }
+              : {}),
           };
+        }
+      }
+
+      const rawW = areaW > 0 ? areaW : targetW;
+      const rawH = areaH > 0 ? areaH : targetH;
+      const sx = Math.max(0, Math.min(targetW, areaX));
+      const sy = Math.max(0, Math.min(targetH, areaY));
+      const sw = Math.max(0, Math.min(targetW - sx, areaX < 0 ? rawW + areaX : rawW));
+      const sh = Math.max(0, Math.min(targetH - sy, areaY < 0 ? rawH + areaY : rawH));
+      const isPartialArea = sx !== 0 || sy !== 0 || sw !== targetW || sh !== targetH;
+
+      // In Vulkan, RenderPass loadOp=CLEAR only clears inside renderArea (e.g. a single slot of GuiItemAtlas).
+      // In WebGPU, loadOp='clear' clears the entire attachment, so emulate partial-area clears with a scissored quad.
+      const firstColorFmt = colorFormats.length === 1 ? colorFormats[0] : null;
+      const canEmulatePartialClear =
+        isPartialArea &&
+        (anyColorClear || dClear || sClear) &&
+        colorAttachments.length <= 1 &&
+        (!firstColorFmt || !/(?:uint|sint)$/.test(firstColorFmt));
+
+      if (canEmulatePartialClear) {
+        if (colorAttachments[0]) {
+          colorAttachments[0].loadOp = 'load';
+          delete colorAttachments[0].clearValue;
+        }
+        if (depthStencilAttachment) {
+          if (depthStencilAttachment.depthLoadOp === 'clear') {
+            depthStencilAttachment.depthLoadOp = 'load';
+            delete depthStencilAttachment.depthClearValue;
+          }
+          if (depthStencilAttachment.stencilLoadOp === 'clear') {
+            depthStencilAttachment.stencilLoadOp = 'load';
+            delete depthStencilAttachment.stencilClearValue;
+          }
         }
       }
 
@@ -2050,16 +2251,35 @@ struct _ClearParams {
         depthStencilAttachment,
       });
 
-      const vw = areaW > 0 ? areaW : targetW;
-      const vh = areaH > 0 ? areaH : targetH;
-      activePass.setViewport(areaX, areaY, vw, vh, 0, 1);
-      const sx = Math.max(0, Math.min(targetW, areaX));
-      const sy = Math.max(0, Math.min(targetH, areaY));
-      const sw = Math.max(0, Math.min(targetW - sx, vw));
-      const sh = Math.max(0, Math.min(targetH - sy, vh));
+      // Matches VulkanRenderPass.<init>: viewport is always full attachment size; renderArea restricts scissor/clear.
+      activePass.setViewport(0, 0, targetW, targetH, 0, 1);
       activePassArea = { x: sx, y: sy, w: Math.max(1, sw), h: Math.max(1, sh) };
       if (sw > 0 && sh > 0) {
         activePass.setScissorRect(sx, sy, sw, sh);
+        if (canEmulatePartialClear) {
+          const clampedDepth = Math.max(0, Math.min(1, Number.isFinite(depthClear) ? depthClear : 0));
+          const clearPipe = ensureClearRectPipeline(
+            firstColorFmt,
+            depthFormat,
+            depthHasStencil,
+            anyColorClear,
+            dClear,
+            sClear && depthHasStencil,
+          );
+          const clearBg = getOrCreateClearRectBindGroup(
+            firstClearColor[0],
+            firstClearColor[1],
+            firstClearColor[2],
+            firstClearColor[3],
+            clampedDepth,
+          );
+          activePass.setPipeline(clearPipe);
+          if (sClear && depthHasStencil) {
+            activePass.setStencilReference(stencilClear & 0xff);
+          }
+          activePass.setBindGroup(0, clearBg);
+          activePass.draw(3, 1, 0, 0);
+        }
       }
       return 1;
     },
@@ -2082,6 +2302,9 @@ struct _ClearParams {
           if (nextSpec !== specPipe) {
             specPipe = nextSpec;
             pass.setPipeline(specPipe.pipeline);
+            if (currentPipeline.stencilEnabled) {
+              pass.setStencilReference(currentPipeline.stencilRef);
+            }
             uniformDirty = true;
           }
         }
@@ -2164,15 +2387,33 @@ struct _ClearParams {
             }
             break;
           }
+          case OP_SET_VIEWPORT: {
+            const x = cmdBuf[idx++];
+            const y = cmdBuf[idx++];
+            const w = cmdBuf[idx++];
+            const h = cmdBuf[idx++];
+            const vx = Math.max(0, Math.min(activePassWidth, x));
+            const vy = Math.max(0, Math.min(activePassHeight, y));
+            const vw = Math.max(0, Math.min(activePassWidth - vx, w));
+            const vh = Math.max(0, Math.min(activePassHeight - vy, h));
+            if (vw > 0 && vh > 0) {
+              pass.setViewport(vx, vy, vw, vh, 0, 1);
+            }
+            break;
+          }
           case OP_ENABLE_SCISSOR: {
             const x = cmdBuf[idx++];
             const y = cmdBuf[idx++];
             const w = cmdBuf[idx++];
             const h = cmdBuf[idx++];
-            const cx = Math.max(0, Math.min(activePassWidth, x));
-            const cy = Math.max(0, Math.min(activePassHeight, y));
-            const cw = Math.max(0, Math.min(activePassWidth - cx, x < 0 ? w + x : w));
-            const ch = Math.max(0, Math.min(activePassHeight - cy, y < 0 ? h + y : h));
+            const x0 = Math.max(activePassArea.x, x);
+            const y0 = Math.max(activePassArea.y, y);
+            const x1 = Math.min(activePassArea.x + activePassArea.w, x + w);
+            const y1 = Math.min(activePassArea.y + activePassArea.h, y + h);
+            const cx = Math.max(0, Math.min(activePassWidth, x0));
+            const cy = Math.max(0, Math.min(activePassHeight, y0));
+            const cw = Math.max(0, Math.min(activePassWidth - cx, x1 - cx));
+            const ch = Math.max(0, Math.min(activePassHeight - cy, y1 - cy));
             pass.setScissorRect(cx, cy, cw, ch);
             break;
           }

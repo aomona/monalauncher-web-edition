@@ -33,8 +33,8 @@ public final class WebGpuBridge {
     public static native int createSampler(int addrU, int addrV, int minFilter, int magFilter, int maxAnisotropy, double maxLod);
     public static native void destroySampler(int samplerId);
 
-    public static native void writeTextureAddr(int texId, int mipLevel, int x, int y, int w, int h, int srcStride, int formatOrd, long memAddr, int byteLen);
-    public static native void writeTextureBytes(int texId, int mipLevel, int x, int y, int w, int h, int srcStride, int formatOrd, byte[] data, int srcOffset, int byteLen);
+    public static native void writeTextureAddr(int texId, int mipLevel, int x, int y, int z, int w, int h, int srcStride, int formatOrd, long memAddr, int byteLen);
+    public static native void writeTextureBytes(int texId, int mipLevel, int x, int y, int z, int w, int h, int srcStride, int formatOrd, byte[] data, int srcOffset, int byteLen);
     public static native void copyBufferToTexture(int bufId, long offset, int bufStride, int bufHeight, int texId, int mipLevel, int x, int y, int z, int width, int height, int depth);
     public static native void copyTextureToBuffer(int texId, int mipLevel, int x, int y, int z, int w, int h, int d, int dstBufId, long dstOffset, int callbackId);
     public static native void copyTextureToTexture(int srcTexId, int srcMip, int srcX, int srcY, int dstTexId, int dstMip, int dstX, int dstY, int w, int h);
@@ -44,6 +44,7 @@ public final class WebGpuBridge {
         byte[] vertIrBytes,
         byte[] fragIrBytes,
         String uniformNamesJoined,
+        int[] uniformBindings,
         int[] uniformTypes,
         int[] uniformFormats,
         int[] vbSlots,
@@ -57,6 +58,7 @@ public final class WebGpuBridge {
         int depthWrite,
         float depthBiasScale,
         float depthBiasConst,
+        int[] stencilParams,
         int cull,
         int topology,
         int colorCount,
@@ -67,6 +69,7 @@ public final class WebGpuBridge {
 
     public static native void clearColorTexture(int texId, float r, float g, float b, float a);
     public static native void clearDepthTexture(int texId, double depth);
+    public static native void clearStencilTexture(int texId, int stencil);
     public static native void clearColorAndDepth(int colorTexId, float r, float g, float b, float a, int depthTexId, double depth, int x, int y, int w, int h, int mipLevel);
 
     public static native int beginRenderPass(
@@ -78,6 +81,8 @@ public final class WebGpuBridge {
         int depthViewId,
         int hasDepthClear,
         double depthClear,
+        int hasStencilClear,
+        int stencilClear,
         int areaX,
         int areaY,
         int areaW,

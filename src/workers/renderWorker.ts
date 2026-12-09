@@ -38,6 +38,7 @@ export type RenderWorkerOp =
       mipLevel: number;
       x: number;
       y: number;
+      z: number;
       w: number;
       h: number;
       srcStride: number;
@@ -93,6 +94,7 @@ export type RenderWorkerOp =
       vertIr: ArrayBuffer;
       fragIr: ArrayBuffer | null;
       uniformNamesJoined: string | null;
+      uniformBindings: ArrayBuffer;
       uniformTypes: ArrayBuffer;
       uniformFormats: ArrayBuffer;
       vbSlots: ArrayBuffer;
@@ -106,6 +108,7 @@ export type RenderWorkerOp =
       depthWrite: number;
       depthBiasScale: number;
       depthBiasConst: number;
+      stencilParams: ArrayBuffer;
       cull: number;
       topology: number;
       colorCount: number;
@@ -115,6 +118,7 @@ export type RenderWorkerOp =
   | { op: 'destroyPipeline'; pipeId: number }
   | { op: 'clearColorTexture'; texId: number; r: number; g: number; b: number; a: number }
   | { op: 'clearDepthTexture'; texId: number; depth: number }
+  | { op: 'clearStencilTexture'; texId: number; stencil: number }
   | {
       op: 'clearColorAndDepth';
       colorTexId: number;
@@ -140,6 +144,8 @@ export type RenderWorkerOp =
       depthViewId: number;
       hasDepthClear: number;
       depthClear: number;
+      hasStencilClear: number;
+      stencilClear: number;
       areaX: number;
       areaY: number;
       areaW: number;
@@ -285,6 +291,7 @@ function executeOp(op: RenderWorkerOp): void {
         op.mipLevel,
         op.x,
         op.y,
+        op.z,
         op.w,
         op.h,
         op.srcStride,
@@ -350,6 +357,7 @@ function executeOp(op: RenderWorkerOp): void {
         new Int8Array(op.vertIr),
         op.fragIr ? new Int8Array(op.fragIr) : null,
         op.uniformNamesJoined,
+        new Int32Array(op.uniformBindings),
         new Int32Array(op.uniformTypes),
         new Int32Array(op.uniformFormats),
         new Int32Array(op.vbSlots),
@@ -363,6 +371,7 @@ function executeOp(op: RenderWorkerOp): void {
         op.depthWrite,
         op.depthBiasScale,
         op.depthBiasConst,
+        new Int32Array(op.stencilParams),
         op.cull,
         op.topology,
         op.colorCount,
@@ -378,6 +387,9 @@ function executeOp(op: RenderWorkerOp): void {
       break;
     case 'clearDepthTexture':
       n.Java_org_lwjgl_webgpu_WebGpuBridge_clearDepthTexture(null, op.texId, op.depth);
+      break;
+    case 'clearStencilTexture':
+      n.Java_org_lwjgl_webgpu_WebGpuBridge_clearStencilTexture(null, op.texId, op.stencil);
       break;
     case 'clearColorAndDepth':
       n.Java_org_lwjgl_webgpu_WebGpuBridge_clearColorAndDepth(
@@ -407,6 +419,8 @@ function executeOp(op: RenderWorkerOp): void {
         op.depthViewId,
         op.hasDepthClear,
         op.depthClear,
+        op.hasStencilClear,
+        op.stencilClear,
         op.areaX,
         op.areaY,
         op.areaW,

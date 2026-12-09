@@ -9,12 +9,14 @@ import com.mojang.renderpearl.api.device.DeviceLimits;
 import com.mojang.renderpearl.api.device.DeviceType;
 import com.mojang.renderpearl.api.device.GpuDebugOptions;
 import com.mojang.renderpearl.api.device.HintsAndWorkarounds;
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
+import com.mojang.renderpearl.api.pipeline.StencilTest;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
@@ -24,7 +26,6 @@ import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.backend.api.GpuDeviceBackend;
 import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
-import com.mojang.renderpearl.backend.api.SpvModule;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.webgpu.WebGpuBridge;
 import java.nio.ByteBuffer;
@@ -46,8 +47,8 @@ public final class WebGpuDevice implements GpuDeviceBackend {
         int maxTex = Math.max(2048, WebGpuBridge.getMaxTextureSize());
         int minUboAlign = Math.max(256, WebGpuBridge.getMinUniformOffsetAlignment());
         long maxAlloc = Math.max(64L * 1024 * 1024, WebGpuBridge.getMaxMemoryAllocationSize());
-        int maxColorAtt = Math.max(1, WebGpuBridge.getMaxColorAttachments());
         int devTypeIdx = Math.max(0, Math.min(DeviceType.values().length - 1, WebGpuBridge.getDeviceType()));
+        int maxTexelBufElements = (int) Math.min(16L * 1024 * 1024, (long) maxTex * 1024L);
 
         DeviceLimits limits = new DeviceLimits(
             16,
@@ -55,10 +56,11 @@ public final class WebGpuDevice implements GpuDeviceBackend {
             maxTex,
             maxAlloc,
             4096,
-            maxColorAtt,
-            1024
+            1024,
+            maxTexelBufElements
         );
         DeviceFeatures features = new DeviceFeatures(
+            false, // dxgiSurface
             false, // wireframeFillMode
             false, // shaderDrawParameters
             true,  // multiDrawDirectInterleaved
@@ -106,7 +108,7 @@ public final class WebGpuDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public GpuSurfaceBackend createSurface(long window, BooleanSupplier isClosed) {
+    public GpuSurfaceBackend createSurface(long window, BooleanSupplier isClosed, boolean preferDXGI) {
         return new WebGpuSurface();
     }
 
@@ -204,11 +206,10 @@ public final class WebGpuDevice implements GpuDeviceBackend {
     }
 
     @Override
-    public BackendRenderPipeline.Pending compilePipeline(BackendRenderPipeline.CreateInfo info) {
+    public BackendRenderPipeline.Pending compilePipeline(CompiledRenderPipeline.CreateInfo info) {
         byte[] vertBytes = null;
         byte[] fragBytes = null;
-        for (BackendRenderPipeline.CreateInfo.Shader s : info.shaders()) {
-            SpvModule mod = s.module();
+        for (SpvModule mod : info.shaders()) {
             if (mod == null) continue;
             if (mod.type() == ShaderType.VERTEX) {
                 vertBytes = toByteArray(mod.spv());
@@ -220,39 +221,41 @@ public final class WebGpuDevice implements GpuDeviceBackend {
             throw new IllegalStateException("Missing vertex shader IR for pipeline: " + info.name());
         }
 
-        List<BindGroupLayout.UniformDescription> uniforms = info.uniforms();
+        List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms = info.uniforms();
         int uCount = uniforms != null ? uniforms.size() : 0;
         String[] uNames = new String[uCount];
+        int[] uBindings = new int[uCount];
         int[] uTypes = new int[uCount];
         int[] uFormats = new int[uCount];
         for (int i = 0; i < uCount; i++) {
-            BindGroupLayout.UniformDescription u = uniforms.get(i);
+            CompiledRenderPipeline.CreateInfo.Uniform u = uniforms.get(i);
             uNames[i] = u.name();
+            uBindings[i] = u.binding();
             uTypes[i] = u.type().ordinal();
             uFormats[i] = u.gpuFormat() != null ? u.gpuFormat().ordinal() : -1;
         }
         String uniformNamesJoined = String.join("\n", uNames);
 
-        List<BackendRenderPipeline.CreateInfo.VertexBuffer> vbs = info.vertexBuffers();
+        List<CompiledRenderPipeline.CreateInfo.VertexBuffer> vbs = info.vertexBuffers();
         int vbCount = vbs != null ? vbs.size() : 0;
         int[] vbSlots = new int[vbCount];
         int[] vbStrides = new int[vbCount];
         int[] vbStepRates = new int[vbCount];
         for (int i = 0; i < vbCount; i++) {
-            BackendRenderPipeline.CreateInfo.VertexBuffer vb = vbs.get(i);
+            CompiledRenderPipeline.CreateInfo.VertexBuffer vb = vbs.get(i);
             vbSlots[i] = vb.bufferSlot();
             vbStrides[i] = vb.stride();
             vbStepRates[i] = vb.stepRate();
         }
 
-        List<BackendRenderPipeline.CreateInfo.AttribBinding> attrs = info.attribBindings();
+        List<CompiledRenderPipeline.CreateInfo.AttribBinding> attrs = info.attribBindings();
         int attrCount = attrs != null ? attrs.size() : 0;
         int[] attrSlots = new int[attrCount];
         int[] attrLocs = new int[attrCount];
         int[] attrOffsets = new int[attrCount];
         int[] attrFormats = new int[attrCount];
         for (int i = 0; i < attrCount; i++) {
-            BackendRenderPipeline.CreateInfo.AttribBinding a = attrs.get(i);
+            CompiledRenderPipeline.CreateInfo.AttribBinding a = attrs.get(i);
             attrSlots[i] = a.bufferSlot();
             attrLocs[i] = a.location();
             attrOffsets[i] = a.offset();
@@ -264,6 +267,32 @@ public final class WebGpuDevice implements GpuDeviceBackend {
         int depthWrite = ds != null && ds.writeDepth() ? 1 : 0;
         float depthBiasScale = ds != null ? ds.depthBiasScaleFactor() : 0f;
         float depthBiasConst = ds != null ? ds.depthBiasConstant() : 0f;
+
+        int[] stencilParams;
+        StencilTest st = ds != null ? ds.stencilTest() : null;
+        if (st != null && (st.front() != null || st.back() != null)) {
+            StencilTest.PerFace front = st.front() != null ? st.front() : st.back();
+            StencilTest.PerFace back = st.back() != null ? st.back() : front;
+            stencilParams = new int[] {
+                1,
+                front.fail().ordinal(),
+                front.pass().ordinal(),
+                front.depthFail().ordinal(),
+                front.compare().ordinal(),
+                front.compareMask() & 0xFF,
+                front.writeMask() & 0xFF,
+                front.reference() & 0xFF,
+                back.fail().ordinal(),
+                back.pass().ordinal(),
+                back.depthFail().ordinal(),
+                back.compare().ordinal(),
+                back.compareMask() & 0xFF,
+                back.writeMask() & 0xFF,
+                back.reference() & 0xFF
+            };
+        } else {
+            stencilParams = new int[] { 0 };
+        }
 
         List<ColorTargetState> ctsList = info.colorTargetStates();
         int colorCount = ctsList != null ? ctsList.size() : 0;
@@ -299,6 +328,7 @@ public final class WebGpuDevice implements GpuDeviceBackend {
             vertBytes,
             fragBytes,
             uniformNamesJoined,
+            uBindings,
             uTypes,
             uFormats,
             vbSlots,
@@ -312,6 +342,7 @@ public final class WebGpuDevice implements GpuDeviceBackend {
             depthWrite,
             depthBiasScale,
             depthBiasConst,
+            stencilParams,
             info.cull() ? 1 : 0,
             info.primitiveTopology().ordinal(),
             colorCount,

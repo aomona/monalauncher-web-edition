@@ -22,9 +22,16 @@ public final class GL {
     }
 
     private static final SharedLibrary FUNCTIONS = new WebGLProvider();
+    private static volatile FunctionProvider functionProvider = FUNCTIONS;
 
     private GL() {}
-    public static FunctionProvider getFunctionProvider() { return FUNCTIONS; }
+    public static void create(FunctionProvider provider) {
+        functionProvider = provider != null ? provider : FUNCTIONS;
+    }
+    public static void destroy() {
+        functionProvider = FUNCTIONS;
+    }
+    public static FunctionProvider getFunctionProvider() { return functionProvider; }
     public static GLCapabilities createCapabilities() {
         GLCapabilities capabilities = new GLCapabilities();
         CAPABILITIES.set(capabilities);

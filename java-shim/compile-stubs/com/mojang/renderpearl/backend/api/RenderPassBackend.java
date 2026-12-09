@@ -10,11 +10,13 @@ import java.nio.IntBuffer;
 import java.util.function.Supplier;
 
 public interface RenderPassBackend {
+    void nextSubpass();
     void pushDebugGroup(Supplier<String> label);
     void popDebugGroup();
     void setPipeline(BackendRenderPipeline pipeline);
     void setUniform(int index, Object value);
     void pushConstants(ByteBuffer value);
+    void setViewport(int x, int y, int width, int height);
     void enableScissor(int x, int y, int width, int height);
     void disableScissor();
     void setVertexBuffer(int slot, GpuBufferSlice slice);

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "mineweb_compat",
+  "version": "1.0.0",
+  "name": "MineWeb Browser Compat",
+  "environment": "client",
+  "mixins": [
+    "mineweb_compat.mixins.json"
+  ]
+}

@@ -27,15 +27,15 @@ MonaLauncher Web Edition は標準 **RFC 6455 WebSocket** の **Binary フレー
 | :--- | :--- |
 | トランスポート | RFC 6455 WebSocket（HTTPS 環境からのリモート接続は `wss://` 必須） |
 | フレーム種別 | **Binary (`0x2`)** ＋ **Continuation (`0x0`)** のみ（1 フレーム＝任意の TCP チャンク長。1 つの Minecraft パケットと 1:1 対応する必要はありません） |
-| ペイロード内容 | Minecraft Java Edition 26.3 の通常 TCP ストリーム生バイト列（Handshake / Status / Login / Configuration / Play、zlib 圧縮・AES 暗号化を含む完全な通常プロトコル） |
+| ペイロード内容 | Minecraft Java Edition 26.4 の通常 TCP ストリーム生バイト列（Handshake / Status / Login / Configuration / Play、zlib 圧縮・AES 暗号化を含む完全な通常プロトコル） |
 | コントロールフレーム | `Ping (0x9)` 受信時は `Pong (0xA)` を返信、`Close (0x8)` で切断 |
 | Text フレーム (`0x1`) | 非対応（サーバー側・クライアント側ともに `1003 Unsupported Data` で切断推奨） |
 | Java Edition 認証 | Microsoft ログインはランチャー側拡張機能経由で Minecraft `accessToken` を取得済み。ゲーム内サーバー認証 (`sessionserver.mojang.com`) もクライアント側 CheerpJ JVM から拡張機能経由で直接通信するため、`online-mode=true` の正規サーバーにそのまま参加できます。 |
 
-### Fabric 26.3 / Paper / Velocity での実装ガイド
+### Fabric 26.4 / Paper / Velocity での実装ガイド
 
-1. **Fabric 26.3（バンドル済みサーバー Mod）**:
-   - [server-mod/fabric-26.3/](file:///Users/aobahibino/Documents/ChatGPT/mineweb/server-mod/fabric-26.3) に含まれる `monalauncher-ws-server-fabric-26.3.jar` をサーバーの `mods/` に配置するだけで利用できます。
+1. **Fabric 26.4（バンドル済みサーバー Mod）**:
+   - [server-mod/fabric-26.4/](file:///Users/aobahibino/Documents/ChatGPT/mineweb/server-mod/fabric-26.4) に含まれる `monalauncher-ws-server-fabric-26.4.jar` をサーバーの `mods/` に配置するだけで利用できます。
 2. **Paper / Spigot / Velocity プラグインとして独自実装する場合**:
    - Netty の `ChannelPipeline`（Minecraft の接続初期化処理、`timeout` ハンドラの直後・`legacy_query` の前）に `ChannelDuplexHandler` を先頭挿入します。
    - 受信最初の 1〜4 バイトが ASCII `"GET "` と一致しない場合は蓄積バイトを `ctx.fireChannelRead(...)` して即座に自身をパイプラインから `remove(this)` します（通常の Java 版クライアントに一切影響しません）。

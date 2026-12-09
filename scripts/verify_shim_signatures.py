@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Verify that every org/lwjgl/* class, method, and field referenced by Minecraft 26.3 client.jar
+Verify that every org/lwjgl/* class, method, and field referenced by Minecraft 26.4 client.jar
 (excluding cold org/lwjgl/vulkan/Vk* structs if fallback vulkan jar is on classpath, or with --strict-all)
 is present with matching JVM descriptors in public/lwjgl-web-shim.jar (+ optional library jars).
 """
@@ -202,7 +202,7 @@ def has_member(defs, owner, kind, name, desc):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--client-jar", default="/tmp/mc263_inspect/client.jar")
+    ap.add_argument("--client-jar", default="/tmp/mc264_inspect/client.jar")
     ap.add_argument("--shim-jar", default="public/lwjgl-web-shim.jar")
     ap.add_argument("--dump-missing", action="store_true")
     ap.add_argument("--include-vulkan", action="store_true")
@@ -243,7 +243,7 @@ def main():
         m for m in req_members if m[0] not in defs
     )
 
-    print(f"Checked {len(req_classes)} LWJGL classes and {len(req_members)} LWJGL members referenced by Minecraft 26.3.")
+    print(f"Checked {len(req_classes)} LWJGL classes and {len(req_members)} LWJGL members referenced by Minecraft 26.4.")
     print(f"Missing classes in shim: {len(missing_classes)}")
     print(f"Missing members (on existing shim classes): {len(missing_members)}")
     print(f"Members on missing classes: {len(unresolved_owner_members)}")

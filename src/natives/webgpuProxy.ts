@@ -419,6 +419,7 @@ export async function initWebGpuRenderWorker(
       mipLevel: number,
       x: number,
       y: number,
+      z: number,
       w: number,
       h: number,
       srcStride: number,
@@ -435,6 +436,7 @@ export async function initWebGpuRenderWorker(
           mipLevel,
           x,
           y,
+          z,
           w,
           h,
           srcStride,
@@ -451,6 +453,7 @@ export async function initWebGpuRenderWorker(
       mipLevel: number,
       x: number,
       y: number,
+      z: number,
       w: number,
       h: number,
       srcStride: number,
@@ -461,7 +464,7 @@ export async function initWebGpuRenderWorker(
     ): void {
       if (!data || w <= 0 || h <= 0) return;
       const ab = copyInt8Range(data, srcOffset, byteLen);
-      pushOp({ op: 'writeTexture', texId, mipLevel, x, y, w, h, srcStride, formatOrd, data: ab }, ab);
+      pushOp({ op: 'writeTexture', texId, mipLevel, x, y, z, w, h, srcStride, formatOrd, data: ab }, ab);
     },
 
     copyBufferToTexture(
@@ -550,6 +553,7 @@ export async function initWebGpuRenderWorker(
       vertIrBytes: Int8Array,
       fragIrBytes: Int8Array | null,
       uniformNamesJoined: string | null,
+      uniformBindings: Int32Array,
       uniformTypes: Int32Array,
       uniformFormats: Int32Array,
       vbSlots: Int32Array,
@@ -563,6 +567,7 @@ export async function initWebGpuRenderWorker(
       depthWrite: number,
       depthBiasScale: number,
       depthBiasConst: number,
+      stencilParams: Int32Array,
       cull: number,
       topology: number,
       colorCount: number,
@@ -572,6 +577,7 @@ export async function initWebGpuRenderWorker(
       const id = nextId++;
       const vertIr = copyInt8Range(vertIrBytes, 0, vertIrBytes.byteLength);
       const fragIr = fragIrBytes && fragIrBytes.byteLength > 0 ? copyInt8Range(fragIrBytes, 0, fragIrBytes.byteLength) : null;
+      const uBindings = copyInt32Range(uniformBindings);
       const uTypes = copyInt32Range(uniformTypes);
       const uFmts = copyInt32Range(uniformFormats);
       const vSlots = copyInt32Range(vbSlots);
@@ -581,6 +587,7 @@ export async function initWebGpuRenderWorker(
       const aLocs = copyInt32Range(attrLocs);
       const aOffs = copyInt32Range(attrOffsets);
       const aFmts = copyInt32Range(attrFormats);
+      const sParams = copyInt32Range(stencilParams);
       const bParams = copyInt32Range(blendParams);
       const cMasks = copyInt32Range(colorWriteMasks);
 
@@ -591,6 +598,7 @@ export async function initWebGpuRenderWorker(
         vertIr,
         fragIr,
         uniformNamesJoined,
+        uniformBindings: uBindings,
         uniformTypes: uTypes,
         uniformFormats: uFmts,
         vbSlots: vSlots,
@@ -604,13 +612,14 @@ export async function initWebGpuRenderWorker(
         depthWrite,
         depthBiasScale,
         depthBiasConst,
+        stencilParams: sParams,
         cull,
         topology,
         colorCount,
         blendParams: bParams,
         colorWriteMasks: cMasks,
       });
-      for (const ab of [vertIr, fragIr, uTypes, uFmts, vSlots, vStrides, vSteps, aSlots, aLocs, aOffs, aFmts, bParams, cMasks]) {
+      for (const ab of [vertIr, fragIr, uBindings, uTypes, uFmts, vSlots, vStrides, vSteps, aSlots, aLocs, aOffs, aFmts, sParams, bParams, cMasks]) {
         if (ab && ab.byteLength > 0) {
           pendingTransfers.push(ab);
           stagedBytes += ab.byteLength;
@@ -630,6 +639,10 @@ export async function initWebGpuRenderWorker(
 
     clearDepthTexture(_lib: unknown, texId: number, depth: number): void {
       pushOp({ op: 'clearDepthTexture', texId, depth });
+    },
+
+    clearStencilTexture(_lib: unknown, texId: number, stencil: number): void {
+      pushOp({ op: 'clearStencilTexture', texId, stencil });
     },
 
     clearColorAndDepth(
@@ -660,6 +673,8 @@ export async function initWebGpuRenderWorker(
       depthViewId: number,
       hasDepthClear: number,
       depthClear: number,
+      hasStencilClear: number,
+      stencilClear: number,
       areaX: number,
       areaY: number,
       areaW: number,
@@ -678,6 +693,8 @@ export async function initWebGpuRenderWorker(
         depthViewId,
         hasDepthClear,
         depthClear,
+        hasStencilClear,
+        stencilClear,
         areaX,
         areaY,
         areaW,

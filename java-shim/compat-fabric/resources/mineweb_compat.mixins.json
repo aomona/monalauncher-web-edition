@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "package": "dev.mineweb.compat.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "MonomorphizableDelegateMixin"
+  ],
+  "client": [
+    "MinecraftSignalingMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

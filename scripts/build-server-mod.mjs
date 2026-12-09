@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 
 const ROOT_DIR = resolve(import.meta.dirname, '..');
-const MOD_DIR = join(ROOT_DIR, 'server-mod', 'fabric-26.3');
+const MOD_DIR = join(ROOT_DIR, 'server-mod', 'fabric-26.4');
 const SRC_DIR = join(MOD_DIR, 'src');
 const NETTY_STUBS_DIR = join(MOD_DIR, 'compile-stubs');
 const MIXIN_STUBS_DIR = join(ROOT_DIR, 'java-shim', 'compile-stubs', 'org', 'spongepowered');
 const RESOURCES_DIR = join(MOD_DIR, 'resources');
-const OUT_JAR = join(ROOT_DIR, 'public', 'monalauncher-ws-server-fabric-26.3.jar');
+const OUT_JAR = join(ROOT_DIR, 'public', 'monalauncher-ws-server-fabric-26.4.jar');
 
 function collectJavaFiles(dir) {
   const files = [];

@@ -14,6 +14,11 @@ public final class WebGpuSurface implements GpuSurfaceBackend {
         EnumSet.allOf(GpuSurface.PresentMode.class);
 
     @Override
+    public boolean isDXGI() {
+        return false;
+    }
+
+    @Override
     public void configure(GpuSurface.Configuration configuration) throws SurfaceException {
         if (configuration == null) {
             throw new SurfaceException("Surface configuration cannot be null");

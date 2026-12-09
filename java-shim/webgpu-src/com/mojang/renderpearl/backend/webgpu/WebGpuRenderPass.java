@@ -24,20 +24,24 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     private static final int OP_DISABLE_SCISSOR = 8;
     private static final int OP_DRAW = 9;
     private static final int OP_DRAW_INDEXED = 10;
+    private static final int OP_SET_VIEWPORT = 11;
 
     private static final int CAP = 8192;
 
+    private final WebGpuCommandEncoder encoder;
     private final int[] cmdBuf = new int[CAP];
     private int count;
+    private int currentSubpass;
     private IndexType currentIndexType = IndexType.INT;
     private boolean finished;
 
     WebGpuRenderPass(WebGpuCommandEncoder encoder) {
-        // Lifetime tied to encoder's active pass
+        this.encoder = encoder;
     }
 
     void reset() {
         count = 0;
+        currentSubpass = 0;
         currentIndexType = IndexType.INT;
         finished = false;
     }
@@ -66,6 +70,15 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     private void writeLong(long v) {
         cmdBuf[count++] = (int) v;
         cmdBuf[count++] = (int) (v >>> 32);
+    }
+
+    @Override
+    public void nextSubpass() {
+        if (finished) return;
+        flush();
+        WebGpuBridge.endRenderPass();
+        currentSubpass++;
+        encoder.beginSubpass(currentSubpass);
     }
 
     @Override
@@ -99,6 +112,13 @@ public final class WebGpuRenderPass implements RenderPassBackend {
             cmdBuf[count++] = index;
             cmdBuf[count++] = viewId;
             cmdBuf[count++] = samplerId;
+        } else if (value instanceof WebGpuTextureView view) {
+            // Input attachment (subpassInput) bound without a sampler
+            ensureRoom(4);
+            cmdBuf[count++] = OP_SET_UNIFORM_TEX;
+            cmdBuf[count++] = index;
+            cmdBuf[count++] = view.id();
+            cmdBuf[count++] = 0;
         } else if (value instanceof GpuBufferSlice slice) {
             int bufId = slice.buffer() instanceof WebGpuBuffer b ? b.id() : 0;
             ensureRoom(7);
@@ -119,7 +139,17 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void pushConstants(ByteBuffer value) {
-        // RenderPearl 26.3 uniforms use UBOs; push constants unused when size is 0.
+        // RenderPearl 26.4 uniforms use UBOs; push constants unused when size is 0.
+    }
+
+    @Override
+    public void setViewport(int x, int y, int width, int height) {
+        ensureRoom(5);
+        cmdBuf[count++] = OP_SET_VIEWPORT;
+        cmdBuf[count++] = x;
+        cmdBuf[count++] = y;
+        cmdBuf[count++] = width;
+        cmdBuf[count++] = height;
     }
 
     @Override

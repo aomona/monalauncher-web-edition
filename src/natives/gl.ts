@@ -967,6 +967,7 @@ export function createGlNatives(host: MineWebCanvasHost): NativeRegistry {
       gl().clearBufferfv(buffer, index, values),
     glClearColor: (_lib, r: number, g: number, b: number, a: number) => gl().clearColor(r, g, b, a),
     glClearDepth: (_lib, depth: number) => gl().clearDepth(depth),
+    glClearStencil: (_lib, s: number) => gl().clearStencil(s),
     glClientWaitSync(_lib, sync: Long, flags: number, timeout: Long): number | Promise<number> {
       const ctx = gl();
       const id = asLongNumber(sync);
@@ -1412,6 +1413,12 @@ export function createGlNatives(host: MineWebCanvasHost): NativeRegistry {
       const shader = shaders.get(id);
       if (shader) gl().shaderSource(shader, source ?? '');
     },
+    glStencilFuncSeparate: (_lib, face: number, func: number, ref: number, mask: number) =>
+      gl().stencilFuncSeparate(face, func, ref, mask),
+    glStencilMask: (_lib, mask: number) => gl().stencilMask(mask),
+    glStencilMaskSeparate: (_lib, face: number, mask: number) => gl().stencilMaskSeparate(face, mask),
+    glStencilOpSeparate: (_lib, face: number, sfail: number, dpfail: number, dppass: number) =>
+      gl().stencilOpSeparate(face, sfail, dpfail, dppass),
     glTexBuffer(_lib, target: number, internalFormat: number, id: number) {
       const texture = textureAt(target);
       if (target !== TEXTURE_BUFFER || !texture) return;

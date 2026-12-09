@@ -60,16 +60,19 @@ public class VulkanBackendMixin {
     }
 
     @Inject(
-        method = "createDevice(Lcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
+        method = "createDevice(Ljava/lang/String;ILcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
         at = @At("HEAD"),
         cancellable = true,
         remap = false
     )
-    private void mineweb$createDevice(GpuDebugOptions debugOptions, CallbackInfoReturnable<GpuDevice> cir)
-        throws BackendCreationException
-    {
+    private void mineweb$createDevice(
+        String appName,
+        int appVersion,
+        GpuDebugOptions debugOptions,
+        CallbackInfoReturnable<GpuDevice> cir
+    ) throws BackendCreationException {
         if (isWebGpuActive()) {
-            cir.setReturnValue(WebGpuBackend.INSTANCE.createDevice(debugOptions));
+            cir.setReturnValue(WebGpuBackend.INSTANCE.createDevice(appName, appVersion, debugOptions));
         }
     }
 }

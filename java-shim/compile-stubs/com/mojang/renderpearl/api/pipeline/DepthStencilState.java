@@ -4,5 +4,6 @@ public record DepthStencilState(
     CompareOp depthTest,
     boolean writeDepth,
     float depthBiasScaleFactor,
-    float depthBiasConstant
+    float depthBiasConstant,
+    StencilTest stencilTest
 ) {}

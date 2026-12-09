@@ -1,5 +1,6 @@
 package com.mojang.renderpearl.backend.webgpu;
 
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.buffers.TransientMemory;
@@ -7,23 +8,20 @@ import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.backend.api.RenderPassBackend;
+import it.unimi.dsi.fastutil.bytes.ByteList;
 import org.joml.Vector4fc;
 import org.lwjgl.webgpu.WebGpuBridge;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.OptionalDouble;
 
 public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     private final WebGpuTransientMemory transientMemory;
-    private final Map<Integer, Runnable> readbackCallbacks = new HashMap<>();
     private final int[] completedPollBuf = new int[32];
     private final WebGpuRenderPass reusablePass = new WebGpuRenderPass(this);
     private int[] passColorViewIds = new int[4];
@@ -31,6 +29,13 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     private float[] passColorClears = new float[16];
     private int nextCallbackId = 1;
     private WebGpuRenderPass activePass;
+
+    // Active multi-subpass RenderPass state
+    private String activePassLabel = "RenderPass";
+    private RenderPassLayout activePassLayout;
+    private List<RenderPassDescriptor.Attachment> activePassAttachments;
+    private RenderPass.RenderArea activePassArea;
+    private boolean[] activePassAttachmentCleared = new boolean[0];
 
     public WebGpuCommandEncoder(WebGpuDevice device) {
         this.transientMemory = new WebGpuTransientMemory(device);
@@ -40,18 +45,15 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         if (activePass != null) {
             activePass.finish();
             activePass = null;
+            activePassLayout = null;
+            activePassAttachments = null;
+            activePassArea = null;
         }
     }
 
-    private void drainCompletedCallbacks() {
-        int n;
-        while ((n = WebGpuBridge.pollCompletedReadbacks(completedPollBuf, completedPollBuf.length)) > 0) {
-            for (int i = 0; i < n; i++) {
-                Runnable cb = readbackCallbacks.remove(completedPollBuf[i]);
-                if (cb != null) {
-                    cb.run();
-                }
-            }
+    private void drainCompletedReadbacks() {
+        while (WebGpuBridge.pollCompletedReadbacks(completedPollBuf, completedPollBuf.length) > 0) {
+            // Readback shadow copy completes inside the native bridge / renderWorker.
         }
     }
 
@@ -59,7 +61,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     public void submit() {
         flushActivePass();
         WebGpuBridge.submitEncoder();
-        drainCompletedCallbacks();
+        drainCompletedReadbacks();
         transientMemory.reset();
     }
 
@@ -72,9 +74,68 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
         flushActivePass();
 
-        String label = descriptor.label() != null ? descriptor.label().get() : "RenderPass";
-        List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>> colors = descriptor.colorAttachments();
-        int colorCount = colors != null ? colors.size() : 0;
+        activePassLabel = descriptor.label() != null ? descriptor.label().get() : "RenderPass";
+        activePassLayout = descriptor.layout();
+        activePassAttachments = descriptor.attachments();
+        activePassArea = descriptor.renderArea();
+
+        int attCount = activePassAttachments != null ? activePassAttachments.size() : 0;
+        if (activePassAttachmentCleared.length < attCount) {
+            activePassAttachmentCleared = new boolean[attCount];
+        } else {
+            Arrays.fill(activePassAttachmentCleared, 0, attCount, false);
+        }
+
+        // If any attachment has a clearValue but is never targeted as a color/depth attachment in any subpass,
+        // clear it upfront before starting subpass 0.
+        if (attCount > 0 && activePassLayout != null) {
+            boolean[] usedAsTarget = new boolean[attCount];
+            List<RenderPassLayout.Subpass> subpasses = activePassLayout.subpasses();
+            for (int s = 0; s < subpasses.size(); s++) {
+                RenderPassLayout.Subpass sp = subpasses.get(s);
+                ByteList colors = sp.colorAttachments();
+                for (int c = 0; c < colors.size(); c++) {
+                    int idx = colors.getByte(c);
+                    if (idx >= 0 && idx < attCount) usedAsTarget[idx] = true;
+                }
+                int ds = sp.depthStencilAttachment();
+                if (ds >= 0 && ds < attCount) usedAsTarget[ds] = true;
+            }
+            for (int i = 0; i < attCount; i++) {
+                if (usedAsTarget[i]) continue;
+                RenderPassDescriptor.Attachment att = activePassAttachments.get(i);
+                if (att != null && att.clearValue() != null && att.textureView() instanceof WebGpuTextureView view) {
+                    activePassAttachmentCleared[i] = true;
+                    GpuFormat fmt = view.texture().getFormat();
+                    RenderPassDescriptor.Attachment.ClearValue cv = att.clearValue();
+                    if (fmt.hasColorAspect() && cv.color() != null) {
+                        Vector4fc c = cv.color();
+                        WebGpuBridge.clearColorTexture(((WebGpuTexture) view.texture()).id(), c.x(), c.y(), c.z(), c.w());
+                    } else {
+                        if (fmt.hasDepthAspect()) {
+                            WebGpuBridge.clearDepthTexture(((WebGpuTexture) view.texture()).id(), cv.depth());
+                        }
+                        if (fmt.hasStencilAspect()) {
+                            WebGpuBridge.clearStencilTexture(((WebGpuTexture) view.texture()).id(), cv.stencil() & 0xFF);
+                        }
+                    }
+                }
+            }
+        }
+
+        reusablePass.reset();
+        activePass = reusablePass;
+        beginSubpass(0);
+        return activePass;
+    }
+
+    void beginSubpass(int subpassIndex) {
+        if (activePassLayout == null || activePassAttachments == null) return;
+        RenderPassLayout.Subpass sp = activePassLayout.subpass(subpassIndex);
+        if (sp == null) return;
+
+        ByteList colorIndices = sp.colorAttachments();
+        int colorCount = colorIndices != null ? colorIndices.size() : 0;
         int neededSlots = Math.max(1, colorCount);
         if (passColorViewIds.length < neededSlots) {
             passColorViewIds = new int[neededSlots];
@@ -85,19 +146,26 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         }
         Arrays.fill(passColorViewIds, 0, neededSlots, 0);
         Arrays.fill(passHasColorClear, 0, neededSlots, 0);
+
+        int attCount = activePassAttachments.size();
         for (int i = 0; i < colorCount; i++) {
-            RenderPassDescriptor.Attachment<Optional<Vector4fc>> att = colors.get(i);
+            int attIdx = colorIndices.getByte(i);
+            if (attIdx < 0 || attIdx >= attCount) continue;
+            RenderPassDescriptor.Attachment att = activePassAttachments.get(attIdx);
             if (att != null && att.textureView() instanceof WebGpuTextureView view) {
                 passColorViewIds[i] = view.id();
-                Optional<Vector4fc> clr = att.clearValue();
-                if (clr != null && clr.isPresent()) {
-                    passHasColorClear[i] = 1;
-                    Vector4fc v = clr.get();
-                    int base = i * 4;
-                    passColorClears[base] = v.x();
-                    passColorClears[base + 1] = v.y();
-                    passColorClears[base + 2] = v.z();
-                    passColorClears[base + 3] = v.w();
+                if (!activePassAttachmentCleared[attIdx]) {
+                    activePassAttachmentCleared[attIdx] = true;
+                    RenderPassDescriptor.Attachment.ClearValue cv = att.clearValue();
+                    if (cv != null && cv.color() != null) {
+                        passHasColorClear[i] = 1;
+                        Vector4fc v = cv.color();
+                        int base = i * 4;
+                        passColorClears[base] = v.x();
+                        passColorClears[base + 1] = v.y();
+                        passColorClears[base + 2] = v.z();
+                        passColorClears[base + 3] = v.w();
+                    }
                 }
             }
         }
@@ -105,24 +173,39 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         int depthViewId = 0;
         int hasDepthClear = 0;
         double depthClear = 1.0;
-        RenderPassDescriptor.Attachment<OptionalDouble> depthAtt = descriptor.depthAttachment();
-        if (depthAtt != null && depthAtt.textureView() instanceof WebGpuTextureView dView) {
-            depthViewId = dView.id();
-            OptionalDouble dv = depthAtt.clearValue();
-            if (dv != null && dv.isPresent()) {
-                hasDepthClear = 1;
-                depthClear = dv.getAsDouble();
+        int hasStencilClear = 0;
+        int stencilClear = 0;
+        int depthAttIdx = sp.depthStencilAttachment();
+        if (depthAttIdx >= 0 && depthAttIdx < attCount) {
+            RenderPassDescriptor.Attachment depthAtt = activePassAttachments.get(depthAttIdx);
+            if (depthAtt != null && depthAtt.textureView() instanceof WebGpuTextureView dView) {
+                depthViewId = dView.id();
+                if (!activePassAttachmentCleared[depthAttIdx]) {
+                    activePassAttachmentCleared[depthAttIdx] = true;
+                    RenderPassDescriptor.Attachment.ClearValue cv = depthAtt.clearValue();
+                    if (cv != null) {
+                        GpuFormat fmt = dView.texture().getFormat();
+                        if (fmt.hasDepthAspect()) {
+                            hasDepthClear = 1;
+                            depthClear = cv.depth();
+                        }
+                        if (fmt.hasStencilAspect()) {
+                            hasStencilClear = 1;
+                            stencilClear = cv.stencil() & 0xFF;
+                        }
+                    }
+                }
             }
         }
 
-        RenderPass.RenderArea area = descriptor.renderArea();
-        int ax = area != null ? area.x() : 0;
-        int ay = area != null ? area.y() : 0;
-        int aw = area != null ? area.width() : 0;
-        int ah = area != null ? area.height() : 0;
+        int ax = activePassArea != null ? activePassArea.x() : 0;
+        int ay = activePassArea != null ? activePassArea.y() : 0;
+        int aw = activePassArea != null ? activePassArea.width() : 0;
+        int ah = activePassArea != null ? activePassArea.height() : 0;
 
+        String spLabel = subpassIndex == 0 ? activePassLabel : (activePassLabel + "#sp" + subpassIndex);
         WebGpuBridge.beginRenderPass(
-            label,
+            spLabel,
             colorCount,
             passColorViewIds,
             passHasColorClear,
@@ -130,14 +213,13 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
             depthViewId,
             hasDepthClear,
             depthClear,
+            hasStencilClear,
+            stencilClear,
             ax,
             ay,
             aw,
             ah
         );
-        reusablePass.reset();
-        activePass = reusablePass;
-        return activePass;
     }
 
     @Override
@@ -168,32 +250,18 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     }
 
     @Override
-    public void clearColorAndDepthTextures(
-        GpuTexture colorTexture,
-        Vector4fc color,
-        GpuTexture depthTexture,
-        double depth,
-        int regionX,
-        int regionY,
-        int regionWidth,
-        int regionHeight,
-        int mipLevel
-    ) {
-        flushActivePass();
-        int cid = colorTexture instanceof WebGpuTexture ct ? ct.id() : 0;
-        int did = depthTexture instanceof WebGpuTexture dt ? dt.id() : 0;
-        float r = color != null ? color.x() : 0f;
-        float g = color != null ? color.y() : 0f;
-        float b = color != null ? color.z() : 0f;
-        float a = color != null ? color.w() : 1f;
-        WebGpuBridge.clearColorAndDepth(cid, r, g, b, a, did, depth, regionX, regionY, regionWidth, regionHeight, mipLevel);
-    }
-
-    @Override
     public void clearDepthTexture(GpuTexture texture, double depth) {
         flushActivePass();
         if (texture instanceof WebGpuTexture tex) {
             WebGpuBridge.clearDepthTexture(tex.id(), depth);
+        }
+    }
+
+    @Override
+    public void clearStencilTexture(GpuTexture texture, byte stencil) {
+        flushActivePass();
+        if (texture instanceof WebGpuTexture tex) {
+            WebGpuBridge.clearStencilTexture(tex.id(), stencil & 0xFF);
         }
     }
 
@@ -245,12 +313,12 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         int fmtOrd = tex.getFormat().ordinal();
         long addr = WebGpuDevice.tryMemAddress(source);
         if (addr != 0L) {
-            WebGpuBridge.writeTextureAddr(tex.id(), mipLevel, destX, destY, width, height, 0, fmtOrd, addr, byteLen);
+            WebGpuBridge.writeTextureAddr(tex.id(), mipLevel, destX, destY, depthOrLayer, width, height, 0, fmtOrd, addr, byteLen);
         } else if (source.hasArray()) {
-            WebGpuBridge.writeTextureBytes(tex.id(), mipLevel, destX, destY, width, height, 0, fmtOrd, source.array(), source.arrayOffset() + source.position(), byteLen);
+            WebGpuBridge.writeTextureBytes(tex.id(), mipLevel, destX, destY, depthOrLayer, width, height, 0, fmtOrd, source.array(), source.arrayOffset() + source.position(), byteLen);
         } else {
             byte[] copy = WebGpuDevice.toByteArray(source);
-            WebGpuBridge.writeTextureBytes(tex.id(), mipLevel, destX, destY, width, height, 0, fmtOrd, copy, 0, Math.min(copy.length, expected));
+            WebGpuBridge.writeTextureBytes(tex.id(), mipLevel, destX, destY, depthOrLayer, width, height, 0, fmtOrd, copy, 0, Math.min(copy.length, expected));
         }
     }
 
@@ -291,46 +359,23 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     }
 
     @Override
-    public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, Runnable onComplete, int mipLevel) {
-        if (source == null) return;
-        copyTextureToBuffer(
-            source,
-            destination,
-            offset,
-            onComplete,
-            mipLevel,
-            0,
-            0,
-            source.getWidth(mipLevel),
-            source.getHeight(mipLevel),
-            0
-        );
-    }
-
-    @Override
     public void copyTextureToBuffer(
         GpuTexture source,
         GpuBuffer destination,
         long offset,
-        Runnable onComplete,
         int mipLevel,
         int x,
         int y,
         int width,
-        int height,
-        int z
+        int height
     ) {
         flushActivePass();
         if (!(source instanceof WebGpuTexture tex) || !(destination instanceof WebGpuBuffer buf)) {
-            if (onComplete != null) onComplete.run();
             return;
         }
         int cbId = nextCallbackId++;
-        if (onComplete != null) {
-            readbackCallbacks.put(cbId, onComplete);
-        }
-        WebGpuBridge.copyTextureToBuffer(tex.id(), mipLevel, x, y, z, width, height, 1, buf.id(), offset, cbId);
-        drainCompletedCallbacks();
+        WebGpuBridge.copyTextureToBuffer(tex.id(), mipLevel, x, y, 0, width, height, 1, buf.id(), offset, cbId);
+        drainCompletedReadbacks();
     }
 
     @Override
@@ -355,7 +400,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     public GpuFence createFence() {
         flushActivePass();
         WebGpuBridge.submitEncoder();
-        drainCompletedCallbacks();
+        drainCompletedReadbacks();
         return new WebGpuFence();
     }
 

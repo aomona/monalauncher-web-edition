@@ -108,8 +108,8 @@ export interface LauncherController {
 
 const RESOLUTION_STORAGE_KEY = 'monalauncher.resolution';
 
-// Approximate binary totals verified against Mojang 26.3 manifest & Fabric/Modrinth packages
-const VANILLA_FULL_ESTIMATE_BYTES = Math.round(574.3 * 1024 * 1024);
+// Approximate binary totals verified against Mojang 26.4 manifest & Fabric/Modrinth packages
+const VANILLA_FULL_ESTIMATE_BYTES = Math.round(573.5 * 1024 * 1024);
 const FABRIC_LOADER_ESTIMATE_BYTES = Math.round(2.1 * 1024 * 1024);
 
 const PROGRESS_PILLS: Array<{ id: string; label: string; stages: DownloadStage[] }> = [
@@ -269,7 +269,7 @@ export function createLauncherView(
         <header class="ml-entry-header">
           <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
           <p class="ml-muted">
-            Minecraft: Java Edition 26.3 をブラウザだけで直接ダウンロードしてプレイできます（HTTP リレー不使用）。
+            Minecraft: Java Edition 26.4 をブラウザだけで直接ダウンロードしてプレイできます（HTTP リレー不使用）。
           </p>
         </header>
 
@@ -405,7 +405,7 @@ export function createLauncherView(
         <div class="ml-brand-block">
           <div class="ml-brand-title-row">
             <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
-            <span class="ml-badge ml-mono">26.3</span>
+            <span class="ml-badge ml-mono">26.4</span>
             <span id="ml-main-ext-badge" class="ml-badge ml-mono">拡張機能確認中</span>
           </div>
           <p class="ml-muted" style="margin:0;">拡張機能ダイレクト通信 · CheerpJ 5.0 + WebGPU / WebGL2</p>
@@ -458,7 +458,7 @@ export function createLauncherView(
                 <span class="ml-badge ml-badge-success">推奨</span>
               </div>
               <div class="ml-muted">
-                Minecraft 26.3 · Fabric 0.20.1 · Modrinth から ${OPTIMIZATION_MOD_SPECS.map((m) => escapeHtml(m.name)).join(' / ')} を自動ダウンロード・適用
+                Minecraft 26.4 · Fabric 0.20.1 · Modrinth から ${OPTIMIZATION_MOD_SPECS.map((m) => escapeHtml(m.name)).join(' / ')} を自動ダウンロード・適用
               </div>
             </div>
           </label>
@@ -470,7 +470,7 @@ export function createLauncherView(
                 <span>Vanilla</span>
               </div>
               <div class="ml-muted">
-                Minecraft 26.3 · 公式バニラ構成（Mod なし）
+                Minecraft 26.4 · 公式バニラ構成（Mod なし）
               </div>
             </div>
           </label>
@@ -704,14 +704,14 @@ export function createLauncherView(
 
             <div class="ml-setting-row">
               <div>
-                <div class="ml-setting-label">サーバー側 WebSocket 対応 Mod (Fabric 26.3)</div>
-                <div class="ml-muted">Minecraft 26.3 Fabric サーバーの <code>mods</code> フォルダに入れるだけで同一ポート (25565) で WebSocket 接続を受け付けます。</div>
+                <div class="ml-setting-label">サーバー側 WebSocket 対応 Mod (Fabric 26.4)</div>
+                <div class="ml-muted">Minecraft 26.4 Fabric サーバーの <code>mods</code> フォルダに入れるだけで同一ポート (25565) で WebSocket 接続を受け付けます。</div>
               </div>
               <div>
                 <a
                   id="ml-server-mod-download"
-                  href="/monalauncher-ws-server-fabric-26.3.jar"
-                  download="monalauncher-ws-server-fabric-26.3.jar"
+                  href="/monalauncher-ws-server-fabric-26.4.jar"
+                  download="monalauncher-ws-server-fabric-26.4.jar"
                   class="ml-btn ml-btn-secondary ml-btn-sm"
                 >
                   Server Mod JAR

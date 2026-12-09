@@ -1,11 +1,19 @@
 package org.lwjgl.vulkan;
 
+import org.lwjgl.system.FunctionProvider;
+
 public final class VK {
     private VK() {}
+
     public static void create() {
-        if ("webgpu".equals(System.getProperty("mineweb.graphicsBackend"))) {
-            return;
-        }
-        throw new UnsatisfiedLinkError("Vulkan disabled in browser WebGL2 runtime");
+        // Native Vulkan loader is unavailable in the browser.
+        // WebGPU mode overrides VulkanBackend directly (Vanilla JAR override / Fabric mixin),
+        // so returning false from NativeLibrariesBootstrap.tryLoadingVulkan() also avoids
+        // unnecessary VulkanFeatureSets reflection over native VkPhysicalDevice* structs.
+        throw new UnsatisfiedLinkError("Vulkan native loader disabled in browser runtime");
+    }
+
+    public static FunctionProvider getFunctionProvider() {
+        throw new IllegalStateException("Vulkan native loader disabled in browser runtime");
     }
 }

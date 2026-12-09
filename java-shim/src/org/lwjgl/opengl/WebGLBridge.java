@@ -22,6 +22,7 @@ public final class WebGLBridge {
     public static native void glClearBufferfv(int buffer, int drawbuffer, float[] value);
     public static native void glClearColor(float r, float g, float b, float a);
     public static native void glClearDepth(double depth);
+    public static native void glClearStencil(int s);
     public static native int glClientWaitSync(long sync, int flags, long timeout);
     public static native void glColorMaski(int buf, boolean r, boolean g, boolean b, boolean a);
     public static native void glCompileShader(int shader);
@@ -87,6 +88,10 @@ public final class WebGLBridge {
     public static native void glSamplerParameteri(int sampler, int pname, int param);
     public static native void glScissor(int x, int y, int width, int height);
     public static native void glShaderSourceString(int shader, String source);
+    public static native void glStencilFuncSeparate(int face, int func, int ref, int mask);
+    public static native void glStencilMask(int mask);
+    public static native void glStencilMaskSeparate(int face, int mask);
+    public static native void glStencilOpSeparate(int face, int sfail, int dpfail, int dppass);
     public static native void glTexBuffer(int target, int internalformat, int buffer);
     public static native void glTexImage2DBytes(int target, int level, int internalformat, int width, int height, int border, int format, int type, byte[] slab, int slabOffset, int length);
     public static native void glTexParameteri(int target, int pname, int param);

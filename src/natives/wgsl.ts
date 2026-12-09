@@ -10,6 +10,7 @@ import {
   setCachedWgsl,
   STAGE_INPUT,
   STAGE_OUTPUT,
+  SUBPASS_INPUT,
   tokenize,
   UNIFORM_BUFFER,
   type Edit,
@@ -38,13 +39,13 @@ export interface WgslTranslateOptions {
   uniformBindingMap?: Map<string, number>;
 }
 
-const WGSL_TRANSLATION_VERSION = 'wgsl-v1';
+const WGSL_TRANSLATION_VERSION = 'wgsl-v2';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
 
 const IDENTIFIER_RE = /^[A-Za-z_]\w*$/;
 const INT_LITERAL_RE = /^(?:0[xX][0-9a-fA-F]+|\d+)[uU]?$/;
 const FLOAT_LITERAL_RE = /^(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.?\d*[fF]|\.\d+[fF]|\d+[eE][+-]?\d+[fF])$/;
-const SAMPLER_TYPE_RE = /^[iu]?sampler(?:2D(?:Array|Shadow|ArrayShadow)?|3D|Cube(?:Shadow)?|Buffer)$/;
+const SAMPLER_TYPE_RE = /^[iu]?(?:sampler(?:2D(?:Array|Shadow|ArrayShadow)?|3D|Cube(?:Shadow)?|Buffer)|subpassInput)$/;
 const GLSL_SCALAR_VEC_MAT_RE = /^(?:void|bool|int|uint|float|[biu]?vec[234]|mat[234](?:x[234])?)$/;
 const FLOATING_TYPE_RE = /^(?:float|vec[234]|mat[234](?:x[234])?)$/;
 const INTEGER_TYPE_RE = /^(?:int|uint|[iu]vec[234])$/;
@@ -129,22 +130,29 @@ function wgslTypeOfGlsl(glslType: string, arrays: (number | string)[] = []): str
   return out;
 }
 
-function samplerToWgslTexType(samplerGlsl: string): { texType: string; isBuffer: boolean; isCube: boolean } {
+function isTextureOnlySamplerType(glslType: string): boolean {
+  return glslType.endsWith('Buffer') || glslType.endsWith('subpassInput');
+}
+
+function samplerToWgslTexType(samplerGlsl: string): { texType: string; isBuffer: boolean; isCube: boolean; isSubpassInput: boolean } {
   const prefix = samplerGlsl[0];
   const scalar = prefix === 'i' ? 'i32' : prefix === 'u' ? 'u32' : 'f32';
+  if (samplerGlsl.endsWith('subpassInput')) {
+    return { texType: `texture_2d<${scalar}>`, isBuffer: false, isCube: false, isSubpassInput: true };
+  }
   if (samplerGlsl.endsWith('Buffer')) {
-    return { texType: `texture_2d<${scalar}>`, isBuffer: true, isCube: false };
+    return { texType: `texture_2d<${scalar}>`, isBuffer: true, isCube: false, isSubpassInput: false };
   }
   if (samplerGlsl.includes('Cube')) {
-    return { texType: `texture_cube<${scalar}>`, isBuffer: false, isCube: true };
+    return { texType: `texture_cube<${scalar}>`, isBuffer: false, isCube: true, isSubpassInput: false };
   }
   if (samplerGlsl.includes('2DArray')) {
-    return { texType: `texture_2d_array<${scalar}>`, isBuffer: false, isCube: false };
+    return { texType: `texture_2d_array<${scalar}>`, isBuffer: false, isCube: false, isSubpassInput: false };
   }
   if (samplerGlsl.includes('3D')) {
-    return { texType: `texture_3d<${scalar}>`, isBuffer: false, isCube: false };
+    return { texType: `texture_3d<${scalar}>`, isBuffer: false, isCube: false, isSubpassInput: false };
   }
-  return { texType: `texture_2d<${scalar}>`, isBuffer: false, isCube: false };
+  return { texType: `texture_2d<${scalar}>`, isBuffer: false, isCube: false, isSubpassInput: false };
 }
 
 function isFlatType(glslType: string): boolean {
@@ -209,7 +217,7 @@ interface FnSignature {
   glslName: string;
   wgslName: string;
   returnType: string;
-  params: { name: string; glslType: string; arrays: string[]; isSampler: boolean; writable: boolean }[];
+  params: { name: string; glslType: string; arrays: string[]; isSampler: boolean; hasSamplerObj: boolean; writable: boolean }[];
 }
 
 interface HelperFlags {
@@ -222,6 +230,9 @@ interface HelperFlags {
   needsMat4Diag: boolean;
   needsMat4FromMat2: boolean;
   needsMat3FromMat4: boolean;
+  needsInverseMat2: boolean;
+  needsInverseMat3: boolean;
+  needsInverseMat4: boolean;
 }
 
 function glslComponentType(type?: string, member?: string): string | undefined {
@@ -339,6 +350,9 @@ function translateBody(
     needsMat4Diag: false,
     needsMat4FromMat2: false,
     needsMat3FromMat4: false,
+    needsInverseMat2: false,
+    needsInverseMat3: false,
+    needsInverseMat4: false,
   };
 
   let nextAutoSlot = 0;
@@ -404,7 +418,7 @@ function translateBody(
       uboDecls.push(`struct ${structName} {\n${fieldsOut.join('\n')}\n};`);
       uboDecls.push(`@group(0) @binding(${slot * 2}) var<uniform> ${uboVar}: ${structName};`);
       bindings.push({ slot, kind: 'uniform', binding: slot * 2, name: res.name });
-    } else if (res.kind === SAMPLED_IMAGE) {
+    } else if (res.kind === SAMPLED_IMAGE || res.kind === SUBPASS_INPUT) {
       if (seenSamplers.has(res.name)) continue;
       seenSamplers.add(res.name);
       const slot = allocateSlot(res);
@@ -420,6 +434,8 @@ function translateBody(
       texDecls.push(`@group(0) @binding(${slot * 2}) var ${safeName}: ${info.texType};`);
       if (info.isBuffer) {
         bindings.push({ slot, kind: 'texel_buffer', binding: slot * 2, name: res.name });
+      } else if (info.isSubpassInput || res.kind === SUBPASS_INPUT) {
+        bindings.push({ slot, kind: 'texture', binding: slot * 2, name: res.name });
       } else {
         texDecls.push(`@group(0) @binding(${slot * 2 + 1}) var ${safeName}_s: sampler;`);
         bindings.push({ slot, kind: 'texture', binding: slot * 2, name: res.name });
@@ -476,6 +492,7 @@ function translateBody(
       tok.text === 'gl_Position' ||
       tok.text === 'gl_PointSize' ||
       tok.text === 'gl_FragCoord' ||
+      tok.text === 'subpassLoad' ||
       tok.text === 'gl_FrontFacing' ||
       tok.text === 'gl_FragDepth'
     ) {
@@ -485,7 +502,7 @@ function translateBody(
 
   const usesVertexIndex = usedBuiltins.has('gl_VertexIndex') || usedBuiltins.has('gl_VertexID');
   const usesInstanceIndex = usedBuiltins.has('gl_InstanceIndex') || usedBuiltins.has('gl_InstanceID');
-  const usesFragCoord = usedBuiltins.has('gl_FragCoord');
+  const usesFragCoord = usedBuiltins.has('gl_FragCoord') || usedBuiltins.has('subpassLoad');
   const usesFrontFacing = usedBuiltins.has('gl_FrontFacing');
   const usesFragDepth = stage === 1 && usedBuiltins.has('gl_FragDepth');
   const usesPointSize = stage === 0 && usedBuiltins.has('gl_PointSize');
@@ -655,7 +672,11 @@ function translateBody(
         const arg = args[i];
         if (param?.isSampler) {
           const sBase = arg.code;
-          formattedArgs.push(sBase, `${sBase}_s`);
+          if (param.hasSamplerObj) {
+            formattedArgs.push(sBase, `${sBase}_s`);
+          } else {
+            formattedArgs.push(sBase);
+          }
         } else {
           const c = param ? coerceExprText(arg.code, arg.type, param.glslType) : arg;
           formattedArgs.push(c.code);
@@ -708,6 +729,14 @@ function translateBody(
       }
       return { code: `textureSample(${sName}, ${sName}_s, ${divUv})`, type: outType };
     }
+    if (fnName === 'subpassLoad' && args.length >= 1) {
+      const sName = args[0].code;
+      const outType = args[0].type?.startsWith('isubpass') ? 'ivec4' : args[0].type?.startsWith('usubpass') ? 'uvec4' : 'vec4';
+      return {
+        code: `textureLoad(${sName}, vec2<i32>(_priv_gl_FragCoord.xy), 0)`,
+        type: outType,
+      };
+    }
     if (fnName === 'texelFetch' && args.length >= 2) {
       const sName = args[0].code;
       const isBuf = args[0].type?.endsWith('Buffer');
@@ -715,7 +744,7 @@ function translateBody(
       if (isBuf) {
         const p = args[1].code;
         return {
-          code: `textureLoad(${sName}, vec2<i32>((${p}) & 1023, (${p}) >> 10), 0)`,
+          code: `textureLoad(${sName}, vec2<i32>((${p}) & 1023, (${p}) >> 10u), 0)`,
           type: outType,
         };
       }
@@ -774,9 +803,40 @@ function translateBody(
     if (fnName === 'roundEven') {
       return { code: `round(${args[0].code})`, type: args[0].type };
     }
-    if (fnName === 'floatBitsToInt') return { code: `bitcast<i32>(${args[0].code})`, type: 'int' };
-    if (fnName === 'floatBitsToUint') return { code: `bitcast<u32>(${args[0].code})`, type: 'uint' };
-    if (fnName === 'intBitsToFloat' || fnName === 'uintBitsToFloat') return { code: `bitcast<f32>(${args[0].code})`, type: 'float' };
+    if (fnName === 'floatBitsToInt') {
+      const n = laneCount(args[0]?.type);
+      const retT = n > 1 ? `ivec${n}` : 'int';
+      return { code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT };
+    }
+    if (fnName === 'floatBitsToUint') {
+      const n = laneCount(args[0]?.type);
+      const retT = n > 1 ? `uvec${n}` : 'uint';
+      return { code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT };
+    }
+    if (fnName === 'intBitsToFloat' || fnName === 'uintBitsToFloat') {
+      const n = laneCount(args[0]?.type);
+      const retT = n > 1 ? `vec${n}` : 'float';
+      return { code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT };
+    }
+    if (fnName === 'transpose' && args.length === 1) {
+      const argT = args[0].type ?? 'mat4';
+      const m = /^mat([234])x([234])$/.exec(argT);
+      const retT = m ? `mat${m[2]}x${m[1]}` : argT;
+      return { code: `transpose(${args[0].code})`, type: retT };
+    }
+    if (fnName === 'inverse' && args.length === 1) {
+      const argT = args[0].type ?? 'mat4';
+      if (argT === 'mat2' || argT === 'mat2x2') {
+        helpers.needsInverseMat2 = true;
+        return { code: `_mw_inverse_mat2(${args[0].code})`, type: 'mat2' };
+      }
+      if (argT === 'mat3' || argT === 'mat3x3') {
+        helpers.needsInverseMat3 = true;
+        return { code: `_mw_inverse_mat3(${args[0].code})`, type: 'mat3' };
+      }
+      helpers.needsInverseMat4 = true;
+      return { code: `_mw_inverse_mat4(${args[0].code})`, type: 'mat4' };
+    }
 
     const floatOnly = new Set([
       'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'pow', 'exp', 'log',
@@ -1068,7 +1128,7 @@ function translateBody(
         // WGSL shift right-hand side must be u32 for scalar/vec shifts!
         if (op === '<<' || op === '>>') {
           if (right.type === 'int' || !right.type) {
-            rCode = /^0|[1-9]\d*$/.test(rCode.trim()) ? `${rCode.trim()}u` : `u32(${rCode})`;
+            rCode = /^(?:0|[1-9]\d*)$/.test(rCode.trim()) ? `${rCode.trim()}u` : `u32(${rCode})`;
           }
         }
       }
@@ -1320,11 +1380,13 @@ function translateBody(
           const pt = stream[idx++]?.text ?? '';
           const pName = IDENTIFIER_RE.test(peek()) ? stream[idx++].text : `arg_${params.length}`;
           const pDims = parseArrayDims();
+          const isSamp = SAMPLER_TYPE_RE.test(pt);
           params.push({
             name: pName,
             glslType: pt + '[]'.repeat(pDims.length),
             arrays: pDims,
-            isSampler: SAMPLER_TYPE_RE.test(pt),
+            isSampler: isSamp,
+            hasSamplerObj: isSamp && !isTextureOnlySamplerType(pt),
             writable,
           });
         } while (consume(','));
@@ -1390,7 +1452,11 @@ function translateBody(
         const sName = safeWgslIdent(p.name);
         if (p.isSampler) {
           const { texType } = samplerToWgslTexType(p.glslType);
-          wgslParams.push(`${sName}: ${texType}`, `${sName}_s: sampler`);
+          if (p.hasSamplerObj) {
+            wgslParams.push(`${sName}: ${texType}`, `${sName}_s: sampler`);
+          } else {
+            wgslParams.push(`${sName}: ${texType}`);
+          }
           fnScope.set(p.name, { glslType: p.glslType, wgslExpr: sName, isSampler: true });
         } else {
           const baseType = p.glslType.replace(/(\[\])+$/, '');
@@ -1455,6 +1521,69 @@ function translateBody(
   if (helpers.needsMat4Diag) helperDefs.push('fn _mw_mat4_diag(s: f32) -> mat4x4<f32> { return mat4x4<f32>(vec4<f32>(s, 0.0, 0.0, 0.0), vec4<f32>(0.0, s, 0.0, 0.0), vec4<f32>(0.0, 0.0, s, 0.0), vec4<f32>(0.0, 0.0, 0.0, s)); }');
   if (helpers.needsMat4FromMat2) helperDefs.push('fn _mw_mat4_from_mat2(m: mat2x2<f32>) -> mat4x4<f32> { return mat4x4<f32>(vec4<f32>(m[0], 0.0, 0.0), vec4<f32>(m[1], 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)); }');
   if (helpers.needsMat3FromMat4) helperDefs.push('fn _mw_mat3_from_mat4(m: mat4x4<f32>) -> mat3x3<f32> { return mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz); }');
+  if (helpers.needsInverseMat2) {
+    helperDefs.push(
+      'fn _mw_inverse_mat2(m: mat2x2<f32>) -> mat2x2<f32> {\n' +
+      '  let invDet = 1.0 / (m[0][0] * m[1][1] - m[1][0] * m[0][1]);\n' +
+      '  return mat2x2<f32>(vec2<f32>(m[1][1], -m[0][1]) * invDet, vec2<f32>(-m[1][0], m[0][0]) * invDet);\n' +
+      '}',
+    );
+  }
+  if (helpers.needsInverseMat3) {
+    helperDefs.push(
+      'fn _mw_inverse_mat3(m: mat3x3<f32>) -> mat3x3<f32> {\n' +
+      '  let c0 = cross(m[1], m[2]);\n' +
+      '  let c1 = cross(m[2], m[0]);\n' +
+      '  let c2 = cross(m[0], m[1]);\n' +
+      '  let invDet = 1.0 / dot(m[0], c0);\n' +
+      '  return transpose(mat3x3<f32>(c0 * invDet, c1 * invDet, c2 * invDet));\n' +
+      '}',
+    );
+  }
+  if (helpers.needsInverseMat4) {
+    helperDefs.push(
+      'fn _mw_inverse_mat4(m: mat4x4<f32>) -> mat4x4<f32> {\n' +
+      '  let c00 = m[2][2] * m[3][3] - m[3][2] * m[2][3];\n' +
+      '  let c02 = m[1][2] * m[3][3] - m[3][2] * m[1][3];\n' +
+      '  let c03 = m[1][2] * m[2][3] - m[2][2] * m[1][3];\n' +
+      '  let c04 = m[2][1] * m[3][3] - m[3][1] * m[2][3];\n' +
+      '  let c06 = m[1][1] * m[3][3] - m[3][1] * m[1][3];\n' +
+      '  let c07 = m[1][1] * m[2][3] - m[2][1] * m[1][3];\n' +
+      '  let c08 = m[2][1] * m[3][2] - m[3][1] * m[2][2];\n' +
+      '  let c10 = m[1][1] * m[3][2] - m[3][1] * m[1][2];\n' +
+      '  let c11 = m[1][1] * m[2][2] - m[2][1] * m[1][2];\n' +
+      '  let c12 = m[2][0] * m[3][3] - m[3][0] * m[2][3];\n' +
+      '  let c14 = m[1][0] * m[3][3] - m[3][0] * m[1][3];\n' +
+      '  let c15 = m[1][0] * m[2][3] - m[2][0] * m[1][3];\n' +
+      '  let c16 = m[2][0] * m[3][2] - m[3][0] * m[2][2];\n' +
+      '  let c18 = m[1][0] * m[3][2] - m[3][0] * m[1][2];\n' +
+      '  let c19 = m[1][0] * m[2][2] - m[2][0] * m[1][2];\n' +
+      '  let c20 = m[2][0] * m[3][1] - m[3][0] * m[2][1];\n' +
+      '  let c22 = m[1][0] * m[3][1] - m[3][0] * m[1][1];\n' +
+      '  let c23 = m[1][0] * m[2][1] - m[2][0] * m[1][1];\n' +
+      '  let fac0 = vec4<f32>(c00, c00, c02, c03);\n' +
+      '  let fac1 = vec4<f32>(c04, c04, c06, c07);\n' +
+      '  let fac2 = vec4<f32>(c08, c08, c10, c11);\n' +
+      '  let fac3 = vec4<f32>(c12, c12, c14, c15);\n' +
+      '  let fac4 = vec4<f32>(c16, c16, c18, c19);\n' +
+      '  let fac5 = vec4<f32>(c20, c20, c22, c23);\n' +
+      '  let vec0 = vec4<f32>(m[1][0], m[0][0], m[0][0], m[0][0]);\n' +
+      '  let vec1 = vec4<f32>(m[1][1], m[0][1], m[0][1], m[0][1]);\n' +
+      '  let vec2 = vec4<f32>(m[1][2], m[0][2], m[0][2], m[0][2]);\n' +
+      '  let vec3 = vec4<f32>(m[1][3], m[0][3], m[0][3], m[0][3]);\n' +
+      '  let inv0 = vec1 * fac0 - vec2 * fac1 + vec3 * fac2;\n' +
+      '  let inv1 = vec0 * fac0 - vec2 * fac3 + vec3 * fac4;\n' +
+      '  let inv2 = vec0 * fac1 - vec1 * fac3 + vec3 * fac5;\n' +
+      '  let inv3 = vec0 * fac2 - vec1 * fac4 + vec2 * fac5;\n' +
+      '  let signA = vec4<f32>(1.0, -1.0, 1.0, -1.0);\n' +
+      '  let signB = vec4<f32>(-1.0, 1.0, -1.0, 1.0);\n' +
+      '  let inv = mat4x4<f32>(inv0 * signA, inv1 * signB, inv2 * signA, inv3 * signB);\n' +
+      '  let row0 = vec4<f32>(inv[0][0], inv[1][0], inv[2][0], inv[3][0]);\n' +
+      '  let det = dot(m[0], row0);\n' +
+      '  return inv * (1.0 / det);\n' +
+      '}',
+    );
+  }
 
   const entrySections: string[] = [];
   let colorOutputCount = 0;

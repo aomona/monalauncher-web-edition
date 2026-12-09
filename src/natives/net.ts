@@ -1161,5 +1161,9 @@ export function createNetNatives(): NativeRegistry {
       const msg = channels.get(chId)?.lastError;
       return msg ? encodeUtf8Int8(msg) : null;
     },
+
+    Java_sun_nio_ch_UnixDispatcher_init(_lib: unknown): void {},
+    Java_sun_nio_ch_UnixDispatcher_close0(_lib: unknown, _fd: unknown): void {},
+    Java_sun_nio_ch_UnixDispatcher_preClose0(_lib: unknown, _fd: unknown): void {},
   };
 }
