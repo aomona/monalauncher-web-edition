@@ -257,12 +257,12 @@ interface PipelineRec {
   cullMode: GPUCullMode;
   topology: number;
   colorTargets: (Omit<GPUColorTargetState, 'format'> | null)[];
-  specialized: Map<string, { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[] }>;
+  specialized: Map<string, { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number }>;
   bindGroups: Map<string, GPUBindGroup>;
   hasTextureUniforms: boolean;
   hasPushConstants: boolean;
   lastSpecPassSig?: string;
-  lastSpec?: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[] };
+  lastSpec?: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number };
   lastBg?: GPUBindGroup;
   lastBgBgl?: GPUBindGroupLayout;
   lastBgPassSig?: string;
@@ -974,26 +974,29 @@ struct _ClearParams {
     return rec.tboView!;
   }
 
-  function getOrCreateSpecializedPipeline(pipe: PipelineRec): { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[] } {
+  function getOrCreateSpecializedPipeline(pipe: PipelineRec): { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number } {
     const d = dev();
     if (hasFloat32Filterable === null) {
       hasFloat32Filterable = d.features.has('float32-filterable');
     }
-    if ((hasFloat32Filterable || !pipe.hasTextureUniforms) && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
+    if (!pipe.hasTextureUniforms && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
       return pipe.lastSpec;
     }
     let unfiltMask = 0;
-    if (!hasFloat32Filterable && pipe.hasTextureUniforms) {
+    if (pipe.hasTextureUniforms) {
       for (const u of pipe.uniforms) {
         if (u.type === UNI_COMBINED_IMAGE_SAMPLER) {
           const boundTex = currentBoundTexs[u.slot];
           const viewRec = boundTex ? textureViews.get(boundTex.viewId) : undefined;
           const spec = viewRec ? GPU_FORMAT_TABLE[viewRec.formatOrd] : undefined;
-          if (spec?.unfilterableFloat) {
+          if (spec && (spec.isDepth || (!hasFloat32Filterable && spec.unfilterableFloat))) {
             unfiltMask |= 1 << u.slot;
           }
         }
       }
+    }
+    if (unfiltMask === 0 && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
+      return pipe.lastSpec;
     }
     const key = `${activePassFormatSig}|${unfiltMask}`;
     const existing = pipe.specialized.get(key);
@@ -1144,7 +1147,7 @@ struct _ClearParams {
     }
 
     const pipeline = d.createRenderPipeline(desc);
-    const specPipe = { bgl, pipeline, uboSlots };
+    const specPipe = { bgl, pipeline, uboSlots, unfiltMask };
     pipe.specialized.set(key, specPipe);
     if (unfiltMask === 0) {
       pipe.lastSpecPassSig = activePassFormatSig;
@@ -1153,7 +1156,7 @@ struct _ClearParams {
     return specPipe;
   }
 
-  function bindCurrentUniformGroup(pipe: PipelineRec, specPipe: { bgl: GPUBindGroupLayout; uboSlots: number[] }): void {
+  function bindCurrentUniformGroup(pipe: PipelineRec, specPipe: { bgl: GPUBindGroupLayout; uboSlots: number[]; unfiltMask: number }): void {
     if (!activePass || (pipe.uniforms.length === 0 && !pipe.hasPushConstants)) return;
 
     const computeUboBindSize = (b: { bufId: number; offset: number; size: number } | null | undefined, bufRec: BufferRec | undefined): number => {
@@ -1230,7 +1233,7 @@ struct _ClearParams {
     pipe.lastBgIds = ids;
     pipe.lastBgExtra = extra;
 
-    const sigParts: string[] = [activePassFormatSig];
+    const sigParts: string[] = [activePassFormatSig, `UF${specPipe.unfiltMask}`];
     for (let i = 0; i < uLen; i++) {
       const u = pipe.uniforms[i];
       if (u.type === UNI_UNIFORM_BUFFER) {
@@ -1290,8 +1293,15 @@ struct _ClearParams {
           const tv = currentBoundTexs[u.slot];
           const viewRec = tv ? textureViews.get(tv.viewId) : undefined;
           const sampRec = tv ? samplers.get(tv.samplerId) : undefined;
+          const slotNeedsNonFiltering = Boolean(specPipe.unfiltMask & (1 << u.slot));
+          const gpuSamp =
+            slotNeedsNonFiltering && sampRec?.isFiltering
+              ? dummy.sampler
+              : sampRec
+                ? sampRec.gpuSampler
+                : dummy.sampler;
           entries.push({ binding: u.slot * 2, resource: viewRec ? viewRec.gpuView : dummy.view });
-          entries.push({ binding: u.slot * 2 + 1, resource: sampRec ? sampRec.gpuSampler : dummy.sampler });
+          entries.push({ binding: u.slot * 2 + 1, resource: gpuSamp });
         }
       }
       if (pipe.hasPushConstants) {
@@ -2390,16 +2400,13 @@ struct _ClearParams {
       if (!activePass || !cmdBuf) return;
       const pass = activePass;
       let idx = 0;
-      let specPipe: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[] } | null = null;
+      let specPipe: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number } | null = null;
       let uniformDirty = true;
       let quadIndexOverride = false;
 
       const ensureBound = () => {
         if (!currentPipeline) return false;
-        if (hasFloat32Filterable === null) {
-          hasFloat32Filterable = dev().features.has('float32-filterable');
-        }
-        if (!specPipe || (uniformDirty && !hasFloat32Filterable && currentPipeline.hasTextureUniforms)) {
+        if (!specPipe || (uniformDirty && currentPipeline.hasTextureUniforms)) {
           const nextSpec = getOrCreateSpecializedPipeline(currentPipeline);
           if (nextSpec !== specPipe) {
             specPipe = nextSpec;
