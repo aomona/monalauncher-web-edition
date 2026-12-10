@@ -159,12 +159,14 @@ interface SourceRecord {
   queue: QueuedChunk[];
   nextScheduleTime: number;
   totalFinished: number;
+  lastSeq: number;
 }
 
 export interface OpenALController {
   ensureAudioContext(): AudioContext | null;
   setSinkId(sinkId: string): void;
   getSampleRate(): number;
+  reset(): void;
   closeAll(): void;
   genBuffers(count: number): number[];
   deleteBuffers(ids: number[]): void;
@@ -218,8 +220,9 @@ function allFinite(a: number, b: number, c: number): boolean {
  * or hosted on Main Thread when the game runs inside a Dedicated Worker).
  */
 export function createOpenALController(options?: {
-  onSourceState?: (sourceId: number, state: number, processedTotal: number) => void;
+  onSourceState?: (sourceId: number, state: number, processedTotal: number, seq: number) => void;
   onSourceDeleted?: (sourceId: number) => void;
+  onReset?: () => void;
 }): OpenALController {
   let audioCtx: AudioContext | null = null;
   let masterGain: GainNode | null = null;
@@ -247,14 +250,22 @@ export function createOpenALController(options?: {
   const sources = new Map<number, SourceRecord>();
 
   function emitSourceState(src: SourceRecord): void {
-    options?.onSourceState?.(src.id, src.state, src.totalFinished);
+    options?.onSourceState?.(src.id, src.state, src.totalFinished, src.lastSeq);
   }
 
   const resumeAudio = (): void => {
-    if (audioCtx && audioCtx.state === 'suspended') {
+    if (!audioCtx) return;
+    const state = audioCtx.state as string;
+    if (state !== 'running' && state !== 'closed') {
       audioCtx.resume().catch(() => {
         // Ignore until next user interaction.
       });
+    }
+  };
+
+  const onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      resumeAudio();
     }
   };
 
@@ -264,7 +275,12 @@ export function createOpenALController(options?: {
     window.addEventListener('pointerdown', resumeAudio, { capture: true, passive: true });
     window.addEventListener('keydown', resumeAudio, { capture: true, passive: true });
     window.addEventListener('mousedown', resumeAudio, { capture: true, passive: true });
+    window.addEventListener('mouseup', resumeAudio, { capture: true, passive: true });
     window.addEventListener('touchstart', resumeAudio, { capture: true, passive: true });
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      document.addEventListener('pointerlockchange', resumeAudio);
+    }
   }
 
   function removeGestureResume(): void {
@@ -273,27 +289,42 @@ export function createOpenALController(options?: {
     window.removeEventListener('pointerdown', resumeAudio, { capture: true });
     window.removeEventListener('keydown', resumeAudio, { capture: true });
     window.removeEventListener('mousedown', resumeAudio, { capture: true });
+    window.removeEventListener('mouseup', resumeAudio, { capture: true });
     window.removeEventListener('touchstart', resumeAudio, { capture: true });
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('pointerlockchange', resumeAudio);
+    }
   }
 
   function ensureAudioContext(): AudioContext | null {
-    if (audioCtx) {
+    if (audioCtx && audioCtx.state !== 'closed') {
       resumeAudio();
       return audioCtx;
     }
+    audioCtx = null;
+    masterGain = null;
     const Ctor = getAudioContextConstructor();
     if (!Ctor) return null;
     try {
-      audioCtx = new Ctor();
-      masterGain = audioCtx.createGain();
+      const ctx = new Ctor();
+      audioCtx = ctx;
+      masterGain = ctx.createGain();
       masterGain.gain.value = 1;
-      masterGain.connect(audioCtx.destination);
+      masterGain.connect(ctx.destination);
+      ctx.addEventListener('statechange', () => {
+        if (audioCtx !== ctx) return;
+        const st = ctx.state as string;
+        if (st === 'interrupted' || st === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      });
       if (desiredSinkId) {
-        applySinkId(audioCtx, desiredSinkId);
+        applySinkId(ctx, desiredSinkId);
       }
       installGestureResume();
       resumeAudio();
-      return audioCtx;
+      return ctx;
     } catch {
       return null;
     }
@@ -344,6 +375,10 @@ export function createOpenALController(options?: {
     const ctx = ensureAudioContext();
     if (!ctx || !masterGain) return null;
 
+    if (src.gainNode && src.gainNode.context !== ctx) {
+      src.gainNode = null;
+      src.pannerNode = null;
+    }
     if (!src.gainNode) {
       src.gainNode = ctx.createGain();
       src.gainNode.gain.value = Math.max(0, src.gain);
@@ -354,6 +389,9 @@ export function createOpenALController(options?: {
       return src.gainNode;
     }
 
+    if (src.pannerNode && src.pannerNode.context !== ctx) {
+      src.pannerNode = null;
+    }
     if (!src.pannerNode) {
       src.pannerNode = ctx.createPanner();
       src.pannerNode.panningModel = 'HRTF';
@@ -451,6 +489,11 @@ export function createOpenALController(options?: {
       cursor = chunk.endTime;
 
       node.onended = () => {
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
         if (chunk.node === node) {
           chunk.node = null;
           markChunkFinished(src, chunk);
@@ -459,7 +502,13 @@ export function createOpenALController(options?: {
         }
       };
 
-      node.start(chunk.startTime, startOff);
+      try {
+        node.start(chunk.startTime, startOff);
+      } catch {
+        stopNodeQuietly(node);
+        chunk.node = null;
+        markChunkFinished(src, chunk);
+      }
     }
 
     src.nextScheduleTime = cursor;
@@ -497,6 +546,11 @@ export function createOpenALController(options?: {
     emitSourceState(src);
 
     node.onended = () => {
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
       if (src.staticNode === node && !src.looping && src.state === AL_PLAYING) {
         src.staticNode = null;
         src.staticOffset = 0;
@@ -505,7 +559,15 @@ export function createOpenALController(options?: {
       }
     };
 
-    node.start(0, clampedOffset);
+    try {
+      node.start(0, clampedOffset);
+    } catch {
+      stopNodeQuietly(node);
+      src.staticNode = null;
+      src.staticOffset = 0;
+      src.state = AL_STOPPED;
+      emitSourceState(src);
+    }
   }
 
   function createSourceRecord(id: number): SourceRecord {
@@ -539,10 +601,36 @@ export function createOpenALController(options?: {
       queue: [],
       nextScheduleTime: 0,
       totalFinished: 0,
+      lastSeq: 0,
     };
     sources.set(id, record);
     emitSourceState(record);
     return record;
+  }
+
+  function resetStateKeepContext(): void {
+    for (const src of sources.values()) {
+      stopNodeQuietly(src.staticNode);
+      src.staticNode = null;
+      for (const chunk of src.queue) {
+        stopNodeQuietly(chunk.node);
+        chunk.node = null;
+      }
+      src.queue.length = 0;
+      try {
+        src.pannerNode?.disconnect();
+        src.gainNode?.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+      options?.onSourceDeleted?.(src.id);
+    }
+    sources.clear();
+    buffers.clear();
+    if (masterGain) {
+      masterGain.gain.value = 1;
+    }
+    options?.onReset?.();
   }
 
   const controller: OpenALController = {
@@ -557,16 +645,13 @@ export function createOpenALController(options?: {
       return audioCtx?.sampleRate ?? 48000;
     },
 
+    reset(): void {
+      resetStateKeepContext();
+      resumeAudio();
+    },
+
     closeAll(): void {
-      for (const src of sources.values()) {
-        stopNodeQuietly(src.staticNode);
-        for (const chunk of src.queue) {
-          stopNodeQuietly(chunk.node);
-        }
-        options?.onSourceDeleted?.(src.id);
-      }
-      sources.clear();
-      buffers.clear();
+      resetStateKeepContext();
       removeGestureResume();
       if (audioCtx) {
         audioCtx.close().catch(() => {});
@@ -1035,7 +1120,9 @@ export function createOpenALController(options?: {
           break;
         }
         case 'alcClose':
-          controller.closeAll();
+          // Keep the unlocked AudioContext alive across Minecraft resource pack / SoundEngine
+          // reloads so Web Audio never gets stuck suspended after alcCloseDevice -> alcOpenDevice.
+          controller.reset();
           break;
         case 'alBufferData':
           controller.bufferData(command.bufferId, command.format, new Uint8Array(command.pcm), command.freq, true);
@@ -1049,24 +1136,44 @@ export function createOpenALController(options?: {
         case 'alDeleteSources':
           controller.deleteSources(command.sourceIds);
           break;
-        case 'alSourcei':
+        case 'alSourcei': {
+          if (command.seq !== undefined) {
+            const s = sources.get(command.sourceId);
+            if (s && command.seq > s.lastSeq) s.lastSeq = command.seq;
+          }
           controller.sourcei(command.sourceId, command.param, command.value);
           break;
+        }
         case 'alSourcef':
           controller.sourcef(command.sourceId, command.param, command.value);
           break;
         case 'alSourcefv':
           controller.sourcefv(command.sourceId, command.param, command.values);
           break;
-        case 'alSourcePlay':
+        case 'alSourcePlay': {
+          if (command.seq !== undefined) {
+            const s = sources.get(command.sourceId);
+            if (s && command.seq > s.lastSeq) s.lastSeq = command.seq;
+          }
           controller.sourcePlay(command.sourceId);
           break;
-        case 'alSourcePause':
+        }
+        case 'alSourcePause': {
+          if (command.seq !== undefined) {
+            const s = sources.get(command.sourceId);
+            if (s && command.seq > s.lastSeq) s.lastSeq = command.seq;
+          }
           controller.sourcePause(command.sourceId);
           break;
-        case 'alSourceStop':
+        }
+        case 'alSourceStop': {
+          if (command.seq !== undefined) {
+            const s = sources.get(command.sourceId);
+            if (s && command.seq > s.lastSeq) s.lastSeq = command.seq;
+          }
           controller.sourceStop(command.sourceId);
           break;
+        }
         case 'alSourceQueueBuffers':
           controller.sourceQueueBuffers(command.sourceId, command.bufferIds);
           break;
@@ -1096,8 +1203,7 @@ interface WorkerSourceMirror {
   distanceModel: number;
   queue: number[];
   totalUnqueued: number;
-  awaitingPlayAckUntil: number;
-  sawPlayingAck: boolean;
+  commandSeq: number;
 }
 
 /**
@@ -1144,27 +1250,14 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
 
   function syncRemoteStateFromSab(src: WorkerSourceMirror): number {
     if (!audioBridge) return src.totalUnqueued;
-    const sab = audioBridge.readSourceState(src.id);
-    if (!sab) return 0;
+    const remote = audioBridge.readSourceState(src.id);
+    if (!remote) return 0;
 
-    if (sab.state === AL_PLAYING) {
-      src.sawPlayingAck = true;
-      src.awaitingPlayAckUntil = 0;
-      src.state = AL_PLAYING;
-    } else if (src.awaitingPlayAckUntil > 0) {
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (now >= src.awaitingPlayAckUntil) {
-        src.awaitingPlayAckUntil = 0;
-        src.state = sab.state;
-      }
-    } else if (src.sawPlayingAck || src.state === AL_PLAYING) {
-      src.state = sab.state;
-      if (sab.state !== AL_PLAYING) {
-        src.sawPlayingAck = false;
-      }
+    if (remote.seq >= src.commandSeq) {
+      src.state = remote.state;
     }
 
-    return Math.max(0, Math.min(src.queue.length, sab.processed - src.totalUnqueued));
+    return Math.max(0, Math.min(src.queue.length, remote.processed - src.totalUnqueued));
   }
 
   return {
@@ -1211,7 +1304,7 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
           remoteSources.clear();
           audioBridge.send({ cmd: 'alcClose' });
         } else {
-          controller!.closeAll();
+          controller!.reset();
         }
       }
       return true;
@@ -1429,8 +1522,7 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
             distanceModel: AL_INVERSE_DISTANCE_CLAMPED,
             queue: [],
             totalUnqueued: 0,
-            awaitingPlayAckUntil: 0,
-            sawPlayingAck: false,
+            commandSeq: 0,
           });
         }
         audioBridge.send({ cmd: 'alGenSources', sourceIds: ids });
@@ -1467,6 +1559,7 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
           lastAlError = AL_INVALID_NAME;
           return;
         }
+        let seq: number | undefined;
         switch (param) {
           case AL_BUFFER:
             src.totalUnqueued += src.queue.length;
@@ -1476,6 +1569,7 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
             if (val === 0 && src.state !== AL_STOPPED) {
               src.state = AL_INITIAL;
             }
+            seq = ++src.commandSeq;
             break;
           case AL_LOOPING:
             src.looping = val !== 0;
@@ -1489,7 +1583,7 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
           default:
             break;
         }
-        audioBridge.send({ cmd: 'alSourcei', sourceId: srcId, param, value: val });
+        audioBridge.send({ cmd: 'alSourcei', sourceId: srcId, param, value: val, seq });
         return;
       }
       const err = controller!.sourcei(srcId, param, val);
@@ -1554,10 +1648,9 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
         }
         if (src.sourceType === AL_STREAMING || src.bufferId !== 0) {
           src.state = AL_PLAYING;
-          src.sawPlayingAck = false;
-          src.awaitingPlayAckUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 40;
         }
-        audioBridge.send({ cmd: 'alSourcePlay', sourceId: srcId });
+        const seq = ++src.commandSeq;
+        audioBridge.send({ cmd: 'alSourcePlay', sourceId: srcId, seq });
         return;
       }
       const err = controller!.sourcePlay(srcId);
@@ -1571,10 +1664,9 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
           lastAlError = AL_INVALID_NAME;
           return;
         }
-        src.awaitingPlayAckUntil = 0;
-        src.sawPlayingAck = false;
         if (src.state === AL_PLAYING) src.state = AL_PAUSED;
-        audioBridge.send({ cmd: 'alSourcePause', sourceId: srcId });
+        const seq = ++src.commandSeq;
+        audioBridge.send({ cmd: 'alSourcePause', sourceId: srcId, seq });
         return;
       }
       const err = controller!.sourcePause(srcId);
@@ -1588,10 +1680,9 @@ export function createOpenALNatives(audioBridge?: WorkerAudioBridge): NativeRegi
           lastAlError = AL_INVALID_NAME;
           return;
         }
-        src.awaitingPlayAckUntil = 0;
-        src.sawPlayingAck = false;
         src.state = AL_STOPPED;
-        audioBridge.send({ cmd: 'alSourceStop', sourceId: srcId });
+        const seq = ++src.commandSeq;
+        audioBridge.send({ cmd: 'alSourceStop', sourceId: srcId, seq });
         return;
       }
       const err = controller!.sourceStop(srcId);

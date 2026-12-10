@@ -2534,7 +2534,10 @@ export async function launchMinecraft263(
     onOpenFileManager: callbacks?.onOpenFileManager,
     onGamepadChange: callbacks?.onGamepadChange,
   });
-  const audioHost = createMainAudioHost();
+  const audioHost = createMainAudioHost(worker);
+  // Pre-warm AudioContext during the Launch button click gesture so Web Audio starts
+  // unlocked and survives later asynchronous alcOpenDevice / resource-pack reloads.
+  audioHost.warmUp();
 
   let nextWorkerVfsId = 1;
   const pendingWorkerVfs = new Map<

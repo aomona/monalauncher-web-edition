@@ -16,7 +16,7 @@ import type { Locale } from '../i18n';
 import type { BootStage, LogEntry } from '../launcher/boot';
 
 export const AUDIO_SAB_SLOTS = 1024;
-export const AUDIO_SAB_STRIDE = 4; // [sourceId, state, processedTotal, reserved]
+export const AUDIO_SAB_STRIDE = 4; // [sourceId, state, processedTotal, seq]
 export const AUDIO_SAB_BYTES = AUDIO_SAB_SLOTS * AUDIO_SAB_STRIDE * 4;
 
 export const NET_RX_RING_HDR_BYTES = 64;
@@ -78,6 +78,9 @@ export interface WorkerLaunchConfig {
 export type MainToWorkerMessage =
   | { type: 'launch'; config: WorkerLaunchConfig }
   | { type: 'input'; event: WorkerInputEvent }
+  | { type: 'audioSourceState'; sourceId: number; state: number; processed: number; seq: number }
+  | { type: 'audioSourceDeleted'; sourceId: number }
+  | { type: 'audioReset' }
   | {
       type: 'extFetchResult';
       id: number;

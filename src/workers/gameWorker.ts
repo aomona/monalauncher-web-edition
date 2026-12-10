@@ -45,6 +45,8 @@ let currentMetrics: CanvasMetrics = {
 };
 
 const inputListeners = new Set<(ev: WorkerInputEvent) => void>();
+const fallbackAudioStates = new Map<number, { state: number; processed: number; seq: number }>();
+
 const pendingExtFetches = new Map<
   number,
   { method: string; resolve: (res: Response) => void; reject: (err: Error) => void; cleanupAbort?: () => void }
@@ -228,13 +230,15 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
         postToMain({ type: 'audio', command }, transfer);
       },
       readSourceState(sourceId) {
-        if (!sabView) return null;
-        const base = (sourceId & (AUDIO_SAB_SLOTS - 1)) * AUDIO_SAB_STRIDE;
-        if (Atomics.load(sabView, base) !== sourceId) return null;
-        return {
-          state: Atomics.load(sabView, base + 1),
-          processed: Atomics.load(sabView, base + 2),
-        };
+        if (sabView) {
+          const base = (sourceId & (AUDIO_SAB_SLOTS - 1)) * AUDIO_SAB_STRIDE;
+          if (Atomics.load(sabView, base) !== sourceId) return null;
+          const seq = Atomics.load(sabView, base + 3);
+          const state = Atomics.load(sabView, base + 1);
+          const processed = Atomics.load(sabView, base + 2);
+          return { state, processed, seq };
+        }
+        return fallbackAudioStates.get(sourceId) ?? null;
       },
       getAudioDevices: () => workerAudioDevices,
     };
@@ -299,6 +303,16 @@ globalThis.addEventListener('message', (ev: Event) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'input') {
     handleInputMessage(msg.event);
+  } else if (msg.type === 'audioSourceState') {
+    fallbackAudioStates.set(msg.sourceId, {
+      state: msg.state,
+      processed: msg.processed,
+      seq: msg.seq,
+    });
+  } else if (msg.type === 'audioSourceDeleted') {
+    fallbackAudioStates.delete(msg.sourceId);
+  } else if (msg.type === 'audioReset') {
+    fallbackAudioStates.clear();
   } else if (msg.type === 'extFetchResult') {
     const pending = pendingExtFetches.get(msg.id);
     if (!pending) return;

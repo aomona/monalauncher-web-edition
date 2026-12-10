@@ -7,6 +7,7 @@ import {
   AUDIO_SAB_BYTES,
   AUDIO_SAB_SLOTS,
   AUDIO_SAB_STRIDE,
+  type MainToWorkerMessage,
   type WorkerToMainMessage,
 } from './protocol';
 
@@ -477,44 +478,74 @@ export function attachMainInputHost(
 
 export interface MainAudioHost {
   audioStateSab: SharedArrayBuffer | null;
+  warmUp: () => void;
   handleCommand: (command: WorkerAudioCommand) => void;
   dispose: () => void;
 }
 
 /**
  * Host Web Audio API (`OpenALController`) on the Main Thread and publish source playback
- * state into a SharedArrayBuffer lock-free table read by the Game Worker.
+ * state into a SharedArrayBuffer lock-free table (or postMessage fallback when
+ * crossOriginIsolated=false) read by the Game Worker.
  */
-export function createMainAudioHost(): MainAudioHost {
+export function createMainAudioHost(worker?: Worker): MainAudioHost {
   const audioStateSab =
     typeof SharedArrayBuffer !== 'undefined' ? new SharedArrayBuffer(AUDIO_SAB_BYTES) : null;
   const sabView = audioStateSab ? new Int32Array(audioStateSab) : null;
+  let disposed = false;
 
   const slotBase = (sourceId: number): number => (sourceId & (AUDIO_SAB_SLOTS - 1)) * AUDIO_SAB_STRIDE;
 
+  const postFallback = (msg: MainToWorkerMessage): void => {
+    if (disposed || !worker) return;
+    try {
+      worker.postMessage(msg);
+    } catch {
+      // Ignore worker already terminated.
+    }
+  };
+
   const controller = createOpenALController({
-    onSourceState(sourceId, state, processedTotal) {
-      if (!sabView) return;
-      const base = slotBase(sourceId);
-      Atomics.store(sabView, base + 1, state);
-      Atomics.store(sabView, base + 2, processedTotal);
-      Atomics.store(sabView, base, sourceId);
+    onSourceState(sourceId, state, processedTotal, seq) {
+      if (sabView) {
+        const base = slotBase(sourceId);
+        Atomics.store(sabView, base + 1, state);
+        Atomics.store(sabView, base + 2, processedTotal);
+        Atomics.store(sabView, base + 3, seq);
+        Atomics.store(sabView, base, sourceId);
+        return;
+      }
+      postFallback({ type: 'audioSourceState', sourceId, state, processed: processedTotal, seq });
     },
     onSourceDeleted(sourceId) {
-      if (!sabView) return;
-      const base = slotBase(sourceId);
-      if (Atomics.load(sabView, base) === sourceId) {
-        Atomics.store(sabView, base, 0);
+      if (sabView) {
+        const base = slotBase(sourceId);
+        if (Atomics.load(sabView, base) === sourceId) {
+          Atomics.store(sabView, base, 0);
+        }
+        return;
       }
+      postFallback({ type: 'audioSourceDeleted', sourceId });
+    },
+    onReset() {
+      if (sabView) {
+        sabView.fill(0);
+        return;
+      }
+      postFallback({ type: 'audioReset' });
     },
   });
 
   return {
     audioStateSab,
+    warmUp(): void {
+      controller.ensureAudioContext();
+    },
     handleCommand(command: WorkerAudioCommand): void {
       controller.applyCommand(command);
     },
     dispose(): void {
+      disposed = true;
       controller.closeAll();
     },
   };

@@ -149,12 +149,12 @@ export type WorkerAudioCommand =
   | { cmd: 'alDeleteBuffers'; bufferIds: number[] }
   | { cmd: 'alGenSources'; sourceIds: number[] }
   | { cmd: 'alDeleteSources'; sourceIds: number[] }
-  | { cmd: 'alSourcei'; sourceId: number; param: number; value: number }
+  | { cmd: 'alSourcei'; sourceId: number; param: number; value: number; seq?: number }
   | { cmd: 'alSourcef'; sourceId: number; param: number; value: number }
   | { cmd: 'alSourcefv'; sourceId: number; param: number; values: number[] }
-  | { cmd: 'alSourcePlay'; sourceId: number }
-  | { cmd: 'alSourcePause'; sourceId: number }
-  | { cmd: 'alSourceStop'; sourceId: number }
+  | { cmd: 'alSourcePlay'; sourceId: number; seq?: number }
+  | { cmd: 'alSourcePause'; sourceId: number; seq?: number }
+  | { cmd: 'alSourceStop'; sourceId: number; seq?: number }
   | { cmd: 'alSourceQueueBuffers'; sourceId: number; bufferIds: number[] }
   | { cmd: 'alSourceUnqueueBuffers'; sourceId: number; bufferIds: number[] }
   | { cmd: 'alListener3f'; param: number; x: number; y: number; z: number }
@@ -162,7 +162,7 @@ export type WorkerAudioCommand =
 
 export interface WorkerAudioBridge {
   send(command: WorkerAudioCommand, transfer?: Transferable[]): void;
-  readSourceState(sourceId: number): { state: number; processed: number } | null;
+  readSourceState(sourceId: number): { state: number; processed: number; seq: number } | null;
   getAudioDevices?(): AudioOutputDeviceInfo[];
 }
 
