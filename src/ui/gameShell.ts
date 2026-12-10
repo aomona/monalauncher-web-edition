@@ -228,6 +228,8 @@ export function createGameShell(
     }
   };
 
+  let drawerDirty = false;
+
   const flushLogs = (): void => {
     flushScheduled = false;
     if (pendingEntries.length === 0) return;
@@ -235,20 +237,31 @@ export function createGameShell(
     const batch = pendingEntries;
     pendingEntries = [];
 
+    for (const entry of batch) {
+      logEntries.push(entry);
+    }
+    if (logEntries.length > MAX_LOG_LINES) {
+      logEntries.splice(0, logEntries.length - MAX_LOG_LINES);
+    }
+
+    if (!drawerOpen) {
+      drawerDirty = true;
+      return;
+    }
+
+    if (drawerDirty) {
+      drawerDirty = false;
+      renderAllLogs();
+      return;
+    }
+
     const frag = document.createDocumentFragment();
     let addedVisible = 0;
     for (const entry of batch) {
-      logEntries.push(entry);
       if (activeFilter === 'all' || entry.level === activeFilter) {
         frag.appendChild(buildLogRow(entry));
         addedVisible++;
       }
-    }
-
-    if (logEntries.length > MAX_LOG_LINES) {
-      logEntries.splice(0, logEntries.length - MAX_LOG_LINES);
-      renderAllLogs();
-      return;
     }
 
     if (addedVisible > 0) {
@@ -270,7 +283,10 @@ export function createGameShell(
       warnErrorCount = 0;
       logsBadge.classList.add('is-hidden');
       logsBadge.textContent = '0';
-      if (logAutoScroll.checked) {
+      if (drawerDirty) {
+        drawerDirty = false;
+        renderAllLogs();
+      } else if (logAutoScroll.checked) {
         logList.scrollTop = logList.scrollHeight;
       }
     }

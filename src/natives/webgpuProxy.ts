@@ -119,6 +119,24 @@ export async function initWebGpuRenderWorker(
   const queryPoolCache = new Map<number, { values: BigInt64Array; valid: Uint8Array }>();
   const completedCallbackIds: number[] = [];
   const pendingErrors: string[] = [];
+  // Zero-clamp macrotask yield using MessageChannel (avoids browser 4ms setTimeout nesting clamp)
+  const yieldChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+  let yieldResolve: (() => void) | null = null;
+  if (yieldChannel) {
+    yieldChannel.port1.onmessage = () => {
+      const fn = yieldResolve;
+      yieldResolve = null;
+      fn?.();
+    };
+  }
+  const fastYieldMacrotask = (): Promise<void> =>
+    yieldChannel
+      ? new Promise<void>((resolve) => {
+          yieldResolve = resolve;
+          yieldChannel.port2.postMessage(null);
+        })
+      : new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+
   const frameWaiters = new Map<number, () => void>();
 
   const postReq = (msg: RenderWorkerReq, transfer?: Transferable[]): void => {
@@ -780,8 +798,8 @@ export async function initWebGpuRenderWorker(
           frameWaiters.set(waitSeq, resolve);
         });
       } else {
-        // Yield cleanly to macrotask queue so netWorker/input/readback messages flush every frame.
-        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+        // Yield cleanly to macrotask queue without triggering 4ms setTimeout timer clamping.
+        await fastYieldMacrotask();
       }
 
       maybeFinishWorldLoading(lastFrameTris);

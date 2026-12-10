@@ -78,6 +78,18 @@ export function attachMainInputHost(
     width: canvas.width || 854,
     height: canvas.height || 480,
   };
+  let cachedRect = {
+    rectLeft: 0,
+    rectTop: 0,
+    rectWidth: canvas.clientWidth || 854,
+    rectHeight: canvas.clientHeight || 480,
+  };
+  let pendingLockedDx = 0;
+  let pendingLockedDy = 0;
+  let pendingLockedClientX = 0;
+  let pendingLockedClientY = 0;
+  let pendingLockedMove = false;
+  let lockedMoveRafId: number | null = null;
 
   const postInput = (event: WorkerInputEvent): void => {
     if (!disposed) {
@@ -85,10 +97,39 @@ export function attachMainInputHost(
     }
   };
 
+  const flushPendingLockedMove = (): void => {
+    if (lockedMoveRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(lockedMoveRafId);
+      lockedMoveRafId = null;
+    }
+    if (!pendingLockedMove) return;
+    const dx = pendingLockedDx;
+    const dy = pendingLockedDy;
+    const cx = pendingLockedClientX;
+    const cy = pendingLockedClientY;
+    pendingLockedDx = 0;
+    pendingLockedDy = 0;
+    pendingLockedMove = false;
+    postInput({
+      kind: 'mousemove',
+      clientX: cx,
+      clientY: cy,
+      movementX: dx,
+      movementY: dy,
+    });
+  };
+
   const pushMetrics = (): void => {
+    const metrics = getCanvasMetricsSnapshot(canvas, lastBufferSize);
+    cachedRect = {
+      rectLeft: metrics.rectLeft,
+      rectTop: metrics.rectTop,
+      rectWidth: metrics.rectWidth,
+      rectHeight: metrics.rectHeight,
+    };
     postInput({
       kind: 'metrics',
-      metrics: getCanvasMetricsSnapshot(canvas, lastBufferSize),
+      metrics,
     });
   };
 
@@ -101,6 +142,7 @@ export function attachMainInputHost(
     if (shouldPreventGameKeyDefault(e, locked)) {
       e.preventDefault();
     }
+    flushPendingLockedMove();
     postInput({
       kind: 'key',
       down: true,
@@ -148,25 +190,32 @@ export function attachMainInputHost(
     }
   };
 
-  const readLiveRect = () => {
-    const r = canvas.getBoundingClientRect();
-    return {
-      rectLeft: r.left,
-      rectTop: r.top,
-      rectWidth: r.width,
-      rectHeight: r.height,
-    };
-  };
+  const readCachedRect = () => cachedRect;
 
   const onMouseMove = (e: MouseEvent): void => {
-    if (!isLocked() && e.target !== canvas && e.buttons === 0) return;
+    const locked = isLocked();
+    if (!locked && e.target !== canvas && e.buttons === 0) return;
+    if (locked) {
+      pendingLockedDx += e.movementX || 0;
+      pendingLockedDy += e.movementY || 0;
+      pendingLockedClientX = e.clientX;
+      pendingLockedClientY = e.clientY;
+      pendingLockedMove = true;
+      if (lockedMoveRafId === null && typeof requestAnimationFrame === 'function') {
+        lockedMoveRafId = requestAnimationFrame(() => {
+          lockedMoveRafId = null;
+          flushPendingLockedMove();
+        });
+      }
+      return;
+    }
     postInput({
       kind: 'mousemove',
       clientX: e.clientX,
       clientY: e.clientY,
       movementX: e.movementX || 0,
       movementY: e.movementY || 0,
-      ...readLiveRect(),
+      ...readCachedRect(),
     });
   };
 
@@ -177,6 +226,7 @@ export function attachMainInputHost(
     if (typeof canvas.focus === 'function') {
       canvas.focus({ preventScroll: true });
     }
+    flushPendingLockedMove();
     postInput({
       kind: 'mousebutton',
       down: true,
@@ -184,11 +234,12 @@ export function attachMainInputHost(
       clientX: e.clientX,
       clientY: e.clientY,
       isTargetCanvas: true,
-      ...readLiveRect(),
+      ...readCachedRect(),
     });
   };
 
   const onWindowMouseUp = (e: MouseEvent): void => {
+    flushPendingLockedMove();
     postInput({
       kind: 'mousebutton',
       down: false,
@@ -196,7 +247,7 @@ export function attachMainInputHost(
       clientX: e.clientX,
       clientY: e.clientY,
       isTargetCanvas: e.target === canvas,
-      ...readLiveRect(),
+      ...readCachedRect(),
     });
   };
 
@@ -205,11 +256,12 @@ export function attachMainInputHost(
     let scale = 1 / 100;
     if (e.deltaMode === 1) scale = 1 / 3;
     else if (e.deltaMode === 2) scale = 3;
+    flushPendingLockedMove();
     postInput({
       kind: 'wheel',
       deltaX: e.deltaX * scale,
       deltaY: -e.deltaY * scale,
-      ...readLiveRect(),
+      ...readCachedRect(),
     });
   };
 
@@ -440,6 +492,11 @@ export function attachMainInputHost(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      if (lockedMoveRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(lockedMoveRafId);
+        lockedMoveRafId = null;
+      }
+      pendingLockedMove = false;
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('compositionend', onCompositionEnd);

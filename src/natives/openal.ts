@@ -394,7 +394,8 @@ export function createOpenALController(options?: {
     }
     if (!src.pannerNode) {
       src.pannerNode = ctx.createPanner();
-      src.pannerNode.panningModel = 'HRTF';
+      // 'equalpower' is 10-20x cheaper than binaural 'HRTF' convolution on Web Audio threads.
+      src.pannerNode.panningModel = 'equalpower';
       src.pannerNode.connect(src.gainNode);
     }
     applyPannerSettings(src);
@@ -733,15 +734,33 @@ export function createOpenALController(options?: {
         for (let ch = 0; ch < channels; ch++) {
           const chData = audioBuffer.getChannelData(ch);
           for (let i = 0; i < numFrames; i++) {
-            chData[i] = (pcm[i * channels + ch] - 128) / 128;
+            chData[i] = (pcm[i * channels + ch] - 128) * (1 / 128);
+          }
+        }
+      } else if ((pcm.byteOffset & 1) === 0) {
+        const samples = new Int16Array(pcm.buffer, pcm.byteOffset, numFrames * channels);
+        const inv = 1 / 32768;
+        if (channels === 1) {
+          const chData = audioBuffer.getChannelData(0);
+          for (let i = 0; i < numFrames; i++) {
+            chData[i] = samples[i] * inv;
+          }
+        } else {
+          const ch0 = audioBuffer.getChannelData(0);
+          const ch1 = audioBuffer.getChannelData(1);
+          for (let i = 0; i < numFrames; i++) {
+            const j = i * 2;
+            ch0[i] = samples[j] * inv;
+            ch1[i] = samples[j + 1] * inv;
           }
         }
       } else {
         const view = new DataView(pcm.buffer, pcm.byteOffset, numFrames * frameBytes);
+        const inv = 1 / 32768;
         for (let ch = 0; ch < channels; ch++) {
           const chData = audioBuffer.getChannelData(ch);
           for (let i = 0; i < numFrames; i++) {
-            chData[i] = view.getInt16((i * channels + ch) * 2, true) / 32768;
+            chData[i] = view.getInt16((i * channels + ch) * 2, true) * inv;
           }
         }
       }
@@ -848,27 +867,38 @@ export function createOpenALController(options?: {
           break;
         case AL_REFERENCE_DISTANCE:
           src.refDistance = Math.max(0, val);
-          applyPannerSettings(src);
+          if (src.pannerNode && src.distanceModel !== AL_NONE) {
+            const minRef = src.pannerNode.distanceModel === 'linear' ? 0 : 0.0001;
+            const ref = Math.max(minRef, src.refDistance);
+            src.pannerNode.refDistance = ref;
+            if (src.pannerNode.maxDistance <= ref) {
+              src.pannerNode.maxDistance = ref + 0.0001;
+            }
+          }
           break;
         case AL_ROLLOFF_FACTOR:
           src.rolloffFactor = Math.max(0, val);
-          applyPannerSettings(src);
+          if (src.pannerNode && src.distanceModel !== AL_NONE) {
+            src.pannerNode.rolloffFactor = src.rolloffFactor;
+          }
           break;
         case AL_MAX_DISTANCE:
           src.maxDistance = Math.max(0, val);
-          applyPannerSettings(src);
+          if (src.pannerNode && src.distanceModel !== AL_NONE) {
+            src.pannerNode.maxDistance = Math.max(src.pannerNode.refDistance + 0.0001, src.maxDistance);
+          }
           break;
         case AL_CONE_INNER_ANGLE:
           src.coneInnerAngle = val;
-          applyPannerSettings(src);
+          if (src.pannerNode) src.pannerNode.coneInnerAngle = val;
           break;
         case AL_CONE_OUTER_ANGLE:
           src.coneOuterAngle = val;
-          applyPannerSettings(src);
+          if (src.pannerNode) src.pannerNode.coneOuterAngle = val;
           break;
         case AL_CONE_OUTER_GAIN:
           src.coneOuterGain = val;
-          applyPannerSettings(src);
+          if (src.pannerNode) src.pannerNode.coneOuterGain = Math.max(0, Math.min(1, val));
           break;
         case AL_MIN_GAIN:
         case AL_MAX_GAIN:
@@ -888,13 +918,31 @@ export function createOpenALController(options?: {
         src.posX = vals[0];
         src.posY = vals[1];
         src.posZ = vals[2];
-        applyPannerSettings(src);
+        const panner = src.pannerNode;
+        if (panner) {
+          if (panner.positionX) {
+            panner.positionX.value = vals[0];
+            panner.positionY.value = vals[1];
+            panner.positionZ.value = vals[2];
+          } else {
+            panner.setPosition(vals[0], vals[1], vals[2]);
+          }
+        }
       } else if (param === AL_DIRECTION) {
         if (!allFinite(vals[0], vals[1], vals[2])) return AL_INVALID_VALUE;
         src.dirX = vals[0];
         src.dirY = vals[1];
         src.dirZ = vals[2];
-        applyPannerSettings(src);
+        const panner = src.pannerNode;
+        if (panner) {
+          if (panner.orientationX) {
+            panner.orientationX.value = vals[0];
+            panner.orientationY.value = vals[1];
+            panner.orientationZ.value = vals[2];
+          } else {
+            panner.setOrientation(vals[0], vals[1], vals[2]);
+          }
+        }
       } else if (param === AL_VELOCITY) {
         // Web Audio PannerNode does not support Doppler velocity.
       }

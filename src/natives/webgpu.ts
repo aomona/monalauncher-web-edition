@@ -594,6 +594,22 @@ export function createWebGpuCore(
   let lastFpsAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   let lastStatsEmitAt = 0;
   let lastPresentAt = lastFpsAt;
+  const yieldChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+  let yieldResolve: (() => void) | null = null;
+  if (yieldChannel) {
+    yieldChannel.port1.onmessage = () => {
+      const fn = yieldResolve;
+      yieldResolve = null;
+      fn?.();
+    };
+  }
+  const fastYieldMacrotask = (): Promise<void> =>
+    yieldChannel
+      ? new Promise<void>((resolve) => {
+          yieldResolve = resolve;
+          yieldChannel.port2.postMessage(null);
+        })
+      : new Promise<void>((resolve) => setTimeout(resolve, 0));
   let lastPresentTris = 0;
   let lastSubmitAt = lastFpsAt;
   let currentFps = 0;
@@ -3093,9 +3109,11 @@ struct _ClearParams {
             setTimeout(resolve, waitMs);
           });
         }
+      } else if (pageVisible) {
+        await fastYieldMacrotask();
       } else {
         await new Promise<void>((resolve) => {
-          setTimeout(resolve, !pageVisible ? 16 : 0);
+          setTimeout(resolve, 16);
         });
       }
       setWantRender?.(true);

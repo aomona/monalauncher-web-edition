@@ -135,5 +135,6 @@ export type WorkerToMainMessage =
       body: Uint8Array | null;
     }
   | { type: 'audio'; command: WorkerAudioCommand }
+  | { type: 'audioBatch'; commands: WorkerAudioCommand[] }
   | { type: 'exited'; exitCode: number }
   | { type: 'error'; message: string };

@@ -2608,6 +2608,11 @@ export async function launchMinecraft263(
           case 'audio':
             audioHost.handleCommand(msg.command);
             break;
+          case 'audioBatch':
+            for (const cmd of msg.commands) {
+              audioHost.handleCommand(cmd);
+            }
+            break;
           case 'extFetch':
             void extensionFetchRaw(msg.url, {
               method: msg.method,

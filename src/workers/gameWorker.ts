@@ -11,6 +11,7 @@ import type {
   CanvasMetrics,
   VfsBridge,
   WorkerAudioBridge,
+  WorkerAudioCommand,
   WorkerDiagnostics,
   WorkerInputBridge,
   WorkerInputEvent,
@@ -171,7 +172,8 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
     postToMain({ type: 'log', entry });
   });
 
-  const emitDiagnostics = (partial?: Partial<WorkerDiagnostics>): void => {
+  let lastDiagKey = '';
+  const emitDiagnostics = (partial?: Partial<WorkerDiagnostics>, force = false): void => {
     const poolStats = computePool?.getStats();
     const gDiag = g as unknown as {
       __mwRenderWorkerActive?: boolean;
@@ -189,6 +191,9 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       netWorkerActive: Boolean(gDiag.__mwNetWorkerActive),
       ...partial,
     };
+    const key = `${diag.webGpuErrors}|${diag.webGpuErrorLogs?.length ?? 0}|${diag.opfsEnabled}|${diag.computeWorkers}|${diag.sabReady}|${diag.imagesDecodedInPool}|${diag.shadersTranslatedInPool}|${diag.renderWorkerActive}|${diag.netWorkerActive}|${diag.glBatchFlushes ?? ''}|${diag.memFast ?? ''}|${diag.chunkFast ?? ''}|${diag.noiseFast ?? ''}|${diag.fastIntrinsics ?? ''}`;
+    if (!force && !partial && key === lastDiagKey) return;
+    lastDiagKey = key;
     postToMain({ type: 'diagnostics', diag });
   };
 
@@ -225,9 +230,32 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
     };
 
     const sabView = config.audioStateSab ? new Int32Array(config.audioStateSab) : null;
+    let pendingAudioCmds: WorkerAudioCommand[] = [];
+    let pendingAudioTransfers: Transferable[] = [];
+    let audioFlushScheduled = false;
+    const flushAudioBatch = (): void => {
+      audioFlushScheduled = false;
+      if (pendingAudioCmds.length === 0) return;
+      const commands = pendingAudioCmds;
+      const transfers = pendingAudioTransfers;
+      pendingAudioCmds = [];
+      pendingAudioTransfers = [];
+      if (commands.length === 1) {
+        postToMain({ type: 'audio', command: commands[0] }, transfers.length > 0 ? transfers : undefined);
+      } else {
+        postToMain({ type: 'audioBatch', commands }, transfers.length > 0 ? transfers : undefined);
+      }
+    };
     const audioBridge: WorkerAudioBridge = {
       send(command, transfer) {
-        postToMain({ type: 'audio', command }, transfer);
+        pendingAudioCmds.push(command);
+        if (transfer && transfer.length > 0) {
+          for (const t of transfer) pendingAudioTransfers.push(t);
+        }
+        if (!audioFlushScheduled) {
+          audioFlushScheduled = true;
+          queueMicrotask(flushAudioBatch);
+        }
       },
       readSourceState(sourceId) {
         if (sabView) {
@@ -268,10 +296,11 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
         onWindowTitle: (title) => postToMain({ type: 'windowTitle', title }),
         onPointerLockChange: (locked) => postToMain({ type: 'pointerLockChange', locked }),
         onFrameSwapped: () => {
-          postToMain({ type: 'frameSwapped' });
+          flushAudioBatch();
           if (!firstFrameDispatched) {
             firstFrameDispatched = true;
-            emitDiagnostics();
+            postToMain({ type: 'frameSwapped' });
+            emitDiagnostics(undefined, true);
           }
         },
         onDiagnostics: (diag) => emitDiagnostics(diag),
