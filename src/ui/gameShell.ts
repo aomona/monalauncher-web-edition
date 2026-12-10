@@ -46,11 +46,6 @@ export function createGameShell(
 
         <div class="mw-hud-telemetry mw-mono mw-tabular" aria-label="Runtime Telemetry">
           <span class="mw-stat-chip">FPS <strong id="mw-stat-fps">0</strong></span>
-          <span class="mw-stat-chip">Draws <strong id="mw-stat-draws">0</strong></span>
-          <span class="mw-stat-chip">Tris <strong id="mw-stat-tris">0</strong></span>
-          <span class="mw-stat-chip">Shaders <strong id="mw-stat-shaders">0</strong></span>
-          <span class="mw-stat-chip">Tex <strong id="mw-stat-tex">0</strong></span>
-          <span class="mw-stat-chip">GL Err <strong id="mw-stat-glerr">0</strong></span>
           <span id="mw-gamepad-chip" class="mw-stat-chip is-hidden" title="Gamepad connected">Pad <strong>ON</strong></span>
         </div>
 
@@ -79,7 +74,6 @@ export function createGameShell(
             <div class="mw-boot-card">
               <div class="mw-spinner" aria-hidden="true"></div>
               <div id="mw-boot-overlay-text" class="mw-boot-text"></div>
-              <div id="mw-boot-overlay-sub" class="ml-muted"></div>
             </div>
           </div>
 
@@ -88,9 +82,17 @@ export function createGameShell(
           </div>
 
           <div id="mw-pointer-prompt" class="mw-pointer-prompt"></div>
+          <div id="mw-fs-toast" class="mw-pointer-prompt is-hidden"></div>
         </div>
 
         <aside id="mw-log-drawer" class="mw-log-drawer is-collapsed" aria-label="JVM and Renderer Debug Logs">
+          <div class="mw-log-telemetry mw-mono mw-tabular" aria-label="Debug Telemetry">
+            <span class="mw-stat-chip">Draws <strong id="mw-stat-draws">0</strong></span>
+            <span class="mw-stat-chip">Tris <strong id="mw-stat-tris">0</strong></span>
+            <span class="mw-stat-chip">Shaders <strong id="mw-stat-shaders">0</strong></span>
+            <span class="mw-stat-chip">Tex <strong id="mw-stat-tex">0</strong></span>
+            <span class="mw-stat-chip">GL Err <strong id="mw-stat-glerr">0</strong></span>
+          </div>
           <div class="mw-log-toolbar">
             <div class="mw-log-filters" role="group" aria-label="Log Level Filter">
               <button type="button" class="mw-filter-btn is-active" data-filter="all">All</button>
@@ -131,9 +133,9 @@ export function createGameShell(
 
   const bootOverlay = root.querySelector<HTMLElement>('#mw-boot-overlay')!;
   const bootOverlayText = root.querySelector<HTMLElement>('#mw-boot-overlay-text')!;
-  const bootOverlaySub = root.querySelector<HTMLElement>('#mw-boot-overlay-sub')!;
   const dropCard = root.querySelector<HTMLElement>('#mw-drop-card')!;
   const pointerPrompt = root.querySelector<HTMLElement>('#mw-pointer-prompt')!;
+  const fsToast = root.querySelector<HTMLElement>('#mw-fs-toast')!;
 
   const hudScaleSelect = root.querySelector<HTMLSelectElement>('#mw-hud-scale-select')!;
   const filesBtn = root.querySelector<HTMLButtonElement>('#mw-files-btn')!;
@@ -149,6 +151,7 @@ export function createGameShell(
 
   let statusCustom = false;
   let runningFirstFrame = false;
+  let fsToastTimer: number | null = null;
 
   const applyLocale = (): void => {
     const scaleLabel = L('描画スケール', 'Render Scale');
@@ -160,24 +163,22 @@ export function createGameShell(
       ? L('全画面解除', 'Exit Fullscreen')
       : L('全画面', 'Fullscreen');
     logsLabel.textContent = L('ログ', 'Logs');
-    backBtn.textContent = L('ランチャーに戻る', 'Back to Launcher');
+    backBtn.textContent = L('戻る', 'Back');
+    backBtn.title = L('ランチャーに戻る', 'Back to Launcher');
     if (runningFirstFrame) {
-      statusEl.textContent = L('実行中', 'Running');
+      statusEl.textContent = '';
     } else if (!statusCustom) {
-      statusEl.textContent = L('初期化待機中...', 'Waiting to initialize...');
-      bootOverlayText.textContent = L('CheerpJ 5.0 JVM を起動しています...', 'Starting CheerpJ 5.0 JVM...');
+      statusEl.textContent = L('準備中...', 'Starting...');
+      bootOverlayText.textContent = L('Minecraft を起動中...', 'Starting Minecraft...');
     }
-    bootOverlaySub.textContent = L(
-      '初回起動時は JAR の読み込みとシェーダー変換に数秒〜数十秒かかります',
-      'Initial startup takes several seconds for JAR loading and shader translation.',
-    );
     dropCard.textContent = L(
-      'ファイルをドロップして Minecraft に渡す（リソースパック / データパック）',
-      'Drop files to pass into Minecraft (Resource Packs / Data Packs)',
+      'ファイルをドロップして Minecraft に追加',
+      'Drop files to add to Minecraft',
     );
-    pointerPrompt.innerHTML = L(
-      'クリックで視点ロック · 全画面で <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Ctrl+W</kbd> / <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> もゲームへ入力（全画面解除は <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> 長押し）',
-      'Click to lock pointer · In fullscreen, <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Ctrl+W</kbd> / <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> go to game (hold <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> to exit fullscreen)',
+    pointerPrompt.textContent = L('クリックで視点ロック', 'Click to lock pointer');
+    fsToast.innerHTML = L(
+      '<kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> 長押しで全画面解除',
+      'Hold <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> to exit fullscreen',
     );
   };
   applyLocale();
@@ -336,8 +337,19 @@ export function createGameShell(
     if (active) {
       void nav.keyboard?.lock?.().catch(() => {});
       canvas.focus({ preventScroll: true });
+      fsToast.classList.remove('is-hidden');
+      if (fsToastTimer !== null) window.clearTimeout(fsToastTimer);
+      fsToastTimer = window.setTimeout(() => {
+        fsToast.classList.add('is-hidden');
+        fsToastTimer = null;
+      }, 3500);
     } else {
       nav.keyboard?.unlock?.();
+      fsToast.classList.add('is-hidden');
+      if (fsToastTimer !== null) {
+        window.clearTimeout(fsToastTimer);
+        fsToastTimer = null;
+      }
     }
   });
 
@@ -409,7 +421,7 @@ export function createGameShell(
       runningFirstFrame = true;
       bootOverlay.classList.add('is-hidden');
       statusDot.className = 'mw-status-dot is-running';
-      statusEl.textContent = L('実行中', 'Running');
+      statusEl.textContent = '';
     },
     appendLog(entry) {
       if (!drawerOpen && (entry.level === 'warn' || entry.level === 'error')) {

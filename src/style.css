@@ -1184,6 +1184,18 @@ kbd {
   display: none;
 }
 
+.mw-log-telemetry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-bottom: 1px solid #262626;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .mw-log-toolbar {
   display: flex;
   align-items: center;
@@ -1316,7 +1328,7 @@ kbd {
 
 .ml-stepper {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--mona-border-subtle);

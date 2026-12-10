@@ -102,17 +102,14 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
   const uploadInput = overlay.querySelector<HTMLInputElement>('#mw-fm-upload-input')!;
 
   const applyLocale = (): void => {
-    overlay.setAttribute('aria-label', L('Minecraft 仮想ファイルマネージャー', 'Minecraft Virtual File Manager'));
-    titleEl.textContent = L('ファイルマネージャー (/files/.minecraft)', 'File Manager (/files/.minecraft)');
+    overlay.setAttribute('aria-label', L('ファイルマネージャー', 'File Manager'));
+    titleEl.textContent = L('ファイルマネージャー', 'File Manager');
     closeBtn.textContent = L('閉じる', 'Close');
     upBtn.textContent = L('.. 上へ', '.. Up');
     mkdirBtn.textContent = L('新規フォルダ', 'New Folder');
     uploadBtn.textContent = L('アップロード', 'Upload');
     refreshBtn.textContent = L('更新', 'Refresh');
-    footerEl.textContent = L(
-      'リソースパック (.zip) やスクリーンショット (.png) をブラウザから直接アップロード・ダウンロードできます（このウィンドウへのドラッグ＆ドロップにも対応）',
-      'Upload or download resource packs (.zip), screenshots (.png), and saves directly in your browser (drag & drop onto this window is also supported).',
-    );
+    footerEl.textContent = L('ドラッグ＆ドロップ対応', 'Drag & drop supported');
   };
   applyLocale();
 
@@ -149,10 +146,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
     if (entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'mw-fm-empty';
-      empty.textContent = L(
-        'このフォルダは空です。ファイルをドラッグ＆ドロップするか「アップロード」で追加できます。',
-        'This folder is empty. Drag & drop files here or click "Upload" to add files.',
-      );
+      empty.textContent = L('フォルダは空です', 'Folder is empty');
       listEl.appendChild(empty);
       return;
     }

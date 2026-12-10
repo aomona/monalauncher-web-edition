@@ -1,9 +1,9 @@
 import {
+  detectBrowserInfo,
   detectExtension,
   EXTENSION_CHROME_STORE_PUBLISHED,
   EXTENSION_CHROME_STORE_URL,
   EXTENSION_DOWNLOAD_URL,
-  EXTENSION_FIREFOX_AMO_URL,
   EXTENSION_FIREFOX_DOWNLOAD_URL,
   getExtensionStatus,
   hasExtensionDomMarker,
@@ -21,7 +21,7 @@ import {
   toggleLocale,
 } from '../i18n';
 import { formatBytes, getActiveCacheBackend, type CacheStats } from '../mojang/cache';
-import type { DownloadProgress, DownloadStage } from '../mojang/downloader';
+import type { DownloadProgress } from '../mojang/downloader';
 import {
   clearSavedMsProfile,
   completeMicrosoftDeviceCodeAuth,
@@ -93,7 +93,7 @@ import {
 } from './workerMode';
 
 export type ResolutionPreset = '854x480' | '1280x720' | 'auto';
-type SettingsTab = 'general' | 'performance' | 'multiplayer' | 'storage';
+type SettingsTab = 'general' | 'performance' | 'multiplayer';
 
 export interface LaunchRequest {
   loader: ModLoaderType;
@@ -126,15 +126,6 @@ const RESOLUTION_STORAGE_KEY = 'monalauncher.resolution';
 // Approximate binary totals verified against Mojang 26.4 manifest & Fabric/Modrinth packages
 const VANILLA_FULL_ESTIMATE_BYTES = Math.round(573.5 * 1024 * 1024);
 const FABRIC_LOADER_ESTIMATE_BYTES = Math.round(2.1 * 1024 * 1024);
-
-function getProgressPills(): Array<{ id: string; label: string; stages: DownloadStage[] }> {
-  return [
-    { id: 'fetch', label: L('1. Mojang 取得', '1. Mojang Files'), stages: ['manifest', 'version', 'client'] },
-    { id: 'mods', label: '2. Fabric / Modrinth', stages: ['libraries'] },
-    { id: 'assets', label: L('3. アセット検証', '3. Verify Assets'), stages: ['asset-index', 'assets'] },
-    { id: 'boot', label: L('4. 起動', '4. Launch'), stages: ['complete'] },
-  ];
-}
 
 function escapeHtml(text: string): string {
   return text
@@ -300,8 +291,8 @@ export function createLauncherView(
       msAuthBusy = true;
       activeDeviceCode = null;
       msAuthStatusText = L(
-        'Microsoft 認証コードを準備しています...',
-        'Preparing Microsoft verification code...',
+        '認証コードを準備中...',
+        'Preparing verification code...',
       );
       syncAllUIImpl();
 
@@ -309,8 +300,8 @@ export function createLauncherView(
         const dc = await requestMicrosoftDeviceCode(DEFAULT_MS_CLIENT_ID, msAuthAbort.signal);
         activeDeviceCode = dc;
         msAuthStatusText = L(
-          `${dc.verificationUri} で確認コードを入力してください...`,
-          `Enter the verification code at ${dc.verificationUri}...`,
+          `${dc.verificationUri} で確認コードを入力してください`,
+          `Enter the code at ${dc.verificationUri}`,
         );
         syncAllUIImpl();
 
@@ -363,32 +354,41 @@ export function createLauncherView(
     cleanupKeydown?.();
     cleanupKeydown = null;
 
-    const progressPills = getProgressPills();
+    const browserInfo = detectBrowserInfo();
     const hasChromeStore = EXTENSION_CHROME_STORE_PUBLISHED && Boolean(EXTENSION_CHROME_STORE_URL);
-    const firefoxAmoUrl = isEnglish()
-      ? EXTENSION_FIREFOX_AMO_URL.replace('/ja/', '/en-US/')
-      : EXTENSION_FIREFOX_AMO_URL;
     const langToggleLabel = isEnglish() ? '日本語' : 'English';
 
-    const renderChromeGateActionHtml = (idAttr: string): string =>
-      hasChromeStore
-        ? `<a
-            ${idAttr}
-            href="${escapeHtml(EXTENSION_CHROME_STORE_URL)}"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="ml-btn ml-btn-primary ml-btn-sm"
-          >
-            ${L('Chrome Web Store で追加 (Chrome / Edge)', 'Add from Chrome Web Store (Chrome / Edge)')} &#8599;
-          </a>`
-        : `<a
-            ${idAttr}
-            href="${EXTENSION_DOWNLOAD_URL}"
-            download="monalauncher-web-helper.zip"
-            class="ml-btn ml-btn-primary ml-btn-sm"
-          >
-            ${L('拡張機能をダウンロード (Chrome / Edge)', 'Download Extension (Chrome / Edge)')}
-          </a>`;
+    const renderPrimaryExtCtaHtml = (idAttr: string): string => {
+      if (browserInfo.family === 'firefox') {
+        return `<a
+          ${idAttr}
+          href="${EXTENSION_FIREFOX_DOWNLOAD_URL}"
+          download="monalauncher-web-helper-firefox.zip"
+          class="ml-btn ml-btn-primary ml-btn-sm"
+        >
+          ${L('Firefox 版 ZIP をダウンロード', 'Download Firefox ZIP')}
+        </a>`;
+      }
+      if (hasChromeStore) {
+        return `<a
+          ${idAttr}
+          href="${escapeHtml(EXTENSION_CHROME_STORE_URL)}"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="ml-btn ml-btn-primary ml-btn-sm"
+        >
+          ${L('Chrome Web Store で追加', 'Add from Chrome Web Store')} &#8599;
+        </a>`;
+      }
+      return `<a
+        ${idAttr}
+        href="${EXTENSION_DOWNLOAD_URL}"
+        download="monalauncher-web-helper.zip"
+        class="ml-btn ml-btn-primary ml-btn-sm"
+      >
+        ${L('拡張機能 ZIP をダウンロード', 'Download Extension ZIP')}
+      </a>`;
+    };
 
     root.innerHTML = `
       <div id="ml-entry-view" class="ml-entry-wrap">
@@ -408,90 +408,31 @@ export function createLauncherView(
                 ${langToggleLabel}
               </button>
             </div>
-            <p class="ml-muted">
+            <p class="ml-muted" style="margin:0;">
               ${L(
-                'Minecraft: Java Edition 26.4 をブラウザだけで直接ダウンロードしてプレイできます（HTTP リレー不使用）。',
-                'Download and play Minecraft: Java Edition 26.4 directly in your browser (no HTTP relay).',
+                'ブラウザで Minecraft: Java Edition 26.4 をプレイ',
+                'Play Minecraft: Java Edition 26.4 in your browser',
               )}
             </p>
           </header>
 
           <section id="ml-ext-gate" class="ml-ext-gate is-hidden" aria-label="Browser Extension Required">
             <div class="ml-ext-gate-head">
-              <h2 class="ml-ext-gate-title">${L('ブラウザ拡張機能（MonaLauncher Web Helper）が必要です', 'Browser Extension Required (MonaLauncher Web Helper)')}</h2>
+              <h2 class="ml-ext-gate-title">${L('拡張機能（MonaLauncher Web Helper）が必要です', 'Extension Required (MonaLauncher Web Helper)')}</h2>
               <span class="ml-badge ml-badge-warning">${L('必須', 'Required')}</span>
             </div>
-            <p class="ml-muted" style="margin:0;">
-              ${L(
-                '公式サーバー（Mojang / Microsoft / Fabric / Modrinth）へ直接接続するため、HTTP リレーの代わりに専用の拡張機能を使用します。',
-                'Uses our helper extension to connect directly to official servers (Mojang / Microsoft / Fabric / Modrinth) without an HTTP relay.',
-              )}
-            </p>
             <div class="ml-ext-gate-actions">
-              ${renderChromeGateActionHtml('id="ml-ext-download-btn"')}
-              <a
-                id="ml-ext-download-ff-btn"
-                href="${EXTENSION_FIREFOX_DOWNLOAD_URL}"
-                download="monalauncher-web-helper-firefox.zip"
-                class="ml-btn ml-btn-secondary ml-btn-sm"
-              >
-                ${L('Firefox 版', 'Firefox ZIP')}
-              </a>
+              ${renderPrimaryExtCtaHtml('id="ml-ext-download-btn"')}
               <button id="ml-ext-recheck-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-                ${L('導入済み・再確認', 'Installed · Recheck')}
+                ${L('再確認', 'Recheck')}
+              </button>
+              <button id="ml-ext-gate-guide-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
+                ${L('導入手順', 'Setup Guide')}
               </button>
             </div>
-            <div class="ml-ext-gate-subactions">
-              <button id="ml-ext-gate-guide-btn" type="button" class="ml-link-btn ml-caption">
-                ${L('詳しい導入手順・ガイドを開く', 'Open Setup Guide')}
-              </button>
-              ${
-                hasChromeStore
-                  ? `<a
-                      href="${EXTENSION_DOWNLOAD_URL}"
-                      download="monalauncher-web-helper.zip"
-                      class="ml-link-btn ml-caption"
-                    >
-                      ${L('手動 ZIP (Chrome / Edge)', 'Manual ZIP (Chrome / Edge)')}
-                    </a>`
-                  : ''
-              }
-              <a
-                href="${escapeHtml(firefoxAmoUrl)}"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="ml-link-btn ml-caption"
-              >
-                ${L('Firefox Add-ons ストアページ（公開待ち）', 'Firefox Add-ons Page (Pending)')} &#8599;
-              </a>
-            </div>
-            ${
-              hasChromeStore
-                ? `<ol class="ml-ext-steps">
-                    <li>${L(
-                      '上のボタンから Chrome Web Store を開き、「<strong>Chrome に追加</strong>」（Edge も対応）をクリックします。',
-                      'Open the Chrome Web Store above and click <strong>Add to Chrome</strong> (also works on Edge).',
-                    )}</li>
-                    <li>${L(
-                      '追加後このページへ戻ると自動認識されます（切り替わらない場合は「導入済み・再確認」を押してください）。',
-                      'Return to this tab for automatic detection (or click "Installed · Recheck").',
-                    )}</li>
-                  </ol>`
-                : `<ol class="ml-ext-steps">
-                    <li>${L('ZIP をダウンロードしてフォルダに展開します。', 'Download and extract the ZIP into a folder.')}</li>
-                    <li>${L(
-                      '<code>chrome://extensions</code>（Edge は <code>edge://extensions</code>）で「デベロッパー モード」を ON にします。',
-                      'Open <code>chrome://extensions</code> (or <code>edge://extensions</code>) and enable Developer mode.',
-                    )}</li>
-                    <li>${L(
-                      '「パッケージ化されていない拡張機能を読み込む」から展開フォルダを選択し、「導入済み・再確認」を押します。',
-                      'Click "Load unpacked", select the extracted folder, then click "Installed · Recheck".',
-                    )}</li>
-                  </ol>`
-            }
           </section>
 
-          <div id="ml-entry-ext-row" class="ml-ext-status-row">
+          <div id="ml-entry-ext-row" class="ml-ext-status-row is-hidden">
             <span id="ml-entry-ext-badge" class="ml-badge ml-mono">${L('拡張機能を確認中...', 'Checking extension...')}</span>
           </div>
 
@@ -503,7 +444,7 @@ export function createLauncherView(
                 <rect x="1" y="8.8" width="6.2" height="6.2" rx="0.6"></rect>
                 <rect x="8.8" y="8.8" width="6.2" height="6.2" rx="0.6"></rect>
               </svg>
-              <span id="ml-entry-ms-label">${L('Microsoftでログイン', 'Sign in with Microsoft')}</span>
+              <span id="ml-entry-ms-label">${L('Microsoft でログイン', 'Sign in with Microsoft')}</span>
             </button>
 
             <button id="ml-entry-demo-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
@@ -512,18 +453,13 @@ export function createLauncherView(
           </div>
 
           <div id="ml-entry-device-box" class="ml-device-panel is-hidden">
-            <ol class="ml-device-steps">
-              <li>${L('下の「認証コードをコピー」で 8 桁のコードをコピーします。', 'Click "Copy Code" below to copy the 8-character code.')}</li>
-              <li>${L('「認証ページを開く」から <code>microsoft.com/link</code> を開き、コードを入力してサインインします。', 'Click "Open Sign-in Page" to open <code>microsoft.com/link</code> and enter the code.')}</li>
-              <li>${L('サインインが完了すると、この画面が自動でランチャーへ切り替わります。', 'Once signed in, this page will switch to the launcher automatically.')}</li>
-            </ol>
             <div class="ml-device-code-row">
               <div>
                 <div class="ml-caption">${L('確認コード', 'Verification Code')}</div>
                 <div id="ml-entry-user-code" class="ml-device-code"></div>
               </div>
               <button id="ml-entry-copy-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-                ${L('認証コードをコピー', 'Copy Code')}
+                ${L('コードをコピー', 'Copy Code')}
               </button>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -548,14 +484,14 @@ export function createLauncherView(
           <footer class="ml-entry-footer">
             <p class="ml-caption" style="margin:0;">
               ${L(
-                '非公式ブラウザランチャーです（Mojang AB / Microsoft 非提携）。ゲームファイルは拡張機能経由で公式ホストから直接ブラウザ内へ保存されます。',
-                'Unofficial browser launcher (not affiliated with Mojang AB or Microsoft). Game files are downloaded directly from official hosts into browser storage via the helper extension.',
+                '非公式ランチャー（Mojang AB / Microsoft 非提携）',
+                'Unofficial launcher (not affiliated with Mojang AB or Microsoft)',
               )}
             </p>
             <div style="display:flex;gap:14px;flex-wrap:wrap;">
-              <button id="ml-entry-guide-btn" type="button" class="ml-link-btn ml-caption">${L('使い方ガイド', 'Guide')}</button>
-              <button id="ml-entry-eula-btn" type="button" class="ml-link-btn ml-caption">${L('EULA の確認', 'View EULA')}</button>
-              <a href="/privacy.html" target="_blank" rel="noopener noreferrer" class="ml-link-btn ml-caption">${L('プライバシーポリシー', 'Privacy Policy')}</a>
+              <button id="ml-entry-guide-btn" type="button" class="ml-link-btn ml-caption">${L('ガイド', 'Guide')}</button>
+              <button id="ml-entry-eula-btn" type="button" class="ml-link-btn ml-caption">EULA</button>
+              <a href="/privacy.html" target="_blank" rel="noopener noreferrer" class="ml-link-btn ml-caption">${L('プライバシー', 'Privacy')}</a>
             </div>
           </footer>
         </div>
@@ -567,11 +503,8 @@ export function createLauncherView(
             <div class="ml-brand-title-row">
               <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
               <span class="ml-badge ml-mono">26.4</span>
-              <span id="ml-main-ext-badge" class="ml-badge ml-mono">${L('拡張機能確認中', 'Checking Ext')}</span>
+              <span id="ml-main-ext-badge" class="ml-badge ml-badge-warning ml-mono is-hidden">${L('拡張機能未導入', 'Ext Missing')}</span>
             </div>
-            <p class="ml-muted" style="margin:0;">
-              ${L('拡張機能ダイレクト通信 · CheerpJ 5.0 + WebGPU / WebGL2', 'Direct Extension Bridge · CheerpJ 5.0 + WebGPU / WebGL2')}
-            </p>
           </div>
           <div class="ml-account-bar">
             <button
@@ -584,40 +517,27 @@ export function createLauncherView(
               ${langToggleLabel}
             </button>
             <button id="ml-guide-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
-              ${L('使い方ガイド', 'Guide')}
+              ${L('ガイド', 'Guide')}
             </button>
             <span id="ml-account-badge" class="ml-badge"></span>
             <button id="ml-switch-account-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
-              ${L('アカウント切替', 'Switch Account')}
+              ${L('切替', 'Switch')}
             </button>
           </div>
         </header>
 
         <section id="ml-main-ext-gate" class="ml-ext-gate is-hidden" aria-label="Browser Extension Required">
           <div class="ml-ext-gate-head">
-            <h2 class="ml-ext-gate-title">${L('MonaLauncher Web Helper 拡張機能が検出されません', 'MonaLauncher Web Helper Extension Not Detected')}</h2>
+            <h2 class="ml-ext-gate-title">${L('拡張機能（MonaLauncher Web Helper）が必要です', 'Extension Required (MonaLauncher Web Helper)')}</h2>
             <span class="ml-badge ml-badge-warning">${L('必須', 'Required')}</span>
           </div>
-          <p class="ml-muted" style="margin:0;">
-            ${L(
-              'プレイを開始するには拡張機能の導入・有効化が必要です。導入後は再確認ボタンを押してください。',
-              'Install and enable the helper extension to play, then click Recheck.',
-            )}
-          </p>
           <div class="ml-ext-gate-actions">
-            ${renderChromeGateActionHtml('')}
-            <a
-              href="${EXTENSION_FIREFOX_DOWNLOAD_URL}"
-              download="monalauncher-web-helper-firefox.zip"
-              class="ml-btn ml-btn-secondary ml-btn-sm"
-            >
-              ${L('Firefox 版', 'Firefox ZIP')}
-            </a>
+            ${renderPrimaryExtCtaHtml('')}
             <button id="ml-main-ext-recheck-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-              ${L('導入済み・再確認', 'Installed · Recheck')}
+              ${L('再確認', 'Recheck')}
             </button>
             <button id="ml-main-ext-gate-guide-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
-              ${L('詳しい導入手順を見る', 'View Setup Guide')}
+              ${L('導入手順', 'Setup Guide')}
             </button>
           </div>
         </section>
@@ -629,14 +549,11 @@ export function createLauncherView(
               <input type="radio" name="ml-edition" value="fabric" />
               <div class="ml-edition-body">
                 <div class="ml-edition-title-line">
-                  <span>${L('Fabric（軽量化Modあり）', 'Fabric (with Optimization Mods)')}</span>
+                  <span>Fabric</span>
                   <span class="ml-badge ml-badge-success">${L('推奨', 'Recommended')}</span>
                 </div>
                 <div class="ml-muted">
-                  ${L(
-                    `Minecraft 26.4 · Fabric 0.20.1 · Modrinth から ${OPTIMIZATION_MOD_SPECS.map((m) => escapeHtml(m.name)).join(' / ')} を自動ダウンロード・適用`,
-                    `Minecraft 26.4 · Fabric 0.20.1 · Automatically downloads & applies ${OPTIMIZATION_MOD_SPECS.map((m) => escapeHtml(m.name)).join(' / ')} from Modrinth`,
-                  )}
+                  ${L('Fabric 0.20.1 · 軽量化 Mod 自動適用', 'Fabric 0.20.1 · Auto optimization mods')}
                 </div>
               </div>
             </label>
@@ -648,33 +565,24 @@ export function createLauncherView(
                   <span>Vanilla</span>
                 </div>
                 <div class="ml-muted">
-                  ${L('Minecraft 26.4 · 公式バニラ構成（Mod なし）', 'Minecraft 26.4 · Official Vanilla (No Mods)')}
+                  ${L('公式バニラ（Mod なし）', 'Official Vanilla (No mods)')}
                 </div>
               </div>
             </label>
           </div>
         </section>
 
-        <div id="ml-launch-notice" class="ml-notice ml-notice-warning">
-          <div id="ml-download-estimate-line"></div>
-          <div id="ml-memory-warning-line">
-            ${L(
-              'メモリ使用量の目安: WebAssembly / JVM 実行のため、プレイ中は <strong>約 1.5〜3 GB</strong> 程度のメモリを使用する場合があります。',
-              'Estimated memory usage: Running WebAssembly / JVM typically uses around <strong>1.5–3 GB</strong> of RAM while playing.',
-            )}
-          </div>
-          <div id="ml-mp-demo-line" class="ml-caption is-hidden" style="color:inherit;">
-            ${L(
-              '※ デモモードではマルチプレイを利用できません（マルチプレイには Microsoft ログインが必要です）。',
-              '* Multiplayer is unavailable in Demo mode (requires Microsoft sign-in).',
-            )}
-          </div>
+        <div id="ml-mp-demo-line" class="ml-notice ml-notice-warning is-hidden">
+          ${L(
+            'デモモードではマルチプレイを利用できません（Microsoft ログインが必要です）。',
+            'Multiplayer is unavailable in Demo mode (Microsoft sign-in required).',
+          )}
         </div>
 
         <div class="ml-play-bar">
           <div class="ml-play-buttons">
             <button id="ml-play-btn" type="button" class="ml-btn ml-btn-primary" style="min-height:40px;padding:8px 20px;">
-              ${L('ゲームをプレイ', 'Play')}
+              ${L('プレイ', 'Play')}
             </button>
             <button id="ml-settings-btn" type="button" class="ml-btn ml-btn-secondary" style="min-height:40px;">
               ${L('設定', 'Settings')}
@@ -684,23 +592,14 @@ export function createLauncherView(
         </div>
 
         <section id="ml-progress-section" class="ml-progress-section is-hidden" aria-label="Download Progress">
-          <div class="ml-progress-head">
-            <div id="ml-stage-row" class="ml-stage-row">
-              ${progressPills
-                .map((pill) => `<span class="ml-stage-chip" data-pill="${pill.id}">${pill.label}</span>`)
-                .join('')}
-            </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span id="ml-origin-badge" class="ml-badge ml-mono">${L('待機中', 'Idle')}</span>
+          <div class="ml-progress-meta">
+            <span id="ml-progress-file" class="ml-muted ml-mono">${L('待機中...', 'Idle...')}</span>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span id="ml-progress-numbers" class="ml-caption ml-mono ml-tabular">0%</span>
               <button id="ml-abort-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm is-hidden">
                 ${L('中止', 'Cancel')}
               </button>
             </div>
-          </div>
-
-          <div class="ml-progress-meta">
-            <span id="ml-progress-file" class="ml-muted ml-mono">${L('待機中...', 'Idle...')}</span>
-            <span id="ml-progress-numbers" class="ml-caption ml-mono ml-tabular">0 / 0 files · 0 B</span>
           </div>
 
           <div class="ml-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -716,7 +615,7 @@ export function createLauncherView(
         <div class="ml-dialog">
           <header class="ml-dialog-header">
             <h2 id="ml-settings-title" class="ml-dialog-title">${L('設定', 'Settings')}</h2>
-            <button id="ml-settings-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('設定を閉じる', 'Close Settings')}">
+            <button id="ml-settings-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('閉じる', 'Close')}">
               &#10005;
             </button>
           </header>
@@ -725,16 +624,12 @@ export function createLauncherView(
             <button type="button" class="ml-tab-btn is-active" data-tab="general">${L('一般', 'General')}</button>
             <button type="button" class="ml-tab-btn" data-tab="performance">${L('パフォーマンス', 'Performance')}</button>
             <button type="button" class="ml-tab-btn" data-tab="multiplayer">${L('マルチプレイ', 'Multiplayer')}</button>
-            <button type="button" class="ml-tab-btn" data-tab="storage">${L('ストレージ', 'Storage')}</button>
           </div>
 
           <div class="ml-dialog-body">
             <div id="ml-tab-general" class="ml-setting-list">
               <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('言語 / Language', 'Language')}</div>
-                  <div class="ml-muted">${L('ランチャーの表示言語を切り替えます。', 'Choose the display language for the launcher UI.')}</div>
-                </div>
+                <div class="ml-setting-label">${L('言語 / Language', 'Language')}</div>
                 <div class="ml-setting-control">
                   <select id="ml-lang-select" class="ml-select">
                     <option value="ja">日本語</option>
@@ -744,10 +639,7 @@ export function createLauncherView(
               </div>
 
               <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('外観テーマ', 'Theme')}</div>
-                  <div class="ml-muted">${L('OS 設定連動（System）、Light、または Dark を切り替えます。', 'Switch between System, Light, or Dark appearance.')}</div>
-                </div>
+                <div class="ml-setting-label">${L('外観テーマ', 'Theme')}</div>
                 <div class="ml-setting-control">
                   <select id="ml-theme-select" class="ml-select">
                     <option value="system">System</option>
@@ -758,14 +650,11 @@ export function createLauncherView(
               </div>
 
               <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('画面解像度', 'Resolution')}</div>
-                  <div class="ml-muted">${L('ゲームキャンバスの初期解像度を選択します。', 'Choose the initial resolution of the game canvas.')}</div>
-                </div>
+                <div class="ml-setting-label">${L('画面解像度', 'Resolution')}</div>
                 <div class="ml-setting-control">
                   <select id="ml-resolution-select" class="ml-select">
-                    <option value="854x480">${L('854 × 480 (標準)', '854 × 480 (Default)')}</option>
-                    <option value="1280x720">1280 &times; 720 (HD 720p)</option>
+                    <option value="854x480">854 &times; 480</option>
+                    <option value="1280x720">1280 &times; 720</option>
                     <option value="auto">Auto Viewport</option>
                   </select>
                 </div>
@@ -778,7 +667,19 @@ export function createLauncherView(
                 </div>
                 <div>
                   <button id="ml-settings-eula-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-                    ${L('EULA を確認', 'View EULA')}
+                    ${L('確認', 'View')}
+                  </button>
+                </div>
+              </div>
+
+              <div class="ml-setting-row">
+                <div>
+                  <div class="ml-setting-label">${L('キャッシュ', 'Cache')}</div>
+                  <div id="ml-storage-cache-info" class="ml-muted ml-mono"></div>
+                </div>
+                <div>
+                  <button id="ml-clear-cache-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm">
+                    ${L('削除', 'Clear')}
                   </button>
                 </div>
               </div>
@@ -787,152 +688,105 @@ export function createLauncherView(
             <div id="ml-tab-performance" class="ml-setting-list is-hidden">
               <div class="ml-setting-row">
                 <div>
-                  <div class="ml-setting-label">${L('描画バックエンド', 'Graphics Backend')}</div>
-                  <div class="ml-muted">${L('WebGPU 優先（RenderPearl Direct）または WebGL2 を指定します。', 'Select WebGPU preferred (RenderPearl Direct) or WebGL2.')}</div>
-                </div>
-                <div class="ml-setting-control">
-                  <select id="ml-graphics-select" class="ml-select">
-                    <option value="auto">${L('Auto (WebGPU 優先)', 'Auto (Prefer WebGPU)')}</option>
-                    <option value="webgpu">WebGPU${isWebGpuSupported() ? '' : L(' (未対応)', ' (Unsupported)')}</option>
-                    <option value="webgl2">WebGL2</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('実行スレッド', 'Execution Thread')}</div>
-                  <div class="ml-muted">${L('UI フリーズを防ぐため Dedicated Worker を推奨します。', 'Dedicated Worker is recommended to keep the browser UI responsive.')}</div>
-                </div>
-                <div class="ml-setting-control">
-                  <select id="ml-worker-select" class="ml-select">
-                    <option value="auto">${L('Auto (Dedicated Worker 優先)', 'Auto (Prefer Worker)')}</option>
-                    <option value="worker">Dedicated Worker${isGameWorkerSupported() ? '' : L(' (未対応)', ' (Unsupported)')}</option>
-                    <option value="main">Main Thread</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="ml-setting-row">
-                <div>
                   <div class="ml-setting-label">${L('描画スケール', 'Render Scale')}</div>
-                  <div class="ml-muted">${L('FPS を優先する場合は 1.0x を選択してください。', 'Select 1.0x to prioritize higher FPS.')}</div>
+                  <div class="ml-muted">${L('FPS 優先時は 1.0x', 'Choose 1.0x for higher FPS')}</div>
                 </div>
                 <div class="ml-setting-control">
                   <select id="ml-scale-select" class="ml-select">
-                    <option value="auto">${L('Auto (最大 2x DPR)', 'Auto (Up to 2x DPR)')}</option>
+                    <option value="auto">${L('Auto (最大 2x)', 'Auto (Up to 2x)')}</option>
                     <option value="1.5">${L('1.5x (バランス)', '1.5x (Balanced)')}</option>
                     <option value="1">${L('1.0x (高FPS)', '1.0x (High FPS)')}</option>
                   </select>
                 </div>
               </div>
 
-              <div class="ml-setting-row is-stacked">
-                <div>
-                  <div class="ml-setting-label">${L('Modrinth 自動軽量化 Mod パック（完全ダウンロード専用）', 'Modrinth Optimization Mod Pack (Auto-Downloaded)')}</div>
-                  <div class="ml-muted">
-                    ${L(
-                      '「Fabric（軽量化Modあり）」選択時に Modrinth から自動取得・SHA-1 検証して適用します（ローカルからの手動 JAR 追加はありません）。',
-                      'Automatically fetched and SHA-1 verified from Modrinth when "Fabric (with Optimization Mods)" is selected (manual local JAR uploads are not used).',
-                    )}
+              <details class="ml-onboarding-details" style="margin-top:8px;">
+                <summary>${L('詳細設定（開発者向け）', 'Advanced (Developer)')}</summary>
+                <div class="ml-onboarding-details-body" style="display:flex;flex-direction:column;gap:4px;">
+                  <div class="ml-setting-row">
+                    <div class="ml-setting-label">${L('描画バックエンド', 'Graphics Backend')}</div>
+                    <div class="ml-setting-control">
+                      <select id="ml-graphics-select" class="ml-select">
+                        <option value="auto">${L('Auto (WebGPU 優先)', 'Auto (Prefer WebGPU)')}</option>
+                        <option value="webgpu">WebGPU${isWebGpuSupported() ? '' : L(' (未対応)', ' (Unsupported)')}</option>
+                        <option value="webgl2">WebGL2</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="ml-setting-row">
+                    <div class="ml-setting-label">${L('実行スレッド', 'Execution Thread')}</div>
+                    <div class="ml-setting-control">
+                      <select id="ml-worker-select" class="ml-select">
+                        <option value="auto">${L('Auto (Worker 優先)', 'Auto (Prefer Worker)')}</option>
+                        <option value="worker">Dedicated Worker${isGameWorkerSupported() ? '' : L(' (未対応)', ' (Unsupported)')}</option>
+                        <option value="main">Main Thread</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="ml-setting-row is-stacked">
+                    <div class="ml-setting-label">${L('Fabric 軽量化 Mod', 'Fabric Optimization Mods')}</div>
+                    <div class="ml-kv-list">
+                      ${OPTIMIZATION_MOD_SPECS.map(
+                        (m) => `
+                        <div class="ml-kv-row">
+                          <strong>${escapeHtml(m.name)}</strong>
+                          <span class="ml-muted">${escapeHtml(getOptimizationModDescription(m))}</span>
+                        </div>
+                      `,
+                      ).join('')}
+                    </div>
                   </div>
                 </div>
-                <div class="ml-kv-list">
-                  ${OPTIMIZATION_MOD_SPECS.map(
-                    (m) => `
-                    <div class="ml-kv-row">
-                      <span><strong>${escapeHtml(m.name)}</strong> <span class="ml-caption ml-mono">(${escapeHtml(m.slug)})</span></span>
-                      <span class="ml-muted">${escapeHtml(getOptimizationModDescription(m))}</span>
-                    </div>
-                  `,
-                  ).join('')}
-                </div>
-              </div>
+              </details>
             </div>
 
             <div id="ml-tab-multiplayer" class="ml-setting-list is-hidden">
               <div class="ml-setting-row is-stacked">
-                <div>
-                  <div class="ml-setting-label">${L('ダイレクト接続サーバー (任意)', 'Direct Connect Server (Optional)')}</div>
-                  <div class="ml-muted">${L(
-                    '指定すると起動直後に <code>--quickPlayMultiplayer</code> で接続します（<code>wss://</code> URL の直接入力も可）。空欄ならゲーム内のマルチプレイ画面を使用します。',
-                    'If set, joins immediately via <code>--quickPlayMultiplayer</code> (direct <code>wss://</code> URLs supported). Leave blank to use the in-game Multiplayer screen.',
-                  )}</div>
-                </div>
+                <div class="ml-setting-label">${L('ダイレクト接続サーバー (任意)', 'Direct Connect Server (Optional)')}</div>
                 <input
                   id="ml-server-address"
                   type="text"
                   class="ml-input ml-mono"
-                  placeholder="${L('例: play.example.com または wss://play.example.com/mc-ws', 'e.g. play.example.com or wss://play.example.com/mc-ws')}"
+                  placeholder="${L('例: play.example.com / wss://play.example.com/mc-ws', 'e.g. play.example.com or wss://play.example.com/mc-ws')}"
                   autocomplete="off"
                 />
               </div>
 
               <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('マルチプレイ接続方式', 'Multiplayer Transport')}</div>
-                  <div id="ml-relay-status-line" class="ml-muted">${L(
-                    'WebSocket 対応 Mod / プラグインを導入した Minecraft サーバーへ直接接続します（中央中継なし）。',
-                    'Connects directly to WebSocket-enabled Minecraft servers (no central relay).',
-                  )}</div>
-                </div>
+                <div class="ml-setting-label">${L('接続方式', 'Connection')}</div>
                 <div class="ml-setting-control">
                   <select id="ml-proxy-mode" class="ml-select">
-                    <option value="direct">${L('直接 WebSocket 接続（WS 対応サーバー向け・推奨）', 'Direct WebSocket (Recommended)')}</option>
-                    <option value="custom">${L('カスタムプロキシ（自前 WS↔TCP）', 'Custom Proxy (WS↔TCP)')}</option>
+                    <option value="direct">${L('直接 WebSocket (推奨)', 'Direct WebSocket (Recommended)')}</option>
+                    <option value="custom">${L('カスタムプロキシ (WS↔TCP)', 'Custom Proxy (WS↔TCP)')}</option>
                   </select>
                 </div>
               </div>
 
               <div id="ml-proxy-url-row" class="ml-setting-row is-stacked is-hidden">
-                <div class="ml-setting-label">${L('カスタムプロキシ URL', 'Custom Proxy URL')}</div>
+                <div class="ml-setting-label">${L('プロキシ URL', 'Proxy URL')}</div>
                 <input
                   id="ml-proxy-url"
                   type="text"
                   class="ml-input ml-mono"
-                  placeholder="${L('例: ws://127.0.0.1:25566/mc-tcp または wss://proxy.example.com/mc-tcp', 'e.g. ws://127.0.0.1:25566/mc-tcp or wss://proxy.example.com/mc-tcp')}"
+                  placeholder="ws://127.0.0.1:25566/mc-tcp"
                   autocomplete="off"
                 />
               </div>
 
               <div id="ml-proxy-token-row" class="ml-setting-row is-stacked is-hidden">
-                <div>
-                  <div class="ml-setting-label">${L('プロキシトークン (設定時のみ)', 'Proxy Token (Optional)')}</div>
-                </div>
+                <div class="ml-setting-label">${L('プロキシトークン (任意)', 'Proxy Token (Optional)')}</div>
                 <input
                   id="ml-proxy-token"
                   type="password"
                   class="ml-input ml-mono"
-                  placeholder="${L('未設定時は空欄', 'Leave blank if unset')}"
                   autocomplete="off"
                 />
               </div>
 
-              <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('サーバー側 WebSocket 対応 Mod (Fabric 26.4)', 'Server-Side WebSocket Mod (Fabric 26.4)')}</div>
-                  <div class="ml-muted">${L(
-                    'Minecraft 26.4 Fabric サーバーの <code>mods</code> フォルダに入れるだけで同一ポート (25565) で WebSocket 接続を受け付けます。',
-                    'Drop into a Minecraft 26.4 Fabric server <code>mods</code> folder to accept WebSocket connections on the same port (25565).',
-                  )}</div>
-                </div>
-                <div>
-                  <a
-                    id="ml-server-mod-download"
-                    href="/monalauncher-ws-server-fabric-26.4.jar"
-                    download="monalauncher-ws-server-fabric-26.4.jar"
-                    class="ml-btn ml-btn-secondary ml-btn-sm"
-                  >
-                    Server Mod JAR
-                  </a>
-                </div>
-              </div>
-
               <div id="ml-offline-row" class="ml-setting-row is-stacked ${authMode === 'offline' ? '' : 'is-hidden'}">
-                <div>
-                  <div class="ml-setting-label">${L('オフラインプレイヤー名', 'Offline Player Name')}</div>
-                  <div class="ml-muted">${L('<code>?mode=offline</code> 指定時のみ使用されます。', 'Used only when launched with <code>?mode=offline</code>.')}</div>
-                </div>
+                <div class="ml-setting-label">${L('オフラインプレイヤー名', 'Offline Player Name')}</div>
                 <input
                   id="ml-offline-username"
                   type="text"
@@ -941,66 +795,26 @@ export function createLauncherView(
                   autocomplete="off"
                 />
               </div>
-            </div>
 
-            <div id="ml-tab-storage" class="ml-setting-list is-hidden">
-              <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('現在のアカウント', 'Current Account')}</div>
-                  <div id="ml-storage-account-info" class="ml-muted ml-mono"></div>
+              <details class="ml-onboarding-details" style="margin-top:8px;">
+                <summary>${L('サーバー管理者向け', 'For Server Admins')}</summary>
+                <div class="ml-onboarding-details-body">
+                  <div class="ml-setting-row" style="border:none;padding:4px 0;">
+                    <div>
+                      <div class="ml-setting-label">WebSocket Server Mod (Fabric 26.4)</div>
+                      <div class="ml-muted">${L('サーバーの mods フォルダに入れるだけで WS 接続に対応します。', 'Drop into server mods folder to enable WebSocket connections.')}</div>
+                    </div>
+                    <a
+                      id="ml-server-mod-download"
+                      href="/monalauncher-ws-server-fabric-26.4.jar"
+                      download="monalauncher-ws-server-fabric-26.4.jar"
+                      class="ml-btn ml-btn-secondary ml-btn-sm"
+                    >
+                      Server Mod JAR
+                    </a>
+                  </div>
                 </div>
-                <div>
-                  <button id="ml-storage-signout-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-                    ${L('ログアウト / 切替', 'Sign Out / Switch')}
-                  </button>
-                </div>
-              </div>
-
-              <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('ダウンロードキャッシュ', 'Download Cache')}</div>
-                  <div id="ml-storage-cache-info" class="ml-muted ml-mono"></div>
-                </div>
-                <div>
-                  <button id="ml-clear-cache-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm">
-                    ${L('キャッシュを削除', 'Clear Cache')}
-                  </button>
-                </div>
-              </div>
-
-              <div class="ml-setting-row">
-                <div>
-                  <div class="ml-setting-label">${L('ブラウザ拡張機能 (MonaLauncher Web Helper)', 'Browser Extension (MonaLauncher Web Helper)')}</div>
-                  <div id="ml-storage-ext-status" class="ml-muted ml-mono"></div>
-                </div>
-                <div>
-                  ${
-                    hasChromeStore
-                      ? `<a
-                          id="ml-storage-ext-download"
-                          href="${escapeHtml(EXTENSION_CHROME_STORE_URL)}"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="ml-btn ml-btn-secondary ml-btn-sm"
-                        >
-                          Chrome Web Store &#8599;
-                        </a>`
-                      : `<a
-                          id="ml-storage-ext-download"
-                          href="${EXTENSION_DOWNLOAD_URL}"
-                          download="monalauncher-web-helper.zip"
-                          class="ml-btn ml-btn-secondary ml-btn-sm"
-                        >
-                          ${L('拡張機能 ZIP', 'Extension ZIP')}
-                        </a>`
-                  }
-                </div>
-              </div>
-
-              <div class="ml-setting-row is-stacked">
-                <div class="ml-setting-label">${L('通信方式', 'Architecture')}</div>
-                <div class="ml-caption">${L('完全サーバーレス（拡張機能ダイレクト通信 + 直接 WebSocket）', '100% Serverless (Direct Extension Bridge + Direct WebSocket)')}</div>
-              </div>
+              </details>
             </div>
           </div>
 
@@ -1014,7 +828,7 @@ export function createLauncherView(
       <div id="ml-eula-backdrop" class="ml-modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="ml-eula-dialog-title">
         <div class="ml-dialog ml-dialog-compact">
           <header class="ml-dialog-header">
-            <h2 id="ml-eula-dialog-title" class="ml-dialog-title">${L('Minecraft EULA の確認', 'Minecraft EULA')}</h2>
+            <h2 id="ml-eula-dialog-title" class="ml-dialog-title">Minecraft EULA</h2>
             <button id="ml-eula-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('閉じる', 'Close')}">
               &#10005;
             </button>
@@ -1026,8 +840,8 @@ export function createLauncherView(
               <input id="ml-eula-modal-checkbox" class="ml-checkbox" type="checkbox" />
               <span>
                 ${L(
-                  '公式の <strong>Minecraft EULA</strong> および <strong>Usage Guidelines</strong> を確認し、内容に同意します。',
-                  'I have read and agree to the official <strong>Minecraft EULA</strong> and <strong>Usage Guidelines</strong>.',
+                  '<strong>Minecraft EULA</strong> および <strong>Usage Guidelines</strong> に同意します。',
+                  'I agree to the <strong>Minecraft EULA</strong> and <strong>Usage Guidelines</strong>.',
                 )}
               </span>
             </label>
@@ -1035,7 +849,7 @@ export function createLauncherView(
 
           <footer class="ml-dialog-footer">
             <button id="ml-eula-revoke-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm is-hidden">
-              ${L('同意を取り消す', 'Revoke')}
+              ${L('取り消し', 'Revoke')}
             </button>
             <button id="ml-eula-cancel-btn" type="button" class="ml-btn ml-btn-secondary">
               ${L('キャンセル', 'Cancel')}
@@ -1051,8 +865,8 @@ export function createLauncherView(
       <div id="ml-guide-backdrop" class="ml-modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="ml-guide-dialog-title">
         <div class="ml-dialog">
           <header class="ml-dialog-header">
-            <h2 id="ml-guide-dialog-title" class="ml-dialog-title">${L('使い方ガイド', 'Usage Guide')}</h2>
-            <button id="ml-guide-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('ガイドを閉じる', 'Close Guide')}">
+            <h2 id="ml-guide-dialog-title" class="ml-dialog-title">${L('ガイド', 'Guide')}</h2>
+            <button id="ml-guide-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('閉じる', 'Close')}">
               &#10005;
             </button>
           </header>
@@ -1070,7 +884,6 @@ export function createLauncherView(
     const extRecheckBtn = root.querySelector<HTMLButtonElement>('#ml-ext-recheck-btn')!;
     const extGateGuideBtn = root.querySelector<HTMLButtonElement>('#ml-ext-gate-guide-btn')!;
     const entryExtRow = root.querySelector<HTMLElement>('#ml-entry-ext-row')!;
-    const entryExtBadge = root.querySelector<HTMLElement>('#ml-entry-ext-badge')!;
     const entryMsBtn = root.querySelector<HTMLButtonElement>('#ml-entry-ms-btn')!;
     const entryMsLabel = root.querySelector<HTMLElement>('#ml-entry-ms-label')!;
     const entryDemoBtn = root.querySelector<HTMLButtonElement>('#ml-entry-demo-btn')!;
@@ -1096,7 +909,6 @@ export function createLauncherView(
     const switchAccountBtn = root.querySelector<HTMLButtonElement>('#ml-switch-account-btn')!;
     const editionRows = root.querySelectorAll<HTMLElement>('[data-edition-row]');
     const editionRadios = root.querySelectorAll<HTMLInputElement>('input[name="ml-edition"]');
-    const downloadEstimateLine = root.querySelector<HTMLElement>('#ml-download-estimate-line')!;
     const mpDemoLine = root.querySelector<HTMLElement>('#ml-mp-demo-line')!;
     const playBtn = root.querySelector<HTMLButtonElement>('#ml-play-btn')!;
     const settingsBtn = root.querySelector<HTMLButtonElement>('#ml-settings-btn')!;
@@ -1104,8 +916,6 @@ export function createLauncherView(
 
     // Progress elements
     const progressSection = root.querySelector<HTMLElement>('#ml-progress-section')!;
-    const stageChips = root.querySelectorAll<HTMLElement>('.ml-stage-chip');
-    const originBadge = root.querySelector<HTMLElement>('#ml-origin-badge')!;
     const abortBtn = root.querySelector<HTMLButtonElement>('#ml-abort-btn')!;
     const progressFileEl = root.querySelector<HTMLElement>('#ml-progress-file')!;
     const progressNumbersEl = root.querySelector<HTMLElement>('#ml-progress-numbers')!;
@@ -1122,7 +932,6 @@ export function createLauncherView(
       general: root.querySelector<HTMLElement>('#ml-tab-general')!,
       performance: root.querySelector<HTMLElement>('#ml-tab-performance')!,
       multiplayer: root.querySelector<HTMLElement>('#ml-tab-multiplayer')!,
-      storage: root.querySelector<HTMLElement>('#ml-tab-storage')!,
     };
 
     const langSelect = root.querySelector<HTMLSelectElement>('#ml-lang-select')!;
@@ -1130,25 +939,20 @@ export function createLauncherView(
     const resolutionSelect = root.querySelector<HTMLSelectElement>('#ml-resolution-select')!;
     const settingsEulaStatusEl = root.querySelector<HTMLElement>('#ml-settings-eula-status')!;
     const settingsEulaBtn = root.querySelector<HTMLButtonElement>('#ml-settings-eula-btn')!;
+    const storageCacheInfoEl = root.querySelector<HTMLElement>('#ml-storage-cache-info')!;
+    const clearCacheBtn = root.querySelector<HTMLButtonElement>('#ml-clear-cache-btn')!;
 
     const graphicsSelect = root.querySelector<HTMLSelectElement>('#ml-graphics-select')!;
     const workerSelect = root.querySelector<HTMLSelectElement>('#ml-worker-select')!;
     const scaleSelect = root.querySelector<HTMLSelectElement>('#ml-scale-select')!;
 
     const serverAddrInput = root.querySelector<HTMLInputElement>('#ml-server-address')!;
-    const relayStatusLine = root.querySelector<HTMLElement>('#ml-relay-status-line')!;
     const proxyModeSelect = root.querySelector<HTMLSelectElement>('#ml-proxy-mode')!;
     const proxyUrlRow = root.querySelector<HTMLElement>('#ml-proxy-url-row')!;
     const proxyTokenRow = root.querySelector<HTMLElement>('#ml-proxy-token-row')!;
     const proxyUrlInput = root.querySelector<HTMLInputElement>('#ml-proxy-url')!;
     const proxyTokenInput = root.querySelector<HTMLInputElement>('#ml-proxy-token')!;
     const offlineUsernameInput = root.querySelector<HTMLInputElement>('#ml-offline-username')!;
-
-    const storageAccountInfoEl = root.querySelector<HTMLElement>('#ml-storage-account-info')!;
-    const storageSignOutBtn = root.querySelector<HTMLButtonElement>('#ml-storage-signout-btn')!;
-    const storageCacheInfoEl = root.querySelector<HTMLElement>('#ml-storage-cache-info')!;
-    const storageExtStatusEl = root.querySelector<HTMLElement>('#ml-storage-ext-status')!;
-    const clearCacheBtn = root.querySelector<HTMLButtonElement>('#ml-clear-cache-btn')!;
 
     // EULA Modal elements
     const eulaBackdrop = root.querySelector<HTMLElement>('#ml-eula-backdrop')!;
@@ -1176,36 +980,33 @@ export function createLauncherView(
     proxyTokenInput.value = network.proxyToken;
     offlineUsernameInput.value = offlineUsername;
 
-    const syncDownloadNotice = (): void => {
-      const baseBytes = VANILLA_FULL_ESTIMATE_BYTES;
-      const loaderExtraBytes =
-        loader === 'fabric'
+    const syncCacheAndNotices = (): void => {
+      const totalEstimateBytes =
+        VANILLA_FULL_ESTIMATE_BYTES +
+        (loader === 'fabric'
           ? FABRIC_LOADER_ESTIMATE_BYTES + OPTIMIZATION_PACK_ESTIMATE_BYTES
-          : 0;
-      const totalEstimateBytes = baseBytes + loaderExtraBytes;
+          : 0);
       const totalMb = Math.round(totalEstimateBytes / (1024 * 1024));
-      const cachedMb = Math.round(cacheStats.totalBytes / (1024 * 1024));
-      const remainingMb = Math.max(
-        0,
-        Math.round((totalEstimateBytes - cacheStats.totalBytes) / (1024 * 1024)),
-      );
 
-      if (cacheStats.totalBytes === 0) {
-        downloadEstimateLine.innerHTML = L(
-          `ボタンを押すと <strong>約 ${totalMb} MB</strong> のダウンロードが発生します（公式ファイルはブラウザにキャッシュされます）。`,
-          `Clicking Play will download <strong>~${totalMb} MB</strong> (official files are cached locally in your browser).`,
-        );
-      } else if (remainingMb > 0) {
-        downloadEstimateLine.innerHTML = L(
-          `ボタンを押すと追加で <strong>約 ${remainingMb} MB</strong> のダウンロードが発生します（キャッシュ済み: ${cachedMb} MB / 全体目安: ${totalMb} MB）。`,
-          `Clicking Play will download an additional <strong>~${remainingMb} MB</strong> (Cached: ${cachedMb} MB / Est. total: ${totalMb} MB).`,
+      if (cacheStats.totalBytes > 0) {
+        cachePillEl.textContent = L(
+          `キャッシュ済み ${formatBytes(cacheStats.totalBytes)}`,
+          `Cached ${formatBytes(cacheStats.totalBytes)}`,
         );
       } else {
-        downloadEstimateLine.innerHTML = L(
-          `必要ファイル（約 ${cachedMb} MB）はキャッシュ済みです（起動時に最新メタデータのみ確認します）。`,
-          `Required files (~${cachedMb} MB) are cached (only metadata will be checked on launch).`,
+        cachePillEl.textContent = L(
+          `初回約 ${totalMb} MB ダウンロード`,
+          `~${totalMb} MB initial download`,
         );
       }
+
+      storageCacheInfoEl.textContent =
+        cacheStats.fileCount > 0
+          ? L(
+              `${cacheStats.fileCount.toLocaleString()} 件 · ${formatBytes(cacheStats.totalBytes)} (${getActiveCacheBackend()})`,
+              `${cacheStats.fileCount.toLocaleString()} files · ${formatBytes(cacheStats.totalBytes)} (${getActiveCacheBackend()})`,
+            )
+          : L(`0 件 (${getActiveCacheBackend()})`, `0 files (${getActiveCacheBackend()})`);
 
       mpDemoLine.classList.toggle(
         'is-hidden',
@@ -1217,22 +1018,6 @@ export function createLauncherView(
       const isCustom = network.proxyMode === 'custom';
       proxyUrlRow.classList.toggle('is-hidden', !isCustom);
       proxyTokenRow.classList.toggle('is-hidden', !isCustom);
-      if (isCustom) {
-        relayStatusLine.textContent = network.proxyUrl.trim()
-          ? L(
-              `カスタム WS↔TCP プロキシ: ${network.proxyUrl.trim()}`,
-              `Custom WS↔TCP proxy: ${network.proxyUrl.trim()}`,
-            )
-          : L(
-              '自前で起動した WS↔TCP プロキシ URL（例: ws://127.0.0.1:25566/mc-tcp）を入力してください',
-              'Enter your self-hosted WS↔TCP proxy URL (e.g. ws://127.0.0.1:25566/mc-tcp)',
-            );
-      } else {
-        relayStatusLine.textContent = L(
-          'WebSocket 対応 Mod / プラグインを導入した Minecraft サーバーへ直接接続します（中央中継なし）。',
-          'Connects directly to WebSocket-enabled Minecraft servers (no central relay).',
-        );
-      }
     };
 
     const syncAllUI = (): void => {
@@ -1244,34 +1029,11 @@ export function createLauncherView(
       inlineOnboarding?.setExtensionStatus(extStatus);
       guideModalWidget?.setExtensionStatus(extStatus);
 
-      // Extension status sync
+      // Extension status sync (only show badge/gate when checking or missing)
       const extMissing = !extStatus.checking && !extStatus.installed;
       extGateEl.classList.toggle('is-hidden', !extMissing);
-      entryExtRow.classList.toggle('is-hidden', extMissing);
-      if (extStatus.installed) {
-        const ver = extStatus.version ?? '1.0.0';
-        entryExtBadge.textContent = L(`拡張機能 v${ver} · ダイレクト通信`, `Extension v${ver} · Direct`);
-        entryExtBadge.className = 'ml-badge ml-badge-success ml-mono';
-        mainExtBadge.textContent = L(`拡張機能 v${ver}`, `Ext v${ver}`);
-        mainExtBadge.className = 'ml-badge ml-badge-success ml-mono';
-        storageExtStatusEl.textContent = L(
-          `接続済み (MonaLauncher Web Helper v${ver})`,
-          `Connected (MonaLauncher Web Helper v${ver})`,
-        );
-      } else if (extStatus.checking) {
-        entryExtBadge.textContent = L('拡張機能を確認中...', 'Checking extension...');
-        entryExtBadge.className = 'ml-badge ml-mono';
-        mainExtBadge.textContent = L('拡張機能確認中', 'Checking Ext');
-        mainExtBadge.className = 'ml-badge ml-mono';
-        storageExtStatusEl.textContent = L('確認中...', 'Checking...');
-      } else {
-        mainExtBadge.textContent = L('拡張機能未導入', 'Ext Missing');
-        mainExtBadge.className = 'ml-badge ml-badge-warning ml-mono';
-        storageExtStatusEl.textContent = L(
-          '未検出 — インストールして再読み込みしてください',
-          'Not detected — install and reload the page',
-        );
-      }
+      entryExtRow.classList.toggle('is-hidden', !extStatus.checking);
+      mainExtBadge.classList.toggle('is-hidden', !extMissing);
       mainExtGateEl.classList.toggle('is-hidden', !extMissing);
 
       // Stage 1 sync
@@ -1279,8 +1041,8 @@ export function createLauncherView(
       entryMsBtn.disabled = entryDisabled;
       entryDemoBtn.disabled = entryDisabled;
       entryMsLabel.textContent = msAuthBusy
-        ? L('Microsoft アカウントの認証を待っています...', 'Waiting for Microsoft sign-in...')
-        : L('Microsoftでログイン', 'Sign in with Microsoft');
+        ? L('認証を待っています...', 'Waiting for sign-in...')
+        : L('Microsoft でログイン', 'Sign in with Microsoft');
       entryDeviceBox.classList.toggle('is-hidden', activeDeviceCode === null);
       if (activeDeviceCode) {
         entryUserCodeEl.textContent = activeDeviceCode.userCode;
@@ -1297,24 +1059,20 @@ export function createLauncherView(
 
       // Stage 2 account badge
       if (authMode === 'microsoft' && msProfile) {
-        accountBadgeEl.textContent = `Microsoft: ${msProfile.username}`;
+        accountBadgeEl.textContent = msProfile.username;
         accountBadgeEl.className = 'ml-badge ml-badge-success';
         switchAccountBtn.textContent = L('サインアウト', 'Sign Out');
-        storageAccountInfoEl.textContent = `Microsoft: ${msProfile.username} (${msProfile.uuid})`;
       } else if (authMode === 'offline') {
-        accountBadgeEl.textContent = L(`オフライン: ${offlineUsername}`, `Offline: ${offlineUsername}`);
+        accountBadgeEl.textContent = offlineUsername;
         accountBadgeEl.className = 'ml-badge';
-        switchAccountBtn.textContent = L('ログイン画面へ', 'Sign In');
-        storageAccountInfoEl.textContent = `Offline: ${offlineUsername}`;
+        switchAccountBtn.textContent = L('切替', 'Switch');
       } else {
-        accountBadgeEl.textContent = L('デモモード', 'Demo Mode');
+        accountBadgeEl.textContent = L('デモ', 'Demo');
         accountBadgeEl.className = 'ml-badge';
-        switchAccountBtn.textContent = L('ログイン画面へ', 'Sign In');
-        storageAccountInfoEl.textContent = L('公式デモモード (--demo)', 'Official Demo Mode (--demo)');
+        switchAccountBtn.textContent = L('ログイン', 'Sign In');
       }
 
       switchAccountBtn.disabled = isBusy;
-      storageSignOutBtn.disabled = isBusy;
 
       // Edition rows
       for (const radio of editionRadios) {
@@ -1328,8 +1086,8 @@ export function createLauncherView(
       // Buttons & settings inputs
       playBtn.disabled = !extStatus.installed || isBusy;
       playBtn.textContent = isBusy
-        ? L('ダウンロード・起動中...', 'Downloading & Launching...')
-        : L('ゲームをプレイ', 'Play');
+        ? L('起動中...', 'Launching...')
+        : L('プレイ', 'Play');
       settingsBtn.disabled = isBusy;
       abortBtn.classList.toggle('is-hidden', !isBusy);
       clearCacheBtn.disabled = isBusy;
@@ -1345,33 +1103,13 @@ export function createLauncherView(
       proxyTokenInput.disabled = isBusy;
       offlineUsernameInput.disabled = isBusy;
 
-      // Cache stats
-      const cacheText =
-        cacheStats.fileCount > 0
-          ? L(
-              `キャッシュ (${getActiveCacheBackend()}): ${cacheStats.fileCount.toLocaleString()} 件 · ${formatBytes(cacheStats.totalBytes)}`,
-              `Cache (${getActiveCacheBackend()}): ${cacheStats.fileCount.toLocaleString()} files · ${formatBytes(cacheStats.totalBytes)}`,
-            )
-          : L(
-              `キャッシュ (${getActiveCacheBackend()}): 0 件`,
-              `Cache (${getActiveCacheBackend()}): 0 files`,
-            );
-      cachePillEl.textContent =
-        cacheStats.totalBytes > 0
-          ? L(`キャッシュ済み ${formatBytes(cacheStats.totalBytes)}`, `Cached ${formatBytes(cacheStats.totalBytes)}`)
-          : '';
-      storageCacheInfoEl.textContent = cacheText;
-
       // EULA status
       settingsEulaStatusEl.textContent = eulaRecord
         ? L(
             `同意済み (${new Date(eulaRecord.acceptedAt).toLocaleDateString(getDateLocale())})`,
             `Accepted (${new Date(eulaRecord.acceptedAt).toLocaleDateString(getDateLocale())})`,
           )
-        : L(
-            '未同意（初回プレイ時に確認ダイアログが表示されます）',
-            'Not accepted (confirmation dialog will appear on first launch)',
-          );
+        : L('未同意', 'Not accepted');
 
       // Progress & errors
       progressSection.classList.toggle('is-hidden', !(isBusy || hasProgressActivity || launcherError));
@@ -1383,7 +1121,7 @@ export function createLauncherView(
         launcherErrorEl.classList.add('is-hidden');
       }
 
-      syncDownloadNotice();
+      syncCacheAndNotices();
       syncNetworkUI();
     };
 
@@ -1419,7 +1157,7 @@ export function createLauncherView(
       eulaModalCheckbox.checked = accepted;
       eulaConfirmBtn.disabled = !accepted;
       eulaConfirmBtn.textContent = autoLaunchAfterAccept
-        ? L('同意してダウンロードを開始', 'Agree & Start Download')
+        ? L('同意して開始', 'Agree & Play')
         : L('同意して続行', 'Agree & Continue');
       eulaRevokeBtn.classList.toggle('is-hidden', !accepted);
     };
@@ -1449,7 +1187,6 @@ export function createLauncherView(
     const openGuideModal = (step?: OnboardingStep): void => {
       lastTriggerEl = document.activeElement as HTMLElement | null;
       guideModalOpen = true;
-      guideModalWidget?.refreshDiagnostics();
       guideModalWidget?.setExtensionStatus(extStatus);
       if (step) {
         guideModalStep = step;
@@ -1495,27 +1232,6 @@ export function createLauncherView(
       lastProgress = progress;
       progressSection.classList.remove('is-hidden');
 
-      const allStages: DownloadStage[] = [
-        'manifest',
-        'version',
-        'client',
-        'libraries',
-        'asset-index',
-        'assets',
-        'complete',
-      ];
-      const currentIdx = allStages.indexOf(progress.stage);
-
-      for (const chip of stageChips) {
-        const pill = progressPills.find((p) => p.id === chip.dataset.pill);
-        if (!pill) continue;
-        const indices = pill.stages.map((s) => allStages.indexOf(s));
-        const minIdx = Math.min(...indices);
-        const maxIdx = Math.max(...indices);
-        chip.classList.toggle('is-active', currentIdx >= minIdx && currentIdx <= maxIdx);
-        chip.classList.toggle('is-done', currentIdx > maxIdx || progress.stage === 'complete');
-      }
-
       const filePct =
         progress.totalFiles > 0 ? Math.min(100, (progress.completedFiles / progress.totalFiles) * 100) : 0;
       const bytePct =
@@ -1530,30 +1246,16 @@ export function createLauncherView(
         progress.totalBytes > 0
           ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}`
           : formatBytes(progress.downloadedBytes);
-      progressNumbersEl.textContent = `${progress.completedFiles.toLocaleString()} / ${progress.totalFiles.toLocaleString()} files · ${bytesPart} (${pct}%)`;
-
-      originBadge.textContent =
-        progress.sourceOrigin === 'cache'
-          ? `${getActiveCacheBackend()} Cache`
-          : progress.sourceOrigin;
-      originBadge.className =
-        progress.sourceOrigin === 'cache'
-          ? 'ml-badge ml-badge-success ml-mono'
-          : 'ml-badge ml-mono';
+      progressNumbersEl.textContent = `${pct}% · ${bytesPart}`;
     };
 
     const resetProgress = (): void => {
       hasProgressActivity = false;
       lastProgress = null;
-      for (const chip of stageChips) {
-        chip.classList.remove('is-active', 'is-done');
-      }
       progressFillEl.style.width = '0%';
       progressTrackEl.setAttribute('aria-valuenow', '0');
       progressFileEl.textContent = L('待機中...', 'Idle...');
-      progressNumbersEl.textContent = '0 / 0 files · 0 B';
-      originBadge.textContent = L('待機中', 'Idle');
-      originBadge.className = 'ml-badge ml-mono';
+      progressNumbersEl.textContent = '0%';
       syncAllUI();
     };
 
@@ -1564,14 +1266,6 @@ export function createLauncherView(
       onSkipOrFinish: () => {
         showInlineOnboarding = false;
         syncAllUI();
-      },
-      onChooseMicrosoft: () => {
-        showInlineOnboarding = false;
-        syncAllUI();
-        startMicrosoftSignIn();
-      },
-      onChooseDemo: () => {
-        enterDemoMode();
       },
       onRecheckExtension: handleRecheckExtension,
     });
@@ -1593,10 +1287,10 @@ export function createLauncherView(
 
     extRecheckBtn.addEventListener('click', () => handleRecheckExtension(extRecheckBtn));
     mainExtRecheckBtn.addEventListener('click', () => handleRecheckExtension(mainExtRecheckBtn));
-    extGateGuideBtn.addEventListener('click', () => openGuideModal(2));
+    extGateGuideBtn.addEventListener('click', () => openGuideModal(1));
     entryGuideBtn.addEventListener('click', () => openGuideModal(1));
-    mainGuideBtn.addEventListener('click', () => openGuideModal(1));
-    mainExtGateGuideBtn.addEventListener('click', () => openGuideModal(2));
+    mainGuideBtn.addEventListener('click', () => openGuideModal(extStatus.installed ? 2 : 1));
+    mainExtGateGuideBtn.addEventListener('click', () => openGuideModal(1));
 
     guideCloseBtn.addEventListener('click', closeGuideModal);
     guideBackdrop.addEventListener('click', (ev) => {
@@ -1621,7 +1315,7 @@ export function createLauncherView(
       void navigator.clipboard?.writeText(activeDeviceCode.userCode).then(() => {
         entryCopyBtn.textContent = L('コピー済み', 'Copied');
         window.setTimeout(() => {
-          entryCopyBtn.textContent = L('認証コードをコピー', 'Copy Code');
+          entryCopyBtn.textContent = L('コードをコピー', 'Copy Code');
         }, 1500);
       });
     });
@@ -1714,6 +1408,18 @@ export function createLauncherView(
       openEulaModal(false);
     });
 
+    clearCacheBtn.addEventListener('click', () => {
+      if (isBusy) return;
+      void (async () => {
+        clearCacheBtn.disabled = true;
+        try {
+          await options.onClearCache();
+        } finally {
+          clearCacheBtn.disabled = false;
+        }
+      })();
+    });
+
     graphicsSelect.addEventListener('change', () => {
       graphicsBackend = parseGraphicsBackend(graphicsSelect.value);
       setStoredGraphicsBackend(graphicsBackend);
@@ -1731,7 +1437,7 @@ export function createLauncherView(
     serverAddrInput.addEventListener('input', () => {
       network.serverAddress = serverAddrInput.value.trim();
       saveNetworkSettings(network);
-      syncDownloadNotice();
+      syncCacheAndNotices();
     });
 
     proxyModeSelect.addEventListener('change', () => {
@@ -1755,32 +1461,6 @@ export function createLauncherView(
       offlineUsername = sanitizeOfflineUsername(offlineUsernameInput.value);
       setStoredOfflineUsername(offlineUsernameInput.value);
       syncAllUI();
-    });
-
-    storageSignOutBtn.addEventListener('click', () => {
-      if (isBusy) return;
-      closeSettingsModal();
-      if (authMode === 'microsoft') {
-        clearSavedMsProfile();
-        msProfile = null;
-      }
-      enteredPlayScreen = false;
-      hasProgressActivity = false;
-      lastProgress = null;
-      launcherError = null;
-      syncAllUI();
-    });
-
-    clearCacheBtn.addEventListener('click', () => {
-      if (isBusy) return;
-      void (async () => {
-        clearCacheBtn.disabled = true;
-        try {
-          await options.onClearCache();
-        } finally {
-          clearCacheBtn.disabled = false;
-        }
-      })();
     });
 
     // EULA Modal listeners
