@@ -1,5 +1,6 @@
 import type { MineWebCanvasHost, MineWebRuntimeStats, WebGpuSession, WorkerDiagnostics } from '../natives/contracts';
 import { createWebGpuCore, initWebGpuSession, type WebGpuCoreHandle } from '../natives/webgpu';
+import { preloadShaderCache } from '../natives/shader';
 
 export type RenderWorkerOp =
   | { op: 'createBuffer'; id: number; usage: number; size: number }
@@ -466,7 +467,11 @@ function executeOp(op: RenderWorkerOp): void {
 async function handleMessage(msg: RenderWorkerReq): Promise<void> {
   if (msg.type === 'init') {
     try {
-      session = await initWebGpuSession(msg.canvas);
+      const [initSess] = await Promise.all([
+        initWebGpuSession(msg.canvas),
+        preloadShaderCache().catch(() => {}),
+      ]);
+      session = initSess;
       if (!session) {
         post({ type: 'initResult', ok: false, error: 'WebGPU adapter/device unavailable in renderWorker' });
         return;

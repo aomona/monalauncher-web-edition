@@ -2010,7 +2010,7 @@ export async function runMinecraftRuntime(
           isFabric ? 'mineweb-webgpu-fabric.jar' : 'mineweb-webgpu-shim.jar',
         )
       : Promise.resolve(null),
-    resolvedGraphics === 'webgl2' ? preloadShaderCache() : Promise.resolve(),
+    preloadShaderCache(),
   ]);
 
   setStage(

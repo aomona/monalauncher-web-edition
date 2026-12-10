@@ -8,6 +8,7 @@ import {
   PUSH_CONSTANT,
   SAMPLED_IMAGE,
   setCachedWgsl,
+  SHADER_CACHE_VERSION,
   STAGE_INPUT,
   STAGE_OUTPUT,
   SUBPASS_INPUT,
@@ -41,6 +42,23 @@ export interface WgslTranslateOptions {
 
 const WGSL_TRANSLATION_VERSION = 'wgsl-v4';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
+
+const REL_OP_MAP: Record<string, string> = {
+  equal: '==',
+  notEqual: '!=',
+  lessThan: '<',
+  lessThanEqual: '<=',
+  greaterThan: '>',
+  greaterThanEqual: '>=',
+};
+const FLOAT_ONLY_BUILTINS = new Set([
+  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'pow', 'exp', 'log',
+  'exp2', 'log2', 'sqrt', 'floor', 'trunc', 'round', 'ceil', 'fract', 'mix', 'step',
+  'smoothstep', 'normalize', 'faceforward', 'reflect', 'refract', 'dot', 'cross', 'length',
+  'distance', 'fwidth',
+]);
+const COMMON_BUILTINS = new Set(['min', 'max', 'clamp', 'abs', 'sign']);
+const SPLAT_BUILTINS = new Set(['min', 'max', 'clamp', 'step', 'smoothstep', 'pow']);
 
 const IDENTIFIER_RE = /^[A-Za-z_]\w*$/;
 const INT_LITERAL_RE = /^(?:0[xX][0-9a-fA-F]+|\d+)[uU]?$/;
@@ -163,9 +181,17 @@ function sizeUnsizedConstArrays(source: string): string {
   const stream = tokenize(source);
   const edits: Edit[] = [];
   for (let i = 0; i + 9 < stream.length; i++) {
-    const [qualifier, type, bracket, close, name, eq, constructor, ctorBracket, ctorClose, paren] = stream.slice(i, i + 10);
+    if (stream[i].text !== 'const') continue;
+    const type = stream[i + 1];
+    const bracket = stream[i + 2];
+    const close = stream[i + 3];
+    const name = stream[i + 4];
+    const eq = stream[i + 5];
+    const constructor = stream[i + 6];
+    const ctorBracket = stream[i + 7];
+    const ctorClose = stream[i + 8];
+    const paren = stream[i + 9];
     if (
-      qualifier.text !== 'const' ||
       bracket.text !== '[' ||
       close.text !== ']' ||
       eq.text !== '=' ||
@@ -842,15 +868,7 @@ function translateBody(
       return { code: `_mw_inverse_mat4(${args[0].code})`, type: 'mat4' };
     }
 
-    const relOpMap: Record<string, string> = {
-      equal: '==',
-      notEqual: '!=',
-      lessThan: '<',
-      lessThanEqual: '<=',
-      greaterThan: '>',
-      greaterThanEqual: '>=',
-    };
-    if (fnName in relOpMap && args.length === 2) {
+    if (fnName in REL_OP_MAP && args.length === 2) {
       const a0 = args[0];
       const a1 = args[1];
       let c0 = a0.code;
@@ -862,7 +880,7 @@ function translateBody(
       }
       const lanes = Math.max(laneCount(a0.type), laneCount(a1.type));
       return {
-        code: `(${c0} ${relOpMap[fnName]} ${c1})`,
+        code: `(${c0} ${REL_OP_MAP[fnName]} ${c1})`,
         type: lanes > 1 ? `bvec${lanes}` : 'bool',
         isConstExpr: Boolean(a0.isConstExpr && a1.isConstExpr),
       };
@@ -908,17 +926,9 @@ function translateBody(
       return { code: `insertBits(${args[0].code}, ${args[1].code}, ${off}, ${cnt})`, type: args[0].type };
     }
 
-    const floatOnly = new Set([
-      'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sinh', 'cosh', 'tanh', 'pow', 'exp', 'log',
-      'exp2', 'log2', 'sqrt', 'floor', 'trunc', 'round', 'ceil', 'fract', 'mix', 'step',
-      'smoothstep', 'normalize', 'faceforward', 'reflect', 'refract', 'dot', 'cross', 'length',
-      'distance', 'fwidth',
-    ]);
-    const common = new Set(['min', 'max', 'clamp', 'abs', 'sign']);
-    const splatBuiltins = new Set(['min', 'max', 'clamp', 'step', 'smoothstep', 'pow']);
     const isScalarRet = fnName === 'dot' || fnName === 'length' || fnName === 'distance';
 
-    if (floatOnly.has(fnName) || (common.has(fnName) && args.some((a) => FLOATING_TYPE_RE.test(a.type ?? '')))) {
+    if (FLOAT_ONLY_BUILTINS.has(fnName) || (COMMON_BUILTINS.has(fnName) && args.some((a) => FLOATING_TYPE_RE.test(a.type ?? '')))) {
       const vecArg = args.find((a) => /vec[234]/.test(a.type ?? ''));
       const targetFloatVec = vecArg
         ? (FLOATING_TYPE_RE.test(vecArg.type!) ? vecArg.type! : floatTypeOf(vecArg.type!))
@@ -926,7 +936,7 @@ function translateBody(
       const convArgs = args.map((a) => {
         const want = a.type && INTEGER_TYPE_RE.test(a.type) ? floatTypeOf(a.type) : a.type;
         const c = coerceExprText(a.code, a.type, want);
-        if (vecArg && splatBuiltins.has(fnName) && laneCount(c.type) === 1) {
+        if (vecArg && SPLAT_BUILTINS.has(fnName) && laneCount(c.type) === 1) {
           return { code: `${glslScalarTypeToWgsl(targetFloatVec)}(${c.code})`, type: targetFloatVec };
         }
         return c;
@@ -935,9 +945,9 @@ function translateBody(
       return { code: `${fnName}(${convArgs.map((a) => a.code).join(', ')})`, type: retType };
     }
 
-    if (common.has(fnName)) {
+    if (COMMON_BUILTINS.has(fnName)) {
       const vecArg = args.find((a) => /vec[234]/.test(a.type ?? ''));
-      const convArgs = vecArg && splatBuiltins.has(fnName)
+      const convArgs = vecArg && SPLAT_BUILTINS.has(fnName)
         ? args.map((a) => (laneCount(a.type) === 1 ? { code: `${glslScalarTypeToWgsl(vecArg.type!)}(${a.code})`, type: vecArg.type } : a))
         : args;
       return { code: `${fnName}(${convArgs.map((a) => a.code).join(', ')})`, type: vecArg?.type ?? args[0]?.type };
@@ -2062,7 +2072,7 @@ export function translateIrToWgsl(
   const decSig = ir.resources
     .map((r) => `${r.name}:${r.decoration[BINDING] ?? ''}:${r.decoration[LOCATION] ?? ''}`)
     .join(';');
-  const cacheKey = `${WGSL_TRANSLATION_VERSION}|${ir.stage}|${ir.entryPoint}|${flipKey}|${mapSig}|${hash64(ir.preprocessedSource + '|' + decSig)}`;
+  const cacheKey = `${SHADER_CACHE_VERSION}|${WGSL_TRANSLATION_VERSION}|${ir.stage}|${ir.entryPoint}|${flipKey}|${mapSig}|${hash64(ir.preprocessedSource + '|' + decSig)}`;
 
   const memHit = wgslMemCache.get(cacheKey);
   if (memHit) return memHit;

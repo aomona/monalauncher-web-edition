@@ -14,7 +14,7 @@ export const PUSH_CONSTANT = 9;
 
 const SHADER_CACHE_DB = 'mineweb-shader-cache-v1';
 const SHADER_CACHE_STORE = 'entries';
-const SHADER_CACHE_VERSION = 'v2';
+export const SHADER_CACHE_VERSION = 'v2';
 const MAX_SHADER_CACHE_ENTRIES = 600;
 
 interface ShaderCacheRecord {
@@ -746,8 +746,17 @@ function sizeConstArrays(source: string): string {
   const stream = tokenize(source);
   const edits: Edit[] = [];
   for (let i = 0; i + 9 < stream.length; i++) {
-    const [qualifier, type, bracket, close, name, eq, constructor, ctorBracket, ctorClose, paren] = stream.slice(i, i + 10);
-    if (qualifier.text !== 'const' || bracket.text !== '[' || close.text !== ']' ||
+    if (stream[i].text !== 'const') continue;
+    const type = stream[i + 1];
+    const bracket = stream[i + 2];
+    const close = stream[i + 3];
+    const name = stream[i + 4];
+    const eq = stream[i + 5];
+    const constructor = stream[i + 6];
+    const ctorBracket = stream[i + 7];
+    const ctorClose = stream[i + 8];
+    const paren = stream[i + 9];
+    if (bracket.text !== '[' || close.text !== ']' ||
         eq.text !== '=' || constructor.text !== type.text || ctorBracket.text !== '[' ||
         ctorClose.text !== ']' || paren.text !== '(') continue;
     const end = matching(stream, i + 9, '(', ')');
