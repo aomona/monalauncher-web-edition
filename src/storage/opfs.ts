@@ -38,19 +38,12 @@ export function isOpfsKnownReady(): boolean {
 
 async function getCacheRootDir(create: boolean): Promise<FileSystemDirectoryHandle | null> {
   if (!isOpfsSupported()) return null;
-  if (!create && !rootDirPromise) {
-    try {
-      const top = await navigator.storage.getDirectory();
-      return await top.getDirectoryHandle(OPFS_ROOT_DIR, { create: false });
-    } catch {
-      return null;
-    }
-  }
-  if (!rootDirPromise) {
-    rootDirPromise = (async () => {
+  if (rootDirPromise) return rootDirPromise;
+  if (!create) {
+    const p = (async () => {
       try {
         const top = await navigator.storage.getDirectory();
-        const dir = await top.getDirectoryHandle(OPFS_ROOT_DIR, { create: true });
+        const dir = await top.getDirectoryHandle(OPFS_ROOT_DIR, { create: false });
         lastOpfsKnownReady = true;
         return dir;
       } catch {
@@ -58,28 +51,49 @@ async function getCacheRootDir(create: boolean): Promise<FileSystemDirectoryHand
         return null;
       }
     })();
+    rootDirPromise = p;
+    return p;
   }
+  rootDirPromise = (async () => {
+    try {
+      const top = await navigator.storage.getDirectory();
+      const dir = await top.getDirectoryHandle(OPFS_ROOT_DIR, { create: true });
+      lastOpfsKnownReady = true;
+      return dir;
+    } catch {
+      rootDirPromise = null;
+      return null;
+    }
+  })();
   return rootDirPromise;
 }
 
 async function getShardDir(shard: string, create: boolean): Promise<FileSystemDirectoryHandle | null> {
-  const key = `${shard}:${create ? '1' : '0'}`;
-  const cached = shardDirCache.get(key);
-  if (cached) return cached;
+  const cached = shardDirCache.get(shard);
+  if (cached) {
+    const dir = await cached;
+    if (dir || !create) return dir;
+  }
 
-  const p = (async () => {
+  let p!: Promise<FileSystemDirectoryHandle | null>;
+  p = (async () => {
     const root = await getCacheRootDir(create);
-    if (!root) return null;
+    if (!root) {
+      if (shardDirCache.get(shard) === p) shardDirCache.delete(shard);
+      return null;
+    }
     try {
-      return await root.getDirectoryHandle(shard, { create });
+      const dir = await root.getDirectoryHandle(shard, { create });
+      return dir;
     } catch {
+      if (shardDirCache.get(shard) === p) {
+        shardDirCache.delete(shard);
+      }
       return null;
     }
   })();
 
-  if (create) {
-    shardDirCache.set(key, p);
-  }
+  shardDirCache.set(shard, p);
   return p;
 }
 

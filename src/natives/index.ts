@@ -42,6 +42,7 @@ const NON_SYNC_DIRECT_NATIVES = new Set<string>([
 export function createAllWebNatives(host: MineWebCanvasHost): NativeRegistry {
   const glNatives = createGlNatives(host);
   const webgpuNatives = host.webGpuOverrideNatives ?? createWebGpuNatives(host);
+  const shaderNatives = createShaderNatives();
   const sdlNatives = createSdlNatives(host);
   const openalNatives = createOpenALNatives(host.audioBridge);
   const netNatives = createNetNatives();
@@ -50,7 +51,7 @@ export function createAllWebNatives(host: MineWebCanvasHost): NativeRegistry {
 
   // Only zero-throw synchronous natives opt into direct CheerpJ sync dispatch;
   // Promise-returning functions and throwing bridges stay on CheerpJ's standard yp() wrapper.
-  for (const group of [glNatives, webgpuNatives, sdlNatives, openalNatives, netNatives, stbNatives, freetypeNatives]) {
+  for (const group of [glNatives, webgpuNatives, shaderNatives, sdlNatives, openalNatives, netNatives, stbNatives, freetypeNatives]) {
     for (const [name, fn] of Object.entries(group)) {
       if (typeof fn === 'function' && !NON_SYNC_DIRECT_NATIVES.has(name)) {
         (fn as unknown as { __mwSyncDirect?: number }).__mwSyncDirect = 1;
@@ -61,7 +62,7 @@ export function createAllWebNatives(host: MineWebCanvasHost): NativeRegistry {
   return {
     ...glNatives,
     ...webgpuNatives,
-    ...createShaderNatives(),
+    ...shaderNatives,
     ...sdlNatives,
     ...stbNatives,
     ...freetypeNatives,

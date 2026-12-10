@@ -1,10 +1,11 @@
 import './style.css';
 import { isExtensionReady } from './extension/bridge';
 import { initLocale, L } from './i18n';
-import { installConsoleLogCapture, launchMinecraft263 } from './launcher/boot';
+import { launchMinecraft263 } from './launcher/launch';
+import { installConsoleLogCapture } from './launcher/logCapture';
 import { refreshMicrosoftSession } from './mojang/auth';
 import { clearCache, ensureStorageReady, getCacheStats } from './mojang/cache';
-import { downloadMinecraft263, isAbortError } from './mojang/downloader';
+import { downloadMinecraft263, isAbortError, TARGET_MC_VERSION } from './mojang/downloader';
 import { downloadFabricLoader, type FabricDownloadBundle } from './mods/fabric';
 import { downloadOptimizationMods } from './mods/modrinth';
 import type { MountedModJar } from './mods/store';
@@ -136,33 +137,33 @@ function bootstrapApp(): void {
         }
       }
 
-      const bundle = await downloadMinecraft263({
-        signal: activeDownloadAbort.signal,
-        onProgress: (progress) => {
-          launcher.setProgress(progress);
-        },
-      });
-
       let fabric: FabricDownloadBundle | null = null;
       let mods: MountedModJar[] = [];
-      if (request.loader === 'fabric') {
-        fabric = await downloadFabricLoader({
-          mcVersion: bundle.versionId,
+      const [bundle, loadedFabric, loadedMods] = await Promise.all([
+        downloadMinecraft263({
           signal: activeDownloadAbort.signal,
           onProgress: (progress) => {
             launcher.setProgress(progress);
           },
-        });
-        mods = await downloadOptimizationMods({
-          mcVersion: bundle.versionId,
-          signal: activeDownloadAbort.signal,
-          onProgress: (progress) => {
-            launcher.setProgress(progress);
-          },
-        });
-      }
+        }),
+        request.loader === 'fabric'
+          ? downloadFabricLoader({
+              mcVersion: TARGET_MC_VERSION,
+              signal: activeDownloadAbort.signal,
+            })
+          : Promise.resolve(null),
+        request.loader === 'fabric'
+          ? downloadOptimizationMods({
+              mcVersion: TARGET_MC_VERSION,
+              signal: activeDownloadAbort.signal,
+            })
+          : Promise.resolve([] as MountedModJar[]),
+      ]);
+      fabric = loadedFabric;
+      mods = loadedMods;
 
-      await refreshCacheStats(launcher);
+      // Refresh cache stats in background so it doesn't stall JVM launch
+      void refreshCacheStats(launcher);
 
       // Show the game canvas view FIRST and wait for layout so <canvas id="mc-canvas">
       // is visible with non-zero bounding dimensions before CheerpJ starts.

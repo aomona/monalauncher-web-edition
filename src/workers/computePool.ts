@@ -21,7 +21,7 @@ export interface ComputePoolStats {
 }
 
 export interface ComputePool {
-  decodeImage(bytes: Uint8Array, desiredComp: number): Promise<DecodedImageResult>;
+  decodeImage(bytes: Uint8Array, desiredComp: number, transferInput?: boolean): Promise<DecodedImageResult>;
   translateWgsl(
     irBytes: Int8Array,
     opts?: { flipClipY?: boolean; uniformBindingMap?: Map<string, number> },
@@ -38,6 +38,7 @@ export interface ComputePool {
 }
 
 interface PendingTask {
+  workerIdx: number;
   resolve: (value: any) => void;
   reject: (err: Error) => void;
 }
@@ -46,6 +47,7 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
   const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
   const requestedCount = options?.workerCount ?? Math.max(2, Math.min(4, hw - 2));
   const asyncWorkers: Worker[] = [];
+  const workerInFlight: number[] = [];
   const sabWorkers: Worker[] = [];
   const pending = new Map<number, PendingTask>();
 
@@ -66,6 +68,7 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
   if (canSpawnWorker && requestedCount > 0) {
     for (let i = 0; i < requestedCount; i++) {
       try {
+        const wIdx = asyncWorkers.length;
         const w = new Worker(new URL('./computeWorker.ts', import.meta.url), { type: 'module' });
         w.onmessage = (ev: MessageEvent<{ id?: number; ok?: boolean; error?: string }>) => {
           const msg = ev.data;
@@ -73,6 +76,7 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
           const entry = pending.get(msg.id);
           if (!entry) return;
           pending.delete(msg.id);
+          workerInFlight[entry.workerIdx] = Math.max(0, (workerInFlight[entry.workerIdx] ?? 1) - 1);
           if (msg.ok) {
             entry.resolve(msg);
           } else {
@@ -80,9 +84,17 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
           }
         };
         w.onerror = () => {
-          // Worker initialization error: leave async fallback available cleanly.
+          // Reject any tasks stuck on this worker so callers fall back inline cleanly.
+          for (const [taskId, entry] of pending) {
+            if (entry.workerIdx === wIdx) {
+              pending.delete(taskId);
+              entry.reject(new Error('Compute worker error'));
+            }
+          }
+          workerInFlight[wIdx] = 0;
         };
         asyncWorkers.push(w);
+        workerInFlight.push(0);
       } catch {
         break;
       }
@@ -125,12 +137,24 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
     if (terminated || asyncWorkers.length === 0) {
       return Promise.reject(new Error('No compute workers available'));
     }
-    const worker = asyncWorkers[rrIdx % asyncWorkers.length];
-    rrIdx++;
+    // Dispatch to the least-loaded worker (breaking ties round-robin)
+    let bestIdx = rrIdx % asyncWorkers.length;
+    let bestLoad = workerInFlight[bestIdx] ?? 0;
+    for (let k = 1; k < asyncWorkers.length; k++) {
+      const idx = (rrIdx + k) % asyncWorkers.length;
+      const load = workerInFlight[idx] ?? 0;
+      if (load < bestLoad) {
+        bestLoad = load;
+        bestIdx = idx;
+      }
+    }
+    rrIdx = (bestIdx + 1) % asyncWorkers.length;
+    const worker = asyncWorkers[bestIdx];
     const id = nextTaskId++;
     const { payload, transfer } = buildMsg(id);
     return new Promise<T>((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pending.set(id, { workerIdx: bestIdx, resolve, reject });
+      workerInFlight[bestIdx] = (workerInFlight[bestIdx] ?? 0) + 1;
       try {
         if (transfer && transfer.length > 0) {
           worker.postMessage(payload, transfer);
@@ -139,17 +163,22 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
         }
       } catch (err) {
         pending.delete(id);
+        workerInFlight[bestIdx] = Math.max(0, (workerInFlight[bestIdx] ?? 1) - 1);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
   return {
-    async decodeImage(bytes: Uint8Array, desiredComp: number): Promise<DecodedImageResult> {
+    async decodeImage(bytes: Uint8Array, desiredComp: number, transferInput = false): Promise<DecodedImageResult> {
       if (!terminated && asyncWorkers.length > 0) {
         try {
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
+          const canTransferDirect =
+            transferInput &&
+            bytes.byteOffset === 0 &&
+            bytes.byteLength === bytes.buffer.byteLength &&
+            bytes.buffer instanceof ArrayBuffer;
+          const transferBuf = canTransferDirect ? bytes.buffer : bytes.slice().buffer;
           const res = await runOnWorker<{
             width: number;
             height: number;
@@ -157,8 +186,8 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
             outputChannels: number;
             data: ArrayBuffer;
           }>((id) => ({
-            payload: { type: 'decodeImage', id, bytes: copy.buffer, desiredComp },
-            transfer: [copy.buffer],
+            payload: { type: 'decodeImage', id, bytes: transferBuf, desiredComp },
+            transfer: [transferBuf],
           }));
           imagesDecoded++;
           return {
@@ -169,7 +198,10 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
             data: new Uint8Array(res.data),
           };
         } catch {
-          // Fall back inline on any worker issue.
+          // Fall back inline on any worker issue (only if input buffer wasn't detached).
+          if (bytes.byteLength === 0) {
+            throw new Error('Image decode worker failed after input buffer transfer');
+          }
         }
       }
       imagesDecoded++;

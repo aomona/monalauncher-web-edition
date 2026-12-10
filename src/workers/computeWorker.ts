@@ -7,8 +7,6 @@ import {
   SAB_PERLIN_COORDS_INT_OFFSET,
   SAB_PERLIN_OUT_FLOAT_OFFSET,
 } from '../natives/perlin';
-import { unpackShaderIr } from '../natives/shader';
-import { translateIrToWgsl } from '../natives/wgsl';
 
 interface InitSabMsg {
   type: 'initSab';
@@ -76,7 +74,7 @@ function runSabLoop(ctrlSab: SharedArrayBuffer, dataSab: SharedArrayBuffer, work
       Atomics.notify(ctrl, base, 1);
       continue;
     }
-    Atomics.wait(ctrl, base, 0);
+    Atomics.wait(ctrl, base, state);
   }
 }
 
@@ -123,18 +121,24 @@ self.onmessage = (ev: MessageEvent<WorkerReq>) => {
   }
 
   if (msg.type === 'translateWgsl') {
-    try {
-      const ir = unpackShaderIr(new Int8Array(msg.irBytes), 0, msg.irBytes.byteLength);
-      const uniformBindingMap = msg.uniformBindings ? new Map<string, number>(msg.uniformBindings) : undefined;
-      const result = translateIrToWgsl(ir, { flipClipY: msg.flipClipY ?? true, uniformBindingMap });
-      self.postMessage({ id: msg.id, ok: true, result });
-    } catch (err) {
-      self.postMessage({
-        id: msg.id,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    void (async () => {
+      try {
+        const [{ unpackShaderIr }, { translateIrToWgsl }] = await Promise.all([
+          import('../natives/shader'),
+          import('../natives/wgsl'),
+        ]);
+        const ir = unpackShaderIr(new Int8Array(msg.irBytes), 0, msg.irBytes.byteLength);
+        const uniformBindingMap = msg.uniformBindings ? new Map<string, number>(msg.uniformBindings) : undefined;
+        const result = translateIrToWgsl(ir, { flipClipY: msg.flipClipY ?? true, uniformBindingMap });
+        self.postMessage({ id: msg.id, ok: true, result });
+      } catch (err) {
+        self.postMessage({
+          id: msg.id,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
     return;
   }
 

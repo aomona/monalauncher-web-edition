@@ -229,6 +229,63 @@ export async function getCachedFilesBatch(
   });
 }
 
+const pendingMetaWrites = new Map<string, CachedMetaRecord>();
+let metaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let metaFlushInFlight: Promise<void> | null = null;
+
+export async function flushPendingMetaWrites(): Promise<void> {
+  if (metaFlushTimer !== null) {
+    clearTimeout(metaFlushTimer);
+    metaFlushTimer = null;
+  }
+  if (metaFlushInFlight) {
+    await metaFlushInFlight;
+  }
+  if (pendingMetaWrites.size === 0) return;
+
+  const batch = Array.from(pendingMetaWrites.values());
+  pendingMetaWrites.clear();
+
+  const run = (async () => {
+    const db = await openCacheDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction([STORE_META], 'readwrite');
+        const store = tx.objectStore(STORE_META);
+        for (const rec of batch) {
+          store.put(rec);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  })();
+  metaFlushInFlight = run;
+  await run;
+  if (metaFlushInFlight === run) {
+    metaFlushInFlight = null;
+  }
+  if (pendingMetaWrites.size > 0) {
+    await flushPendingMetaWrites();
+  }
+}
+
+function enqueueMetaWrite(metaRecord: CachedMetaRecord): void {
+  pendingMetaWrites.set(metaRecord.sha1, metaRecord);
+  if (pendingMetaWrites.size >= 100) {
+    void flushPendingMetaWrites();
+  } else if (metaFlushTimer === null) {
+    metaFlushTimer = setTimeout(() => {
+      metaFlushTimer = null;
+      void flushPendingMetaWrites();
+    }, 150);
+  }
+}
+
 export async function putCachedFile(
   sha1: string,
   key: string,
@@ -241,6 +298,13 @@ export async function putCachedFile(
   const storedInOpfs = await opfsPutBytes(normalized, buffer);
   if (storedInOpfs) {
     lastUsedBackend = 'OPFS';
+    enqueueMetaWrite({
+      sha1: normalized,
+      key,
+      size: buffer.byteLength,
+      savedAt: Date.now(),
+    });
+    return;
   }
 
   const db = await openCacheDb();
@@ -256,34 +320,26 @@ export async function putCachedFile(
 
   await new Promise<void>((resolve) => {
     try {
-      if (storedInOpfs) {
-        const tx = db.transaction([STORE_META], 'readwrite');
-        tx.objectStore(STORE_META).put(metaRecord);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      } else {
-        lastUsedBackend = 'IndexedDB';
-        const fileRecord: CachedFileRecord = {
-          sha1: normalized,
-          key,
-          size: buffer.byteLength,
-          bytes: buffer,
-          savedAt,
-        };
-        const tx = db.transaction([STORE_FILES, STORE_META], 'readwrite');
-        tx.objectStore(STORE_FILES).put(fileRecord);
-        tx.objectStore(STORE_META).put(metaRecord);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => {
-          console.warn('[MineWeb Cache] Failed to store cached file:', key, tx.error?.message ?? tx.error);
-          resolve();
-        };
-        tx.onabort = () => {
-          console.warn('[MineWeb Cache] Cache write aborted (likely quota):', key, tx.error?.message ?? tx.error);
-          resolve();
-        };
-      }
+      lastUsedBackend = 'IndexedDB';
+      const fileRecord: CachedFileRecord = {
+        sha1: normalized,
+        key,
+        size: buffer.byteLength,
+        bytes: buffer,
+        savedAt,
+      };
+      const tx = db.transaction([STORE_FILES, STORE_META], 'readwrite');
+      tx.objectStore(STORE_FILES).put(fileRecord);
+      tx.objectStore(STORE_META).put(metaRecord);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => {
+        console.warn('[MineWeb Cache] Failed to store cached file:', key, tx.error?.message ?? tx.error);
+        resolve();
+      };
+      tx.onabort = () => {
+        console.warn('[MineWeb Cache] Cache write aborted (likely quota):', key, tx.error?.message ?? tx.error);
+        resolve();
+      };
     } catch (err) {
       console.warn('[MineWeb Cache] Cache write exception:', key, err);
       resolve();
@@ -292,6 +348,7 @@ export async function putCachedFile(
 }
 
 export async function getCachedMetaMap(): Promise<Map<string, CachedMetaRecord>> {
+  await flushPendingMetaWrites();
   const map = new Map<string, CachedMetaRecord>();
   const db = await openCacheDb();
   if (!db) return map;
@@ -318,6 +375,7 @@ export async function getCachedMetaMap(): Promise<Map<string, CachedMetaRecord>>
 }
 
 export async function getCacheStats(): Promise<CacheStats> {
+  await flushPendingMetaWrites();
   const empty: CacheStats = {
     fileCount: 0,
     totalBytes: 0,
@@ -362,6 +420,11 @@ export async function getCacheStats(): Promise<CacheStats> {
 }
 
 export async function clearCache(): Promise<void> {
+  pendingMetaWrites.clear();
+  if (metaFlushTimer !== null) {
+    clearTimeout(metaFlushTimer);
+    metaFlushTimer = null;
+  }
   await opfsClearCache();
   const db = await openCacheDb();
   if (!db) return;

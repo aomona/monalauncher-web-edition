@@ -1,5 +1,5 @@
 import { L } from '../i18n';
-import { getCachedFile, putCachedFile } from '../mojang/cache';
+import { getCachedFilesBatch, putCachedFile } from '../mojang/cache';
 import {
   computeSha1Hex,
   isAbortError,
@@ -12,6 +12,7 @@ export const DEFAULT_FABRIC_LOADER_VERSION = '0.20.1';
 const FABRIC_META_ORIGIN = 'https://meta.fabricmc.net';
 const FABRIC_MAVEN_ORIGIN = 'https://maven.fabricmc.net';
 const PROFILE_STORAGE_PREFIX = 'mineweb.fabricProfile.';
+const PROFILE_TTL_MS = 12 * 60 * 60 * 1000; // 12h TTL avoids 2 sequential meta.fabricmc.net calls on warm launches
 const SHA1_STORAGE_PREFIX = 'mineweb.fabricSha1.';
 
 export interface FabricDownloadBundle {
@@ -47,6 +48,7 @@ interface FabricProfileJson {
 interface CachedFabricProfile {
   loaderVersion: string;
   profile: FabricProfileJson;
+  savedAt?: number;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -130,6 +132,9 @@ async function resolveFabricProfile(
   signal?: AbortSignal,
 ): Promise<{ loaderVersion: string; profile: FabricProfileJson; fromCache: boolean }> {
   const cached = readStoredProfile(mcVersion);
+  if (cached && typeof cached.savedAt === 'number' && Date.now() - cached.savedAt < PROFILE_TTL_MS) {
+    return { loaderVersion: cached.loaderVersion, profile: cached.profile, fromCache: true };
+  }
   try {
     const loadersUrl = `${FABRIC_META_ORIGIN}/v2/versions/loader/${encodeURIComponent(mcVersion)}`;
     const { response: loadersRes } = await fetchDirectResponse(loadersUrl, signal);
@@ -152,7 +157,7 @@ async function resolveFabricProfile(
         ),
       );
     }
-    writeStoredProfile(mcVersion, { loaderVersion, profile });
+    writeStoredProfile(mcVersion, { loaderVersion, profile, savedAt: Date.now() });
     return { loaderVersion, profile, fromCache: false };
   } catch (err) {
     if (isAbortError(err)) throw err;
@@ -215,72 +220,83 @@ export async function downloadFabricLoader(options: {
   const { loaderVersion, profile } = await resolveFabricProfile(mcVersion, signal);
   const libs = profile.libraries ?? [];
   const totalBytesEstimate = libs.reduce((sum, l) => sum + (l.size ?? 0), 0);
-  const downloaded: DownloadedJar[] = [];
   let completedFiles = 0;
   let downloadedBytes = 0;
 
-  for (let idx = 0; idx < libs.length; idx++) {
-    throwIfAborted(signal);
-    const lib = libs[idx];
-    const relPath = mavenCoordToPath(lib.name);
-    const baseOrigin = (lib.url || FABRIC_MAVEN_ORIGIN).replace(/\/+$/, '');
-    const directUrl = `${baseOrigin}/${relPath}`;
-    const baseName = relPath.slice(relPath.lastIndexOf('/') + 1);
-    const vfsName = `fabric-${String(idx).padStart(2, '0')}-${baseName}`;
-    const cacheKey = `fabric/${relPath}`;
+  const metaEntries = await Promise.all(
+    libs.map(async (lib, idx) => {
+      const relPath = mavenCoordToPath(lib.name);
+      const baseOrigin = (lib.url || FABRIC_MAVEN_ORIGIN).replace(/\/+$/, '');
+      const directUrl = `${baseOrigin}/${relPath}`;
+      const baseName = relPath.slice(relPath.lastIndexOf('/') + 1);
+      const vfsName = `fabric-${String(idx).padStart(2, '0')}-${baseName}`;
+      const cacheKey = `fabric/${relPath}`;
+      const expectedSha1 = await resolveLibrarySha1(lib, directUrl, signal);
+      return { lib, directUrl, baseName, vfsName, cacheKey, expectedSha1 };
+    }),
+  );
 
-    let expectedSha1 = await resolveLibrarySha1(lib, directUrl, signal);
-    let bytes: Uint8Array | null = null;
-    let sourceOrigin = 'maven.fabricmc.net';
+  const sha1sToLookup = metaEntries
+    .map((m) => m.expectedSha1)
+    .filter((s): s is string => Boolean(s));
+  const cachedMap = sha1sToLookup.length > 0 ? await getCachedFilesBatch(sha1sToLookup) : new Map();
 
-    if (expectedSha1) {
-      const cached = await getCachedFile(expectedSha1);
-      if (cached && (!lib.size || cached.bytes.byteLength === lib.size)) {
-        bytes = new Uint8Array(cached.bytes);
-        sourceOrigin = 'cache';
+  const downloaded: DownloadedJar[] = await Promise.all(
+    metaEntries.map(async ({ lib, directUrl, baseName, vfsName, cacheKey, expectedSha1: initSha1 }) => {
+      throwIfAborted(signal);
+      let expectedSha1 = initSha1;
+      let bytes: Uint8Array | null = null;
+      let sourceOrigin = 'maven.fabricmc.net';
+
+      if (expectedSha1) {
+        const cached = cachedMap.get(expectedSha1);
+        if (cached && (!lib.size || cached.bytes.byteLength === lib.size)) {
+          bytes = new Uint8Array(cached.bytes);
+          sourceOrigin = 'cache';
+        }
       }
-    }
 
-    if (!bytes) {
-      const { response, sourceOrigin: netOrigin } = await fetchDirectResponse(directUrl, signal);
-      bytes = new Uint8Array(await response.arrayBuffer());
-      const actualSha1 = await computeSha1Hex(bytes);
-      if (expectedSha1 && actualSha1 !== expectedSha1) {
-        throw new Error(
-          `SHA-1 mismatch for Fabric library ${lib.name}: expected ${expectedSha1}, got ${actualSha1}`,
-        );
+      if (!bytes) {
+        const { response, sourceOrigin: netOrigin } = await fetchDirectResponse(directUrl, signal);
+        bytes = new Uint8Array(await response.arrayBuffer());
+        const actualSha1 = await computeSha1Hex(bytes);
+        if (expectedSha1 && actualSha1 !== expectedSha1) {
+          throw new Error(
+            `SHA-1 mismatch for Fabric library ${lib.name}: expected ${expectedSha1}, got ${actualSha1}`,
+          );
+        }
+        expectedSha1 = actualSha1;
+        writeStoredSha1(lib.name, actualSha1);
+        await putCachedFile(actualSha1, cacheKey, bytes);
+        sourceOrigin = netOrigin;
       }
-      expectedSha1 = actualSha1;
-      writeStoredSha1(lib.name, actualSha1);
-      await putCachedFile(actualSha1, cacheKey, bytes);
-      sourceOrigin = netOrigin;
-    }
 
-    downloaded.push({
-      name: lib.name,
-      vfsName,
-      sha1: expectedSha1!,
-      size: bytes.byteLength,
-      bytes,
-      sourceOrigin,
-    });
+      completedFiles++;
+      downloadedBytes += bytes.byteLength;
+      onProgress?.({
+        stage: 'libraries',
+        currentFile: baseName,
+        completedFiles,
+        totalFiles: libs.length,
+        downloadedBytes,
+        totalBytes: Math.max(totalBytesEstimate, downloadedBytes),
+        sourceOrigin,
+        message: L(
+          `Fabric Loader (${loaderVersion}) ライブラリを取得中 (${completedFiles}/${libs.length})...`,
+          `Downloading Fabric Loader (${loaderVersion}) libraries (${completedFiles}/${libs.length})...`,
+        ),
+      });
 
-    completedFiles++;
-    downloadedBytes += bytes.byteLength;
-    onProgress?.({
-      stage: 'libraries',
-      currentFile: baseName,
-      completedFiles,
-      totalFiles: libs.length,
-      downloadedBytes,
-      totalBytes: Math.max(totalBytesEstimate, downloadedBytes),
-      sourceOrigin,
-      message: L(
-        `Fabric Loader (${loaderVersion}) ライブラリを取得中 (${completedFiles}/${libs.length})...`,
-        `Downloading Fabric Loader (${loaderVersion}) libraries (${completedFiles}/${libs.length})...`,
-      ),
-    });
-  }
+      return {
+        name: lib.name,
+        vfsName,
+        sha1: expectedSha1!,
+        size: bytes.byteLength,
+        bytes,
+        sourceOrigin,
+      };
+    }),
+  );
 
   const jvmProperties: string[] = [];
   for (const arg of profile.arguments?.jvm ?? []) {

@@ -743,8 +743,10 @@ export function createGlNatives(host: MineWebCanvasHost): NativeRegistry {
 
   const singleDrawBuf = [0];
   const drawBufScratch: number[][] = [];
+  let cachedTimerQueryBits: number | null = null;
 
   function doActiveTexture(texture: number): void {
+    if (activeTexture === texture) return;
     gl().activeTexture(texture);
     activeTexture = texture;
   }
@@ -796,7 +798,9 @@ export function createGlNatives(host: MineWebCanvasHost): NativeRegistry {
   }
 
   function doBindVertexArray(id: number): void {
-    vao = vaos.get(id) ?? defaultVao;
+    const next = vaos.get(id) ?? defaultVao;
+    if (vao === next) return;
+    vao = next;
     gl().bindVertexArray(vao.object);
   }
 
@@ -891,6 +895,7 @@ export function createGlNatives(host: MineWebCanvasHost): NativeRegistry {
 
   function doUseProgram(id: number): void {
     const program = programs.get(id);
+    if (currentProgram === program && !program?.deleted) return;
     gl().useProgram(program?.object ?? null);
     if (currentProgram?.deleted && currentProgram !== program) {
       clearLocations(currentProgram);
@@ -1368,12 +1373,16 @@ export function createGlNatives(host: MineWebCanvasHost): NativeRegistry {
       const query = queries.get(id);
       if (!query) return;
       const ext = extension<TimerQueryExtension>('EXT_disjoint_timer_query_webgl2');
-      if (ext?.queryCounterEXT && target === ext.TIMESTAMP_EXT &&
-          statusNumber(gl().getQuery(target, ext.QUERY_COUNTER_BITS_EXT)) > 0) {
-        ext.queryCounterEXT(query.object, target);
-      } else {
-        query.timestamp = Math.round(performance.now() * 1_000_000);
+      if (ext?.queryCounterEXT && target === ext.TIMESTAMP_EXT) {
+        if (cachedTimerQueryBits === null) {
+          cachedTimerQueryBits = statusNumber(gl().getQuery(target, ext.QUERY_COUNTER_BITS_EXT));
+        }
+        if (cachedTimerQueryBits > 0) {
+          ext.queryCounterEXT(query.object, target);
+          return;
+        }
       }
+      query.timestamp = Math.round(performance.now() * 1_000_000);
     },
     glReadBuffer(_lib, mode: number) {
       const ctx = gl();

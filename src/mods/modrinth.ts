@@ -1,5 +1,5 @@
 import { L } from '../i18n';
-import { getCachedFile, putCachedFile } from '../mojang/cache';
+import { getCachedFilesBatch, putCachedFile } from '../mojang/cache';
 import {
   computeSha1Hex,
   isAbortError,
@@ -227,75 +227,83 @@ export async function downloadOptimizationMods(options: {
     ),
   });
 
-  const resolvedList: Array<{ spec: OptimizationModSpec; meta: ResolvedModFileMeta }> = [];
-  for (const spec of OPTIMIZATION_MOD_SPECS) {
-    throwIfAborted(signal);
-    const meta = await resolveModrinthVersionMeta(spec, mcVersion, signal);
-    if (meta) {
-      resolvedList.push({ spec, meta });
-    }
-  }
+  const resolvedRaw = await Promise.all(
+    OPTIMIZATION_MOD_SPECS.map(async (spec) => {
+      throwIfAborted(signal);
+      const meta = await resolveModrinthVersionMeta(spec, mcVersion, signal);
+      return meta ? { spec, meta } : null;
+    }),
+  );
+  const resolvedList = resolvedRaw.filter(
+    (item): item is { spec: OptimizationModSpec; meta: ResolvedModFileMeta } => item !== null,
+  );
 
   const totalCount = resolvedList.length;
   const totalBytesEstimate = resolvedList.reduce((sum, item) => sum + item.meta.size, 0);
-  const mods: MountedModJar[] = [];
+  const cachedMap =
+    resolvedList.length > 0
+      ? await getCachedFilesBatch(resolvedList.map((item) => item.meta.sha1))
+      : new Map();
   let completedFiles = 0;
   let downloadedBytes = 0;
 
-  for (const { spec, meta } of resolvedList) {
-    throwIfAborted(signal);
-    let bytes: Uint8Array | null = null;
-    let sourceOrigin: SourceOrigin = 'cdn.modrinth.com';
+  const mods: MountedModJar[] = await Promise.all(
+    resolvedList.map(async ({ spec, meta }) => {
+      throwIfAborted(signal);
+      let bytes: Uint8Array | null = null;
+      let sourceOrigin: SourceOrigin = 'cdn.modrinth.com';
 
-    const cached = await getCachedFile(meta.sha1);
-    if (cached && (!meta.size || cached.bytes.byteLength === meta.size)) {
-      bytes = new Uint8Array(cached.bytes);
-      sourceOrigin = 'cache';
-    }
-
-    if (!bytes) {
-      const { response, sourceOrigin: netOrigin } = await fetchDirectResponse(meta.url, signal);
-      bytes = new Uint8Array(await response.arrayBuffer());
-      const actualSha1 = await computeSha1Hex(bytes);
-      if (actualSha1 !== meta.sha1) {
-        throw new Error(
-          L(
-            `SHA-1 検証エラー (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
-            `SHA-1 verification error (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
-          ),
-        );
+      const cached = cachedMap.get(meta.sha1);
+      if (cached && (!meta.size || cached.bytes.byteLength === meta.size)) {
+        bytes = new Uint8Array(cached.bytes);
+        sourceOrigin = 'cache';
       }
-      await putCachedFile(meta.sha1, `modrinth/${spec.slug}/${meta.filename}`, bytes);
-      sourceOrigin = netOrigin;
-    }
 
-    const safeFileName =
-      meta.filename.replace(/[^a-zA-Z0-9._-]/g, '_') || `${spec.slug}.jar`;
-    mods.push({
-      id: meta.sha1,
-      fileName: safeFileName,
-      modId: spec.slug,
-      name: spec.name,
-      version: meta.versionNumber,
-      bytes,
-    });
+      if (!bytes) {
+        const { response, sourceOrigin: netOrigin } = await fetchDirectResponse(meta.url, signal);
+        bytes = new Uint8Array(await response.arrayBuffer());
+        const actualSha1 = await computeSha1Hex(bytes);
+        if (actualSha1 !== meta.sha1) {
+          throw new Error(
+            L(
+              `SHA-1 検証エラー (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
+              `SHA-1 verification error (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
+            ),
+          );
+        }
+        await putCachedFile(meta.sha1, `modrinth/${spec.slug}/${meta.filename}`, bytes);
+        sourceOrigin = netOrigin;
+      }
 
-    completedFiles++;
-    downloadedBytes += bytes.byteLength;
-    onProgress?.({
-      stage: 'libraries',
-      currentFile: safeFileName,
-      completedFiles,
-      totalFiles: totalCount,
-      downloadedBytes,
-      totalBytes: Math.max(totalBytesEstimate, downloadedBytes),
-      sourceOrigin,
-      message: L(
-        `Modrinth 軽量化 Mod を取得中: ${spec.name} (${completedFiles}/${totalCount})...`,
-        `Downloading optimization mod from Modrinth: ${spec.name} (${completedFiles}/${totalCount})...`,
-      ),
-    });
-  }
+      const safeFileName =
+        meta.filename.replace(/[^a-zA-Z0-9._-]/g, '_') || `${spec.slug}.jar`;
+
+      completedFiles++;
+      downloadedBytes += bytes.byteLength;
+      onProgress?.({
+        stage: 'libraries',
+        currentFile: safeFileName,
+        completedFiles,
+        totalFiles: totalCount,
+        downloadedBytes,
+        totalBytes: Math.max(totalBytesEstimate, downloadedBytes),
+        sourceOrigin,
+        message: L(
+          `Modrinth 軽量化 Mod を取得中: ${spec.name} (${completedFiles}/${totalCount})...`,
+          `Downloading optimization mod from Modrinth: ${spec.name} (${completedFiles}/${totalCount})...`,
+        ),
+      });
+
+      return {
+        id: meta.sha1,
+        fileName: safeFileName,
+        modId: spec.slug,
+        name: spec.name,
+        version: meta.versionNumber,
+        bytes,
+      };
+    }),
+  );
 
   return mods;
 }

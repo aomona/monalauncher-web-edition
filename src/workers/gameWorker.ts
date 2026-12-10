@@ -4,7 +4,8 @@ import {
   normalizeHeadersRecord,
 } from '../extension/bridge';
 import { L, setLocale } from '../i18n';
-import { installConsoleLogCapture, runMinecraftRuntime } from '../launcher/boot';
+import { runMinecraftRuntime } from '../launcher/boot';
+import { installConsoleLogCapture } from '../launcher/logCapture';
 import { ensureStorageReady } from '../mojang/cache';
 import type {
   AudioOutputDeviceInfo,

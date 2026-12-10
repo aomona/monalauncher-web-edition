@@ -1,6 +1,6 @@
 import { L, onLocaleChange } from '../i18n';
 import type { MineWebRuntimeStats, VfsBridge } from '../natives/contracts';
-import type { LogEntry } from '../launcher/boot';
+import type { LogEntry } from '../launcher/logCapture';
 import { createFileManagerModal } from './fileManager';
 import { getStoredRenderScale, parseRenderScale, setRenderScale } from './renderScale';
 

@@ -1,5 +1,5 @@
-import { extensionFetch, extensionFetchRaw } from '../extension/bridge';
-import { getLocale, L } from '../i18n';
+import { extensionFetch } from '../extension/bridge';
+import { L } from '../i18n';
 import { createAllWebNatives } from '../natives/index';
 import { initWebGpuSession } from '../natives/webgpu';
 import { initWebGpuRenderWorker, type WebGpuWorkerHandle } from '../natives/webgpuProxy';
@@ -10,39 +10,25 @@ import { getActiveCacheBackend, getCachedFile } from '../mojang/cache';
 import { fetchAndCacheResourceObject } from '../mojang/downloader';
 import type {
   MineWebCanvasHost,
-  MineWebRuntimeStats,
   NativeRegistry,
-  VfsBridge,
-  VfsEntry,
-  VfsOp,
   WebGpuSession,
   WorkerAudioBridge,
-  WorkerDiagnostics,
   WorkerInputBridge,
 } from '../natives/contracts';
 import type { MinecraftDownloadBundle } from '../mojang/downloader';
 import type { AuthProfile, NetworkSettings } from '../mojang/auth';
 import type { FabricDownloadBundle } from '../mods/fabric';
 import type { ModLoaderType, MountedModJar } from '../mods/store';
-import { isEulaAccepted } from '../ui/eula';
 import {
   getStoredGraphicsBackend,
   type GraphicsBackendPreference,
   type ResolvedGraphicsBackend,
 } from '../ui/graphicsBackend';
-import {
-  getStoredExecutionMode,
-  isGameWorkerSupported,
-  type ExecutionModePreference,
-} from '../ui/workerMode';
-import { getEffectiveDpr } from '../ui/renderScale';
 import type { ComputePool } from '../workers/computePool';
-import {
-  attachMainInputHost,
-  createMainAudioHost,
-  getCanvasMetricsSnapshot,
-} from '../workers/mainBridge';
-import type { WorkerToMainMessage } from '../workers/protocol';
+import type { BootCallbacks } from './launch';
+import type { BootStage, LogEntry } from './logCapture';
+export { installConsoleLogCapture, type BootStage, type LogEntry } from './logCapture';
+export type { BootCallbacks, LaunchOptions } from './launch';
 
 export const CHEERPJ_BASE_URL = 'https://cjrtnc.leaningtech.com/5.0';
 export const CHEERPJ_LOADER_URL = `${CHEERPJ_BASE_URL}/loader.js`;
@@ -70,51 +56,6 @@ const MINEWEB_LOG4J2_XML = `<?xml version="1.0" encoding="UTF-8"?>
     </Loggers>
 </Configuration>
 `;
-
-export type BootStage =
-  | 'loading-runtime'
-  | 'fetching-shim'
-  | 'init-jvm'
-  | 'mounting-vfs'
-  | 'starting-main'
-  | 'running'
-  | 'exited';
-
-export interface LogEntry {
-  timestamp: number;
-  level: 'info' | 'warn' | 'error';
-  source: 'jvm' | 'launcher' | 'native';
-  message: string;
-}
-
-export interface BootCallbacks {
-  onStage?: (stage: BootStage, detail: string) => void;
-  onStats?: (stats: Partial<MineWebRuntimeStats>) => void;
-  onLog?: (entry: LogEntry) => void;
-  onWindowTitle?: (title: string) => void;
-  onPointerLockChange?: (locked: boolean) => void;
-  onFrameSwapped?: () => void;
-  onDiagnostics?: (diag: Partial<WorkerDiagnostics>) => void;
-  onOpenFileManager?: (path: string) => void;
-  onVfsBridgeReady?: (bridge: VfsBridge) => void;
-  onGamepadChange?: (connected: boolean, name?: string) => void;
-}
-
-export interface LaunchOptions {
-  bundle: MinecraftDownloadBundle;
-  loader?: ModLoaderType;
-  graphicsBackend?: GraphicsBackendPreference;
-  executionMode?: ExecutionModePreference;
-  fabric?: FabricDownloadBundle | null;
-  mods?: MountedModJar[];
-  auth: AuthProfile;
-  network?: NetworkSettings;
-  canvas: HTMLCanvasElement;
-  width: number;
-  height: number;
-  onCanvasTransferred?: () => void;
-  callbacks?: BootCallbacks;
-}
 
 export interface RuntimeLaunchOptions {
   bundle: MinecraftDownloadBundle;
@@ -269,89 +210,6 @@ declare global {
 
 let cheerpjScriptPromise: Promise<void> | null = null;
 let cheerpjInitialized = false;
-
-function formatConsoleArg(arg: unknown): string {
-  if (typeof arg === 'string') return arg;
-  if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint') {
-    return String(arg);
-  }
-  if (arg === null) return 'null';
-  if (arg === undefined) return 'undefined';
-  if (arg instanceof Error) {
-    return arg.stack || `${arg.name}: ${arg.message}`;
-  }
-  try {
-    return JSON.stringify(arg, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
-  } catch {
-    return String(arg);
-  }
-}
-
-export function installConsoleLogCapture(onLog: (entry: LogEntry) => void): () => void {
-  const origLog = console.log.bind(console);
-  const origWarn = console.warn.bind(console);
-  const origError = console.error.bind(console);
-  let insideCapture = false;
-
-  const forward = (level: 'info' | 'warn' | 'error', args: unknown[]): void => {
-    if (insideCapture) return;
-    insideCapture = true;
-    try {
-      const msg = args.map(formatConsoleArg).join(' ');
-      if (msg.trim().length > 0) {
-        const mw = globalThis as unknown as {
-          __mwSetWorldLoading?: (v: boolean) => void;
-          __mwSetInWorld?: (v: boolean) => void;
-          __mwIsWorldLoading?: boolean;
-          __mwWorldLoadLoggedInAt?: number;
-          __mwLevelLoadingAt?: number;
-        };
-        if (msg.includes('Starting integrated minecraft server')) {
-          mw.__mwIsWorldLoading = true;
-          mw.__mwWorldLoadLoggedInAt = 0;
-          mw.__mwLevelLoadingAt = 0;
-          mw.__mwSetWorldLoading?.(true);
-        } else if (msg.includes('logged in with entity')) {
-          mw.__mwWorldLoadLoggedInAt = Date.now();
-          mw.__mwSetInWorld?.(true);
-        } else if (msg.includes('Stopping server')) {
-          mw.__mwIsWorldLoading = false;
-          mw.__mwWorldLoadLoggedInAt = 0;
-          mw.__mwLevelLoadingAt = 0;
-          mw.__mwSetWorldLoading?.(false);
-          mw.__mwSetInWorld?.(false);
-        }
-        onLog({
-          timestamp: Date.now(),
-          level,
-          source: 'jvm',
-          message: msg,
-        });
-      }
-    } finally {
-      insideCapture = false;
-    }
-  };
-
-  console.log = (...args: unknown[]) => {
-    origLog(...args);
-    forward('info', args);
-  };
-  console.warn = (...args: unknown[]) => {
-    origWarn(...args);
-    forward('warn', args);
-  };
-  console.error = (...args: unknown[]) => {
-    origError(...args);
-    forward('error', args);
-  };
-
-  return () => {
-    console.log = origLog;
-    console.warn = origWarn;
-    console.error = origError;
-  };
-}
 
 let jitOverflowGuardInstalled = false;
 let jitOverflowFallbackCb: ((name: string, len: number) => void) | undefined;
@@ -1912,6 +1770,23 @@ export async function runMinecraftRuntime(
     onGamepadChange: callbacks?.onGamepadChange,
   };
 
+  // Kick off CheerpJ loader, shim JARs, and shader cache preload in parallel with WebGPU worker init
+  const isFabric = options.loader === 'fabric' && Boolean(options.fabric);
+  const preloadRuntimePromise = Promise.all([
+    ensureCheerpJLoader(callbacks?.onLog),
+    fetchPublicJar(LWJGL_SHIM_JAR_URL, 'lwjgl-web-shim.jar'),
+    isFabric ? fetchPublicJar(GAME_SHIM_JAR_URL, 'mineweb-game-shim.jar') : Promise.resolve(null),
+    isFabric ? fetchPublicJar(COMPAT_FABRIC_JAR_URL, 'mineweb-compat-fabric.jar') : Promise.resolve(null),
+    !isFabric ? fetchPublicJar(COMPAT_VANILLA_JAR_URL, 'mineweb-compat-vanilla.jar') : Promise.resolve(null),
+    graphicsPref !== 'webgl2'
+      ? fetchPublicJar(
+          isFabric ? WEBGPU_FABRIC_JAR_URL : WEBGPU_SHIM_JAR_URL,
+          isFabric ? 'mineweb-webgpu-fabric.jar' : 'mineweb-webgpu-shim.jar',
+        ).catch(() => null)
+      : Promise.resolve(null),
+    preloadShaderCache(),
+  ]);
+
   if (graphicsPref === 'auto' || graphicsPref === 'webgpu') {
     if (
       typeof document === 'undefined' &&
@@ -1996,22 +1871,17 @@ export async function runMinecraftRuntime(
     }
   }
 
-  const isFabric = options.loader === 'fabric' && Boolean(options.fabric);
   setStage('loading-runtime', L('CheerpJ 5.0 と lwjgl-web-shim.jar を準備中...', 'Preparing CheerpJ 5.0 and lwjgl-web-shim.jar...'));
-  const [, shimBytes, gameShimBytes, compatFabricBytes, compatVanillaBytes, webgpuJarBytes] = await Promise.all([
-    ensureCheerpJLoader(callbacks?.onLog),
-    fetchPublicJar(LWJGL_SHIM_JAR_URL, 'lwjgl-web-shim.jar'),
-    isFabric ? fetchPublicJar(GAME_SHIM_JAR_URL, 'mineweb-game-shim.jar') : Promise.resolve(null),
-    isFabric ? fetchPublicJar(COMPAT_FABRIC_JAR_URL, 'mineweb-compat-fabric.jar') : Promise.resolve(null),
-    !isFabric ? fetchPublicJar(COMPAT_VANILLA_JAR_URL, 'mineweb-compat-vanilla.jar') : Promise.resolve(null),
+  const [, shimBytes, gameShimBytes, compatFabricBytes, compatVanillaBytes, eagerWebgpuJarBytes] =
+    await preloadRuntimePromise;
+  const webgpuJarBytes =
     resolvedGraphics === 'webgpu'
-      ? fetchPublicJar(
+      ? eagerWebgpuJarBytes ??
+        (await fetchPublicJar(
           isFabric ? WEBGPU_FABRIC_JAR_URL : WEBGPU_SHIM_JAR_URL,
           isFabric ? 'mineweb-webgpu-fabric.jar' : 'mineweb-webgpu-shim.jar',
-        )
-      : Promise.resolve(null),
-    preloadShaderCache(),
-  ]);
+        ))
+      : null;
 
   setStage(
     'fetching-shim',
@@ -2413,334 +2283,5 @@ export async function runMinecraftRuntime(
     return { exitCode };
   } finally {
     webGpuWorker?.terminate();
-  }
-}
-
-export async function launchMinecraft263(
-  options: LaunchOptions,
-): Promise<{ exitCode: number }> {
-  if (!isEulaAccepted()) {
-    throw new Error(
-      L(
-        'Minecraft EULA に同意していないため起動できません。',
-        'Cannot launch without accepting the Minecraft EULA.',
-      ),
-    );
-  }
-
-  if (cheerpjInitialized) {
-    throw new Error(
-      L(
-        'CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
-        'CheerpJ 5.0 JVM can only be initialized once per page session. Reload the page to launch again.',
-      ),
-    );
-  }
-
-  const { canvas, width, height, callbacks } = options;
-
-  // Ensure canvas is mounted in DOM and has non-zero dimensions BEFORE JVM startup / transferControlToOffscreen
-  if (!canvas.isConnected) {
-    throw new Error(
-      L(
-        '<canvas id="mc-canvas"> が DOM に接続されていません。',
-        '<canvas id="mc-canvas"> is not connected to the DOM.',
-      ),
-    );
-  }
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) {
-    throw new Error(
-      L(
-        '<canvas id="mc-canvas"> の表示サイズが 0 です。ゲームビューを表示してから起動してください。',
-        '<canvas id="mc-canvas"> has zero visible size. Show the game view before launching.',
-      ),
-    );
-  }
-  const dpr = getEffectiveDpr();
-  const launchWidth =
-    rect.width > 0 ? Math.max(320, Math.round(rect.width * dpr)) : Math.max(320, width || 854);
-  const launchHeight =
-    rect.height > 0 ? Math.max(240, Math.round(rect.height * dpr)) : Math.max(240, height || 480);
-  if (canvas.width !== launchWidth || canvas.height !== launchHeight) {
-    canvas.width = launchWidth;
-    canvas.height = launchHeight;
-  }
-
-  const execPref = options.executionMode ?? getStoredExecutionMode();
-  const workerSupported = isGameWorkerSupported();
-  if (execPref === 'worker' && !workerSupported) {
-    throw new Error(
-      L(
-        'Dedicated Worker (OffscreenCanvas) がこのブラウザでサポートされていません。実行モードを「Auto」または「Main Thread」に変更してください。',
-        'Dedicated Worker (OffscreenCanvas) is not supported in this browser. Switch Execution Mode to "Auto" or "Main Thread".',
-      ),
-    );
-  }
-
-  const useWorker = (execPref === 'auto' || execPref === 'worker') && workerSupported;
-  const g = globalThis as unknown as {
-    __mwExecutionMode?: string;
-    __mwWorkerDiag?: Partial<WorkerDiagnostics>;
-    __mwWebGpuErrors?: number;
-    __mwWebGpuErrorLogs?: string[];
-    __mwOpfsEnabled?: boolean;
-    __mwComputeStats?: {
-      workerCount: number;
-      sabReady: boolean;
-      imagesDecoded: number;
-      shadersTranslated: number;
-    };
-  };
-
-  if (!useWorker) {
-    g.__mwExecutionMode = 'main';
-    return await runMinecraftRuntime({
-      bundle: options.bundle,
-      loader: options.loader,
-      graphicsBackend: options.graphicsBackend ?? getStoredGraphicsBackend(),
-      fabric: options.fabric,
-      mods: options.mods,
-      auth: options.auth,
-      network: options.network,
-      canvas,
-      launchWidth,
-      launchHeight,
-      callbacks,
-    });
-  }
-
-  cheerpjInitialized = true;
-  g.__mwExecutionMode = 'worker';
-  callbacks?.onStage?.(
-    'loading-runtime',
-    L(
-      'Dedicated Game Worker (OffscreenCanvas) を起動中...',
-      'Starting Dedicated Game Worker (OffscreenCanvas)...',
-    ),
-  );
-
-  const initialMetrics = getCanvasMetricsSnapshot(canvas, {
-    width: launchWidth,
-    height: launchHeight,
-  });
-  const offscreenCanvas = canvas.transferControlToOffscreen();
-  options.onCanvasTransferred?.();
-
-  const worker = new Worker(new URL('../workers/gameWorker.ts', import.meta.url), {
-    type: 'module',
-  });
-  const inputHost = attachMainInputHost(canvas, worker, {
-    onOpenFileManager: callbacks?.onOpenFileManager,
-    onGamepadChange: callbacks?.onGamepadChange,
-  });
-  const audioHost = createMainAudioHost(worker);
-  // Pre-warm AudioContext during the Launch button click gesture so Web Audio starts
-  // unlocked and survives later asynchronous alcOpenDevice / resource-pack reloads.
-  audioHost.warmUp();
-
-  let nextWorkerVfsId = 1;
-  const pendingWorkerVfs = new Map<
-    number,
-    {
-      resolve: (msg: Extract<WorkerToMainMessage, { type: 'vfsRes' }>) => void;
-      reject: (err: Error) => void;
-    }
-  >();
-  const sendWorkerVfs = (
-    op: VfsOp,
-    path: string,
-    data?: Uint8Array,
-  ): Promise<Extract<WorkerToMainMessage, { type: 'vfsRes' }>> =>
-    new Promise((resolve, reject) => {
-      const id = nextWorkerVfsId++;
-      pendingWorkerVfs.set(id, { resolve, reject });
-      const copy = data ? data.slice() : undefined;
-      worker.postMessage(
-        { type: 'vfsReq', id, op, path, data: copy },
-        copy && copy.byteLength > 0 ? [copy.buffer] : [],
-      );
-    });
-
-  const workerVfsBridge: VfsBridge = {
-    async list(path: string) {
-      const res = await sendWorkerVfs('list', path);
-      return { path: res.path ?? '/files/.minecraft', entries: (res.entries ?? []) as VfsEntry[] };
-    },
-    async read(path: string) {
-      const res = await sendWorkerVfs('read', path);
-      return { name: res.name ?? 'download', data: res.data ?? new Uint8Array(0) };
-    },
-    async write(path: string, data: Uint8Array) {
-      await sendWorkerVfs('write', path, data);
-    },
-    async delete(path: string) {
-      await sendWorkerVfs('delete', path);
-    },
-    async mkdir(path: string) {
-      await sendWorkerVfs('mkdir', path);
-    },
-  };
-  callbacks?.onVfsBridgeReady?.(workerVfsBridge);
-
-  try {
-    return await new Promise<{ exitCode: number }>((resolve, reject) => {
-      let settled = false;
-
-      worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
-        const msg = ev.data;
-        if (!msg || typeof msg !== 'object') return;
-        if (inputHost.handleControlMessage(msg)) return;
-
-        switch (msg.type) {
-          case 'vfsRes': {
-            const p = pendingWorkerVfs.get(msg.id);
-            if (p) {
-              pendingWorkerVfs.delete(msg.id);
-              if (msg.ok) {
-                p.resolve(msg);
-              } else {
-                p.reject(new Error(msg.error || 'VFS request failed'));
-              }
-            }
-            break;
-          }
-          case 'audio':
-            audioHost.handleCommand(msg.command);
-            break;
-          case 'audioBatch':
-            for (const cmd of msg.commands) {
-              audioHost.handleCommand(cmd);
-            }
-            break;
-          case 'extFetch':
-            void extensionFetchRaw(msg.url, {
-              method: msg.method,
-              headers: msg.headers,
-              rawBodyBytes: msg.body,
-            }).then(
-              (res) => {
-                if (settled) return;
-                const transferBody =
-                  res.body.byteOffset === 0 &&
-                  res.body.byteLength === res.body.buffer.byteLength &&
-                  res.body.buffer instanceof ArrayBuffer
-                    ? res.body
-                    : res.body.slice();
-                worker.postMessage(
-                  {
-                    type: 'extFetchResult',
-                    id: msg.id,
-                    ok: true,
-                    status: res.status,
-                    statusText: res.statusText,
-                    headers: res.headers,
-                    body: transferBody,
-                  },
-                  transferBody.byteLength > 0 ? [transferBody.buffer] : [],
-                );
-              },
-              (err) => {
-                if (settled) return;
-                worker.postMessage({
-                  type: 'extFetchResult',
-                  id: msg.id,
-                  ok: false,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-              },
-            );
-            break;
-          case 'stage':
-            callbacks?.onStage?.(msg.stage, msg.detail);
-            break;
-          case 'stats':
-            callbacks?.onStats?.(msg.stats);
-            break;
-          case 'log':
-            callbacks?.onLog?.(msg.entry);
-            break;
-          case 'windowTitle':
-            callbacks?.onWindowTitle?.(msg.title);
-            break;
-          case 'pointerLockChange':
-            callbacks?.onPointerLockChange?.(msg.locked);
-            break;
-          case 'frameSwapped':
-            callbacks?.onFrameSwapped?.();
-            break;
-          case 'diagnostics':
-            g.__mwWorkerDiag = { ...(g.__mwWorkerDiag ?? {}), ...msg.diag };
-            if (msg.diag.webGpuErrors !== undefined) g.__mwWebGpuErrors = msg.diag.webGpuErrors;
-            if (msg.diag.webGpuErrorLogs !== undefined) g.__mwWebGpuErrorLogs = msg.diag.webGpuErrorLogs;
-            if (msg.diag.opfsEnabled !== undefined) g.__mwOpfsEnabled = msg.diag.opfsEnabled;
-            if (msg.diag.computeWorkers !== undefined) {
-              g.__mwComputeStats = {
-                workerCount: msg.diag.computeWorkers,
-                sabReady: Boolean(msg.diag.sabReady),
-                imagesDecoded: msg.diag.imagesDecodedInPool ?? 0,
-                shadersTranslated: msg.diag.shadersTranslatedInPool ?? 0,
-              };
-            }
-            callbacks?.onDiagnostics?.(msg.diag);
-            break;
-          case 'exited':
-            if (!settled) {
-              settled = true;
-              resolve({ exitCode: msg.exitCode });
-            }
-            break;
-          case 'error':
-            if (!settled) {
-              settled = true;
-              reject(new Error(msg.message));
-            }
-            break;
-        }
-      };
-
-      worker.onerror = (err) => {
-        if (!settled) {
-          settled = true;
-          reject(new Error(err.message || 'Dedicated Game Worker error'));
-        }
-      };
-
-      worker.onmessageerror = () => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('Dedicated Game Worker message deserialization error'));
-        }
-      };
-
-      worker.postMessage(
-        {
-          type: 'launch',
-          config: {
-            bundle: options.bundle,
-            loader: options.loader,
-            graphicsBackend: options.graphicsBackend ?? getStoredGraphicsBackend(),
-            fabric: options.fabric,
-            mods: options.mods,
-            auth: options.auth,
-            network: options.network,
-            width: launchWidth,
-            height: launchHeight,
-            offscreenCanvas,
-            initialMetrics,
-            audioStateSab: audioHost.audioStateSab,
-            pageUrlSearch: typeof window !== 'undefined' ? window.location.search : '',
-            pageOrigin: typeof window !== 'undefined' ? window.location.origin : '',
-            devicePixelRatio: dpr,
-            locale: getLocale(),
-          },
-        },
-        [offscreenCanvas],
-      );
-    });
-  } finally {
-    inputHost.dispose();
-    audioHost.dispose();
-    worker.terminate();
   }
 }

@@ -34,7 +34,9 @@ interface FaceRecord {
   pixelWidth: number;
   pixelHeight: number;
   charmap: CharmapEntry[];
+  lastCharmapIdx: number;
   metricsCache: Map<number, [number, number, number, number, number]>;
+  bitmapCache: Map<number, Int8Array<ArrayBuffer>>;
 }
 
 function buildSortedCharmap(font: OpenTypeFont): CharmapEntry[] {
@@ -168,7 +170,7 @@ export function createFreeTypeNatives(): NativeRegistry {
       try {
         const copy = new Uint8Array(len);
         copy.set(new Uint8Array(slab.buffer, slab.byteOffset + offset, len));
-        const font = parseOpenTypeFont(copy.buffer);
+        const font = parseOpenTypeFont(copy.buffer, { lowMemory: true });
         const charmap = buildSortedCharmap(font);
         const id = nextFaceId++;
         faces.set(id, {
@@ -178,7 +180,9 @@ export function createFreeTypeNatives(): NativeRegistry {
           pixelWidth: 16,
           pixelHeight: 16,
           charmap,
+          lastCharmapIdx: 0,
           metricsCache: new Map(),
+          bitmapCache: new Map(),
         });
         return id;
       } catch {
@@ -214,6 +218,7 @@ export function createFreeTypeNatives(): NativeRegistry {
         record.pixelWidth = resolvedW;
         record.pixelHeight = resolvedH;
         record.metricsCache.clear();
+        record.bitmapCache.clear();
       }
       return 0;
     },
@@ -235,6 +240,7 @@ export function createFreeTypeNatives(): NativeRegistry {
         return 0;
       }
       const first = record.charmap[0];
+      record.lastCharmapIdx = 0;
       if (outGlyphIndex && outGlyphIndex.length > 0) {
         outGlyphIndex[0] = first.gid;
       }
@@ -249,25 +255,33 @@ export function createFreeTypeNatives(): NativeRegistry {
     ): number {
       const record = faces.get(asLongNumber(face));
       const map = record?.charmap;
-      if (!map || map.length === 0) {
+      if (!record || !map || map.length === 0) {
         if (outGlyphIndex && outGlyphIndex.length > 0) outGlyphIndex[0] = 0;
         return 0;
       }
       const target = asLongNumber(charCode);
-      let lo = 0;
-      let hi = map.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (map[mid].cp <= target) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
+      const prevIdx = record.lastCharmapIdx;
+      let lo: number;
+      if (prevIdx >= 0 && prevIdx < map.length && map[prevIdx].cp === target) {
+        lo = prevIdx + 1;
+      } else {
+        lo = 0;
+        let hi = map.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (map[mid].cp <= target) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
         }
       }
       if (lo >= map.length) {
+        record.lastCharmapIdx = map.length;
         if (outGlyphIndex && outGlyphIndex.length > 0) outGlyphIndex[0] = 0;
         return 0;
       }
+      record.lastCharmapIdx = lo;
       const entry = map[lo];
       if (outGlyphIndex && outGlyphIndex.length > 0) {
         outGlyphIndex[0] = entry.gid;
@@ -297,6 +311,14 @@ export function createFreeTypeNatives(): NativeRegistry {
         if (cached) {
           lastGlyphBitmap = new Int8Array(0);
           writeMetrics(outMetrics, cached);
+          return 0;
+        }
+      } else {
+        const cachedMetrics = record.metricsCache.get(glyphIndex);
+        const cachedBmp = record.bitmapCache.get(glyphIndex);
+        if (cachedMetrics && cachedBmp) {
+          lastGlyphBitmap = cachedBmp;
+          writeMetrics(outMetrics, cachedMetrics);
           return 0;
         }
       }
@@ -343,16 +365,13 @@ export function createFreeTypeNatives(): NativeRegistry {
       const ctx = ensureRasterContext(boxW, boxH);
       ctx.clearRect(0, 0, boxW, boxH);
 
-      const drawPath = glyph.getPath(
-        originX,
-        originY,
-        record.pixelHeight,
-        { xScale, yScale },
-        record.font,
-      );
-      drawPath.fill = '#ffffff';
-      drawPath.stroke = null;
-      drawPath.draw(ctx as unknown as CanvasRenderingContext2D);
+      // Reuse zeroPath via Canvas2D translate instead of rebuilding glyph.getPath() a second time
+      ctx.save();
+      ctx.translate(originX, originY);
+      zeroPath.fill = '#ffffff';
+      zeroPath.stroke = null;
+      zeroPath.draw(ctx as unknown as CanvasRenderingContext2D);
+      ctx.restore();
 
       const imageData = ctx.getImageData(0, 0, boxW, boxH);
       const pixels = imageData.data;
@@ -396,19 +415,20 @@ export function createFreeTypeNatives(): NativeRegistry {
       record.metricsCache.set(glyphIndex, metrics);
       writeMetrics(outMetrics, metrics);
 
-      if (metricsOnly) {
-        lastGlyphBitmap = new Int8Array(0);
-      } else {
-        const alpha = new Uint8Array(width * rows);
-        for (let ry = 0; ry < rows; ry++) {
-          const srcRow = ((minY + ry) * boxW + minX) * 4;
-          const dstRow = ry * width;
-          for (let rx = 0; rx < width; rx++) {
-            alpha[dstRow + rx] = pixels[srcRow + rx * 4 + 3];
-          }
+      const alpha = new Uint8Array(width * rows);
+      for (let ry = 0; ry < rows; ry++) {
+        const srcRow = ((minY + ry) * boxW + minX) * 4;
+        const dstRow = ry * width;
+        for (let rx = 0; rx < width; rx++) {
+          alpha[dstRow + rx] = pixels[srcRow + rx * 4 + 3];
         }
-        lastGlyphBitmap = new Int8Array(alpha.buffer, alpha.byteOffset, alpha.byteLength);
       }
+      const bmp = new Int8Array(alpha.buffer, alpha.byteOffset, alpha.byteLength);
+      if (record.bitmapCache.size >= 512) {
+        record.bitmapCache.clear();
+      }
+      record.bitmapCache.set(glyphIndex, bmp);
+      lastGlyphBitmap = metricsOnly ? new Int8Array(0) : bmp;
 
       return 0;
     },

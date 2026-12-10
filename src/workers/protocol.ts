@@ -13,7 +13,7 @@ import type {
 } from '../natives/contracts';
 import type { GraphicsBackendPreference } from '../ui/graphicsBackend';
 import type { Locale } from '../i18n';
-import type { BootStage, LogEntry } from '../launcher/boot';
+import type { BootStage, LogEntry } from '../launcher/logCapture';
 
 export const AUDIO_SAB_SLOTS = 1024;
 export const AUDIO_SAB_STRIDE = 4; // [sourceId, state, processedTotal, seq]

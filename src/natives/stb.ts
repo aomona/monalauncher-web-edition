@@ -38,7 +38,7 @@ export function createStbNatives(computePool?: ComputePool): NativeRegistry {
         const bytesCopy = new Uint8Array(len);
         bytesCopy.set(view);
         return computePool
-          .decodeImage(bytesCopy, desiredComp)
+          .decodeImage(bytesCopy, desiredComp, true)
           .then((res) => {
             if (outXYComp && outXYComp.length >= 3) {
               outXYComp[0] = res.width;
