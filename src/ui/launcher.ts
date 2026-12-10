@@ -4,6 +4,8 @@ import {
   EXTENSION_CHROME_STORE_PUBLISHED,
   EXTENSION_CHROME_STORE_URL,
   EXTENSION_DOWNLOAD_URL,
+  EXTENSION_FIREFOX_AMO_PUBLISHED,
+  EXTENSION_FIREFOX_AMO_URL,
   EXTENSION_FIREFOX_DOWNLOAD_URL,
   getExtensionStatus,
   hasExtensionDomMarker,
@@ -356,10 +358,25 @@ export function createLauncherView(
 
     const browserInfo = detectBrowserInfo();
     const hasChromeStore = EXTENSION_CHROME_STORE_PUBLISHED && Boolean(EXTENSION_CHROME_STORE_URL);
+    const hasFirefoxAmo = EXTENSION_FIREFOX_AMO_PUBLISHED && Boolean(EXTENSION_FIREFOX_AMO_URL);
+    const firefoxAmoUrl = isEnglish()
+      ? EXTENSION_FIREFOX_AMO_URL.replace('/ja/', '/en-US/')
+      : EXTENSION_FIREFOX_AMO_URL;
     const langToggleLabel = isEnglish() ? '日本語' : 'English';
 
     const renderPrimaryExtCtaHtml = (idAttr: string): string => {
       if (browserInfo.family === 'firefox') {
+        if (hasFirefoxAmo) {
+          return `<a
+            ${idAttr}
+            href="${escapeHtml(firefoxAmoUrl)}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="ml-btn ml-btn-primary ml-btn-sm"
+          >
+            ${L('Firefox Add-ons で追加', 'Add from Firefox Add-ons')} &#8599;
+          </a>`;
+        }
         return `<a
           ${idAttr}
           href="${EXTENSION_FIREFOX_DOWNLOAD_URL}"

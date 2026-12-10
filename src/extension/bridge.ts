@@ -34,7 +34,7 @@ export const EXTENSION_CHROME_STORE_URL =
 export const EXTENSION_CHROME_STORE_PUBLISHED = true;
 export const EXTENSION_FIREFOX_AMO_URL =
   'https://addons.mozilla.org/ja/firefox/addon/monalauncher-web-helper/';
-export const EXTENSION_FIREFOX_AMO_PUBLISHED = false;
+export const EXTENSION_FIREFOX_AMO_PUBLISHED = true;
 
 export type BrowserFamily = 'chrome' | 'edge' | 'firefox' | 'safari' | 'other';
 

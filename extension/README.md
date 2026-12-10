@@ -5,17 +5,21 @@
 ## インストール手順
 
 ### Chrome / Edge / Brave (Chromium 系)
-1. ランチャー画面から `monalauncher-web-helper.zip` をダウンロードし、任意のフォルダへ展開（解凍）します。
-2. ブラウザのアドレスバーに `chrome://extensions`（Edge の場合は `edge://extensions`）を開きます。
-3. 右上の **デベロッパーモード** を ON にします。
-4. **パッケージ化されていない拡張機能を読み込む** をクリックし、展開したフォルダ（`manifest.json` が入っているフォルダ）を選択します。
-5. MonaLauncher Web Edition のタブに戻り、**「導入済み・再確認」** またはページを再読み込みします。
+- **ストアから導入（推奨）**: [Chrome Web Store](https://chromewebstore.google.com/detail/monalauncher-web-helper/aclbcjokgldldbdimmojcgoknajimeak) から追加してください。
+- **手動 ZIP 導入**:
+  1. ランチャー画面から `monalauncher-web-helper.zip` をダウンロードし、任意のフォルダへ展開（解凍）します。
+  2. ブラウザのアドレスバーに `chrome://extensions`（Edge の場合は `edge://extensions`）を開きます。
+  3. 右上の **デベロッパーモード** を ON にします。
+  4. **パッケージ化されていない拡張機能を読み込む** をクリックし、展開したフォルダ（`manifest.json` が入っているフォルダ）を選択します。
+  5. MonaLauncher Web Edition のタブに戻り、**「導入済み・再確認」** またはページを再読み込みします。
 
 ### Firefox
-1. `monalauncher-web-helper-firefox.zip` をダウンロードします。
-2. `about:debugging#/runtime/this-firefox` を開きます。
-3. **「一時的なアドオンを読み込む」** をクリックし、ダウンロードした ZIP（または展開後の `manifest.json`）を選択します。
-4. MonaLauncher Web Edition のタブを再読み込みします。
+- **ストアから導入（推奨）**: [Firefox Add-ons](https://addons.mozilla.org/ja/firefox/addon/monalauncher-web-helper/) から追加してください。
+- **手動 ZIP 導入**:
+  1. `monalauncher-web-helper-firefox.zip` をダウンロードします。
+  2. `about:debugging#/runtime/this-firefox` を開きます。
+  3. **「一時的なアドオンを読み込む」** をクリックし、ダウンロードした ZIP（または展開後の `manifest.json`）を選択します。
+  4. MonaLauncher Web Edition のタブを再読み込みします。
 
 ## セキュリティとプライバシー設計
 
