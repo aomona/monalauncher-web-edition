@@ -187,14 +187,23 @@ public final class MemoryArena {
         return (int) (addr & OFFSET_MASK);
     }
 
+    private static volatile byte[] LAST_ADDR_SLAB;
+    private static volatile int LAST_ADDR_INDEX = -1;
+
     public static long addressOf(byte[] slab, int offset) {
         if (slab == null) {
             return 0L;
         }
+        int lastIdx = LAST_ADDR_INDEX;
+        if (lastIdx >= 0 && LAST_ADDR_SLAB == slab) {
+            return ((long) (lastIdx + 1) << SLAB_SHIFT) + offset;
+        }
         int count = SLAB_COUNT;
         byte[][] arr = SLAB_BYTES;
-        for (int i = 0; i < count; i++) {
+        for (int i = count - 1; i >= 0; i--) {
             if (arr[i] == slab) {
+                LAST_ADDR_SLAB = slab;
+                LAST_ADDR_INDEX = i;
                 return ((long) (i + 1) << SLAB_SHIFT) + offset;
             }
         }

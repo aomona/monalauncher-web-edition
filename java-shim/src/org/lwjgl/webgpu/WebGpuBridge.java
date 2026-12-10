@@ -88,6 +88,21 @@ public final class WebGpuBridge {
         int areaW,
         int areaH
     );
+    public static native int beginRenderPassFast(
+        int colorCount,
+        int[] colorViewIds,
+        int[] hasColorClear,
+        float[] colorClears,
+        int depthViewId,
+        int hasDepthClear,
+        double depthClear,
+        int hasStencilClear,
+        int stencilClear,
+        int areaX,
+        int areaY,
+        int areaW,
+        int areaH
+    );
     public static native void flushRenderPassCommands(int[] cmdBuf, int count);
     public static native void endRenderPass();
     public static native int submitEncoder();

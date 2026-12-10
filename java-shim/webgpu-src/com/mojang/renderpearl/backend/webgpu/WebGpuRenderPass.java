@@ -10,6 +10,7 @@ import com.mojang.renderpearl.util.TextureViewAndSampler;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.webgpu.WebGpuBridge;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.function.Supplier;
 
@@ -37,9 +38,23 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     private int currentSubpass;
     private IndexType currentIndexType = IndexType.INT;
     private boolean finished;
+    private int lastPipelineId = -1;
+    private int lastIndexBufId = -1;
+    private int lastIndexTypeOrd = -1;
+    private boolean scissorEnabled;
+    private boolean hasViewport;
+    private int lastVpX, lastVpY, lastVpW, lastVpH;
 
     WebGpuRenderPass(WebGpuCommandEncoder encoder) {
         this.encoder = encoder;
+    }
+
+    private void resetStateCache() {
+        lastPipelineId = -1;
+        lastIndexBufId = -1;
+        lastIndexTypeOrd = -1;
+        scissorEnabled = false;
+        hasViewport = false;
     }
 
     void reset() {
@@ -47,6 +62,7 @@ public final class WebGpuRenderPass implements RenderPassBackend {
         currentSubpass = 0;
         currentIndexType = IndexType.INT;
         finished = false;
+        resetStateCache();
     }
 
     private void ensureRoom(int intsNeeded) {
@@ -80,6 +96,7 @@ public final class WebGpuRenderPass implements RenderPassBackend {
         if (finished) return;
         flush();
         WebGpuBridge.endRenderPass();
+        resetStateCache();
         currentSubpass++;
         encoder.beginSubpass(currentSubpass);
     }
@@ -95,9 +112,12 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     @Override
     public void setPipeline(BackendRenderPipeline pipeline) {
         if (pipeline instanceof WebGpuRenderPipeline wgPipe) {
+            int id = wgPipe.id();
+            if (id == lastPipelineId) return;
+            lastPipelineId = id;
             ensureRoom(2);
             cmdBuf[count++] = OP_SET_PIPELINE;
-            cmdBuf[count++] = wgPipe.id();
+            cmdBuf[count++] = id;
         }
     }
 
@@ -151,8 +171,23 @@ public final class WebGpuRenderPass implements RenderPassBackend {
         cmdBuf[count++] = len;
         cmdBuf[count++] = words;
         int pos = value.position();
-        for (int w = 0; w < words; w++) {
-            int base = pos + (w << 2);
+        int fullWords = len >>> 2;
+        if (value.order() == ByteOrder.LITTLE_ENDIAN) {
+            for (int w = 0; w < fullWords; w++) {
+                cmdBuf[count++] = value.getInt(pos + (w << 2));
+            }
+        } else {
+            for (int w = 0; w < fullWords; w++) {
+                int base = pos + (w << 2);
+                int b0 = value.get(base) & 0xFF;
+                int b1 = value.get(base + 1) & 0xFF;
+                int b2 = value.get(base + 2) & 0xFF;
+                int b3 = value.get(base + 3) & 0xFF;
+                cmdBuf[count++] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+        if (fullWords < words) {
+            int base = pos + (fullWords << 2);
             int b0 = base < pos + len ? (value.get(base) & 0xFF) : 0;
             int b1 = base + 1 < pos + len ? (value.get(base + 1) & 0xFF) : 0;
             int b2 = base + 2 < pos + len ? (value.get(base + 2) & 0xFF) : 0;
@@ -163,6 +198,14 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void setViewport(int x, int y, int width, int height) {
+        if (hasViewport && lastVpX == x && lastVpY == y && lastVpW == width && lastVpH == height) {
+            return;
+        }
+        hasViewport = true;
+        lastVpX = x;
+        lastVpY = y;
+        lastVpW = width;
+        lastVpH = height;
         ensureRoom(5);
         cmdBuf[count++] = OP_SET_VIEWPORT;
         cmdBuf[count++] = x;
@@ -173,6 +216,7 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void enableScissor(int x, int y, int width, int height) {
+        scissorEnabled = true;
         ensureRoom(5);
         cmdBuf[count++] = OP_ENABLE_SCISSOR;
         cmdBuf[count++] = x;
@@ -183,6 +227,8 @@ public final class WebGpuRenderPass implements RenderPassBackend {
 
     @Override
     public void disableScissor() {
+        if (!scissorEnabled) return;
+        scissorEnabled = false;
         ensureRoom(1);
         cmdBuf[count++] = OP_DISABLE_SCISSOR;
     }
@@ -203,10 +249,15 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     public void setIndexBuffer(GpuBuffer buffer, IndexType indexType) {
         if (buffer instanceof WebGpuBuffer buf) {
             this.currentIndexType = indexType != null ? indexType : IndexType.INT;
+            int bufId = buf.id();
+            int ord = this.currentIndexType.ordinal();
+            if (bufId == lastIndexBufId && ord == lastIndexTypeOrd) return;
+            lastIndexBufId = bufId;
+            lastIndexTypeOrd = ord;
             ensureRoom(3);
             cmdBuf[count++] = OP_SET_INDEX_BUF;
-            cmdBuf[count++] = buf.id();
-            cmdBuf[count++] = this.currentIndexType.ordinal();
+            cmdBuf[count++] = bufId;
+            cmdBuf[count++] = ord;
         }
     }
 

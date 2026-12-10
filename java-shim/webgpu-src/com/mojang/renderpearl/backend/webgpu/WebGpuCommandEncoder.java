@@ -28,14 +28,15 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     private int[] passHasColorClear = new int[4];
     private float[] passColorClears = new float[16];
     private int nextCallbackId = 1;
+    private int inFlightReadbacks;
     private WebGpuRenderPass activePass;
 
     // Active multi-subpass RenderPass state
-    private String activePassLabel = "RenderPass";
     private RenderPassLayout activePassLayout;
     private List<RenderPassDescriptor.Attachment> activePassAttachments;
     private RenderPass.RenderArea activePassArea;
     private boolean[] activePassAttachmentCleared = new boolean[0];
+    private boolean[] usedAsTargetScratch = new boolean[0];
 
     public WebGpuCommandEncoder(WebGpuDevice device) {
         this.transientMemory = new WebGpuTransientMemory(device);
@@ -52,8 +53,11 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     }
 
     private void drainCompletedReadbacks() {
-        while (WebGpuBridge.pollCompletedReadbacks(completedPollBuf, completedPollBuf.length) > 0) {
-            // Readback shadow copy completes inside the native bridge / renderWorker.
+        if (inFlightReadbacks <= 0) return;
+        int n;
+        while ((n = WebGpuBridge.pollCompletedReadbacks(completedPollBuf, completedPollBuf.length)) > 0) {
+            inFlightReadbacks = Math.max(0, inFlightReadbacks - n);
+            if (inFlightReadbacks <= 0) break;
         }
     }
 
@@ -74,7 +78,6 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
         flushActivePass();
 
-        activePassLabel = descriptor.label() != null ? descriptor.label().get() : "RenderPass";
         activePassLayout = descriptor.layout();
         activePassAttachments = descriptor.attachments();
         activePassArea = descriptor.renderArea();
@@ -89,7 +92,12 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         // If any attachment has a clearValue but is never targeted as a color/depth attachment in any subpass,
         // clear it upfront before starting subpass 0.
         if (attCount > 0 && activePassLayout != null) {
-            boolean[] usedAsTarget = new boolean[attCount];
+            if (usedAsTargetScratch.length < attCount) {
+                usedAsTargetScratch = new boolean[attCount];
+            } else {
+                Arrays.fill(usedAsTargetScratch, 0, attCount, false);
+            }
+            boolean[] usedAsTarget = usedAsTargetScratch;
             List<RenderPassLayout.Subpass> subpasses = activePassLayout.subpasses();
             for (int s = 0; s < subpasses.size(); s++) {
                 RenderPassLayout.Subpass sp = subpasses.get(s);
@@ -203,9 +211,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         int aw = activePassArea != null ? activePassArea.width() : 0;
         int ah = activePassArea != null ? activePassArea.height() : 0;
 
-        String spLabel = subpassIndex == 0 ? activePassLabel : (activePassLabel + "#sp" + subpassIndex);
-        WebGpuBridge.beginRenderPass(
-            spLabel,
+        WebGpuBridge.beginRenderPassFast(
             colorCount,
             passColorViewIds,
             passHasColorClear,
@@ -374,6 +380,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
             return;
         }
         int cbId = nextCallbackId++;
+        inFlightReadbacks++;
         WebGpuBridge.copyTextureToBuffer(tex.id(), mipLevel, x, y, 0, width, height, 1, buf.id(), offset, cbId);
         drainCompletedReadbacks();
     }

@@ -87,18 +87,16 @@ public final class WebGpuTransientMemory implements TransientMemory {
         long targetCap = Math.max(DEFAULT_SLAB_SIZE, Math.max(minimumAllocation, reqSize));
         Slab next = null;
         Deque<Slab> pool = freeSlabs.get(effUsage);
-        if (pool != null) {
-            Deque<Slab> keep = null;
-            while (!pool.isEmpty()) {
-                Slab candidate = pool.pollFirst();
-                if (next == null && candidate.buffer.size() >= reqSize) {
+        if (pool != null && !pool.isEmpty()) {
+            java.util.Iterator<Slab> it = pool.iterator();
+            while (it.hasNext()) {
+                Slab candidate = it.next();
+                if (candidate.buffer.size() >= reqSize) {
                     next = candidate;
-                } else {
-                    if (keep == null) keep = new ArrayDeque<>();
-                    keep.addLast(candidate);
+                    it.remove();
+                    break;
                 }
             }
-            if (keep != null) pool.addAll(keep);
         }
 
         if (next == null) {

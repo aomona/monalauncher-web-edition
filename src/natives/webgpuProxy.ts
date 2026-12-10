@@ -735,6 +735,41 @@ export async function initWebGpuRenderWorker(
       return 1;
     },
 
+    beginRenderPassFast(
+      _lib: unknown,
+      colorCount: number,
+      colorViewIds: Int32Array,
+      hasColorClear: Int32Array,
+      colorClears: Float32Array,
+      depthViewId: number,
+      hasDepthClear: number,
+      depthClear: number,
+      hasStencilClear: number,
+      stencilClear: number,
+      areaX: number,
+      areaY: number,
+      areaW: number,
+      areaH: number,
+    ): number {
+      return (methods.beginRenderPass as (...args: unknown[]) => number)(
+        _lib,
+        null,
+        colorCount,
+        colorViewIds,
+        hasColorClear,
+        colorClears,
+        depthViewId,
+        hasDepthClear,
+        depthClear,
+        hasStencilClear,
+        stencilClear,
+        areaX,
+        areaY,
+        areaW,
+        areaH,
+      );
+    },
+
     flushRenderPassCommands(_lib: unknown, cmdBuf: Int32Array, count: number): void {
       if (!cmdBuf || count <= 0) return;
       const ab = copyInt32Range(cmdBuf, count);

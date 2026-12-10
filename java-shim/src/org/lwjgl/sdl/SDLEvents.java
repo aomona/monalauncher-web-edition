@@ -134,9 +134,12 @@ public final class SDLEvents {
     public static void SDL_FlushEvents(int minType, int maxType) { SdlBridge.flushEvents(minType, maxType); }
     public static long SDL_GetWindowFromEvent(SDL_Event event) { return SDLVideo.windowForId(event.windowID()); }
 
+    private static final int[] POLL_VALUES = new int[13];
+    private static final float[] POLL_COORDS = new float[6];
+
     public static synchronized boolean SDL_PollEvent(SDL_Event event) {
-        int[] values = new int[13];
-        float[] coords = new float[6];
+        int[] values = POLL_VALUES;
+        float[] coords = POLL_COORDS;
         if (!SdlBridge.pollEvent(values, coords)) {
             MineWebVfsHelper.drainPending();
             return false;

@@ -99,19 +99,38 @@ public final class MemoryUtil {
         return baseAddressFromViews(view);
     }
 
-    private static synchronized long baseAddressFromViews(Buffer view) {
+    private static synchronized long baseAddressFromViewsOrZero(Buffer view) {
         expungeViews();
         LOOKUP_KEY.target = view;
         LOOKUP_KEY.hash = System.identityHashCode(view);
         try {
             Long addr = VIEWS.get(LOOKUP_KEY);
-            if (addr == null) {
-                throw new IllegalArgumentException("Buffer is not backed by the native arena");
-            }
-            return addr;
+            return addr != null ? addr : 0L;
         } finally {
             LOOKUP_KEY.target = null;
         }
+    }
+
+    private static synchronized long baseAddressFromViews(Buffer view) {
+        long addr = baseAddressFromViewsOrZero(view);
+        if (addr == 0L) {
+            throw new IllegalArgumentException("Buffer is not backed by the native arena");
+        }
+        return addr;
+    }
+
+    public static long memAddressOrNull(ByteBuffer view) {
+        if (view == null) return 0L;
+        long base;
+        if (view.hasArray()) {
+            base = MemoryArena.addressOf(view.array(), view.arrayOffset());
+            if (base == 0L) {
+                base = baseAddressFromViewsOrZero(view);
+            }
+        } else {
+            base = baseAddressFromViewsOrZero(view);
+        }
+        return base == 0L ? 0L : base + view.position();
     }
 
     public static MemoryAllocator getAllocator() { return ALLOCATOR; }

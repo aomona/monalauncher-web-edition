@@ -92,11 +92,7 @@ public final class WebGpuDevice implements GpuDeviceBackend {
 
     static long tryMemAddress(ByteBuffer buf) {
         if (buf == null) return 0L;
-        try {
-            return MemoryUtil.memAddress(buf);
-        } catch (IllegalArgumentException ignored) {
-            return 0L;
-        }
+        return MemoryUtil.memAddressOrNull(buf);
     }
 
     static byte[] toByteArray(ByteBuffer buf) {

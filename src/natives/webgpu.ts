@@ -2735,6 +2735,41 @@ struct _ClearParams {
       return 1;
     },
 
+    beginRenderPassFast(
+      _lib,
+      colorCount: number,
+      colorViewIds: Int32Array,
+      hasColorClear: Int32Array,
+      colorClears: Float32Array,
+      depthViewId: number,
+      hasDepthClear: number,
+      depthClear: number,
+      hasStencilClear: number,
+      stencilClear: number,
+      areaX: number,
+      areaY: number,
+      areaW: number,
+      areaH: number,
+    ): number {
+      return methods.beginRenderPass(
+        _lib,
+        null,
+        colorCount,
+        colorViewIds,
+        hasColorClear,
+        colorClears,
+        depthViewId,
+        hasDepthClear,
+        depthClear,
+        hasStencilClear,
+        stencilClear,
+        areaX,
+        areaY,
+        areaW,
+        areaH,
+      ) as number;
+    },
+
     flushRenderPassCommands(_lib, cmdBuf: Int32Array, count: number) {
       if (!activePass || !cmdBuf) return;
       const pass = activePass;
