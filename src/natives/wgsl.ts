@@ -39,7 +39,7 @@ export interface WgslTranslateOptions {
   uniformBindingMap?: Map<string, number>;
 }
 
-const WGSL_TRANSLATION_VERSION = 'wgsl-v2';
+const WGSL_TRANSLATION_VERSION = 'wgsl-v3';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
 
 const IDENTIFIER_RE = /^[A-Za-z_]\w*$/;
@@ -620,6 +620,7 @@ function translateBody(
     type: string | undefined;
     rawIdent?: string;
     isAssign?: boolean;
+    binOp?: string;
   }
 
   function parseArrayDims(): string[] {
@@ -952,7 +953,11 @@ function translateBody(
       const sub = parseUnary();
       if (t === '+') return sub;
       if (t === '!') return { code: `!(${sub.code})`, type: 'bool' };
-      return { code: `${t}${sub.code}`, type: sub.type };
+      const needsParen =
+        Boolean(sub.binOp) ||
+        (t === '-' && sub.code.startsWith('-')) ||
+        (t === '~' && (sub.code.startsWith('-') || sub.code.startsWith('~')));
+      return { code: needsParen ? `${t}(${sub.code})` : `${t}${sub.code}`, type: sub.type };
     }
     if (t === '++' || t === '--') {
       idx++;
@@ -1086,8 +1091,25 @@ function translateBody(
         if (minPrec > 1) break;
         idx++;
         const right = parseBinary(1);
-        const rConv = coerceExprText(right.code, right.type, left.type);
-        left = { code: `${left.code} ${op} ${rConv.code}`, type: left.type, isAssign: true };
+        let rCode: string;
+        if (op === '<<=' || op === '>>=') {
+          const lLanes = laneCount(left.type);
+          const rLanes = laneCount(right.type);
+          if (lLanes > 1) {
+            rCode = right.type === `uvec${lLanes}`
+              ? right.code
+              : rLanes === lLanes
+                ? `vec${lLanes}<u32>(${right.code})`
+                : `vec${lLanes}<u32>(u32(${right.code}))`;
+          } else if (right.type === 'int' || !right.type) {
+            rCode = /^(?:0|[1-9]\d*)$/.test(right.code.trim()) ? `${right.code.trim()}u` : `u32(${right.code})`;
+          } else {
+            rCode = right.code;
+          }
+        } else {
+          rCode = coerceExprText(right.code, right.type, left.type).code;
+        }
+        left = { code: `${left.code} ${op} ${rCode}`, type: left.type, isAssign: true };
         continue;
       }
       const prec = PRECEDENCE[op];
@@ -1126,15 +1148,44 @@ function translateBody(
           resType = laneCount(right.type) > laneCount(left.type) ? right.type : (left.type ?? right.type);
         }
       } else if (op === '<<' || op === '>>' || op === '&' || op === '|' || op === '^' || op === '%') {
-        // WGSL shift right-hand side must be u32 for scalar/vec shifts!
+        // WGSL shift right-hand side must be u32 (or vecN<u32> for vector shifts)
         if (op === '<<' || op === '>>') {
-          if (right.type === 'int' || !right.type) {
+          const lLanes = laneCount(left.type);
+          const rLanes = laneCount(right.type);
+          if (lLanes > 1) {
+            if (right.type !== `uvec${lLanes}`) {
+              rCode = rLanes === lLanes
+                ? `vec${lLanes}<u32>(${rCode})`
+                : `vec${lLanes}<u32>(u32(${rCode}))`;
+            }
+          } else if (right.type === 'int' || !right.type) {
             rCode = /^(?:0|[1-9]\d*)$/.test(rCode.trim()) ? `${rCode.trim()}u` : `u32(${rCode})`;
           }
         }
       }
 
-      left = { code: `${lCode} ${op} ${rCode}`, type: resType };
+      // WGSL strictly forbids mixing shift/bitwise/logical/comparison operators without explicit parentheses
+      // (e.g. `color >> 16u & 0xFF`, `a + b >> 1u`, `a & b | c`, `a && b || c`).
+      const isBitOrShift = op === '<<' || op === '>>' || op === '&' || op === '|' || op === '^';
+      const isStrictOp =
+        isBitOrShift ||
+        op === '&&' ||
+        op === '||' ||
+        op === '==' ||
+        op === '!=' ||
+        op === '<' ||
+        op === '<=' ||
+        op === '>' ||
+        op === '>=';
+      if (isBitOrShift || op === '&&' || op === '||') {
+        if (left.binOp) lCode = `(${lCode})`;
+        if (right.binOp) rCode = `(${rCode})`;
+      }
+      left = {
+        code: isStrictOp ? `(${lCode} ${op} ${rCode})` : `${lCode} ${op} ${rCode}`,
+        type: resType,
+        binOp: isStrictOp ? undefined : op,
+      };
     }
     return left;
   }

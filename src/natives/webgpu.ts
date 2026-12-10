@@ -235,6 +235,12 @@ interface UniformSlotMeta {
   formatOrd: number;
 }
 
+interface ShaderModuleEntry {
+  mod: GPUShaderModule;
+  res: WgslTranslationResult;
+  invalid?: boolean;
+}
+
 interface SpecializedPipelineRec {
   bgl: GPUBindGroupLayout;
   pipeline: GPURenderPipeline;
@@ -245,6 +251,7 @@ interface SpecializedPipelineRec {
   intTexMask: number;
   uintTexMask: number;
   stripIndexFormat?: GPUIndexFormat;
+  invalid?: boolean;
 }
 
 interface PipelineRec {
@@ -252,8 +259,11 @@ interface PipelineRec {
   name: string;
   vertModule: GPUShaderModule;
   fragModule: GPUShaderModule | null;
+  vertEntry?: ShaderModuleEntry;
+  fragEntry?: ShaderModuleEntry | null;
   vertWgsl: WgslTranslationResult;
   fragWgsl: WgslTranslationResult | null;
+  invalid?: boolean;
   uniforms: UniformSlotMeta[];
   vertexBuffers: GPUVertexBufferLayout[];
   depthCompare: GPUCompareFunction;
@@ -498,7 +508,7 @@ export function createWebGpuCore(
   const textureViews = new Map<number, TextureViewRec>();
   const samplers = new Map<number, SamplerRec>();
   const pipelines = new Map<number, PipelineRec>();
-  const shaderModules = new Map<string, { mod: GPUShaderModule; res: WgslTranslationResult }>();
+  const shaderModules = new Map<string, ShaderModuleEntry>();
 
   interface QueryPoolRec {
     id: number;
@@ -1247,6 +1257,11 @@ struct _ClearParams {
       };
     }
 
+    const dScope = d as GPUDevice & {
+      pushErrorScope?: (filter: string) => void;
+      popErrorScope?: () => Promise<{ message: string } | null>;
+    };
+    dScope.pushErrorScope?.('validation');
     const pipeline = d.createRenderPipeline(desc);
     const specPipe: SpecializedPipelineRec = {
       bgl,
@@ -1259,6 +1274,12 @@ struct _ClearParams {
       uintTexMask,
       stripIndexFormat: stripFmt,
     };
+    void dScope.popErrorScope?.().then((err: { message: string } | null) => {
+      if (err) {
+        specPipe.invalid = true;
+        host.onLog?.('warn', `[WebGPU] Quarantined invalid pipeline ${pipe.name}: ${err.message}`);
+      }
+    }).catch(() => {});
     pipe.specialized.set(key, specPipe);
     if (unfiltMask === 0 && !isStripTopo) {
       pipe.lastSpecPassSig = activePassFormatSig;
@@ -2066,7 +2087,7 @@ struct _ClearParams {
         .map(([k, v]) => `${k}=${v}`)
         .join(',');
 
-      const compileIr = (bytes: Int8Array, stageLabel: string): { mod: GPUShaderModule; res: WgslTranslationResult } => {
+      const compileIr = (bytes: Int8Array, stageLabel: string): ShaderModuleEntry => {
         const ir = unpackShaderIr(bytes, 0, bytes.byteLength);
         const res = translateIrToWgsl(ir, { flipClipY: true, uniformBindingMap });
         const cacheKey = `${stageLabel}|${mapSig}|${res.wgsl.length}|${res.wgsl.slice(0, 128)}`;
@@ -2074,8 +2095,18 @@ struct _ClearParams {
         if (cached && cached.res.wgsl === res.wgsl) {
           return cached;
         }
-        const mod = d.createShaderModule({ label: `${name ?? 'pipe'}.${stageLabel}`, code: res.wgsl });
-        const entry = { mod, res };
+        const label = `${name ?? 'pipe'}.${stageLabel}`;
+        const mod = d.createShaderModule({ label, code: res.wgsl });
+        const entry: ShaderModuleEntry = { mod, res };
+        if (typeof mod.getCompilationInfo === 'function') {
+          void mod.getCompilationInfo().then((info) => {
+            const errs = info.messages.filter((m) => m.type === 'error');
+            if (errs.length > 0) {
+              entry.invalid = true;
+              host.onLog?.('warn', `[WebGPU] Shader compilation failed for ${label}: ${errs[0].message}`);
+            }
+          }).catch(() => {});
+        }
         shaderModules.set(cacheKey, entry);
         return entry;
       };
@@ -2173,6 +2204,8 @@ struct _ClearParams {
         name: name ?? `Pipe#${id}`,
         vertModule: vert.mod,
         fragModule: frag ? frag.mod : null,
+        vertEntry: vert,
+        fragEntry: frag,
         vertWgsl: vert.res,
         fragWgsl: frag ? frag.res : null,
         uniforms,
@@ -2650,7 +2683,14 @@ struct _ClearParams {
       let quadIndexOverride = false;
 
       const ensureBound = () => {
-        if (!currentPipeline) return false;
+        if (
+          !currentPipeline ||
+          currentPipeline.invalid ||
+          currentPipeline.vertEntry?.invalid ||
+          currentPipeline.fragEntry?.invalid
+        ) {
+          return false;
+        }
         const isStripTopo =
           currentPipeline.topology === TOPO_TRIANGLE_STRIP ||
           currentPipeline.topology === TOPO_DEBUG_LINE_STRIP;
@@ -2660,6 +2700,9 @@ struct _ClearParams {
           specPipe.stripIndexFormat !== (currentIndexBuf?.format ?? 'uint32');
         if (!specPipe || stripMismatch || (uniformDirty && currentPipeline.hasTextureUniforms)) {
           const nextSpec = getOrCreateSpecializedPipeline(currentPipeline);
+          if (nextSpec.invalid) {
+            return false;
+          }
           if (nextSpec !== specPipe) {
             specPipe = nextSpec;
             pass.setPipeline(specPipe.pipeline);
@@ -2668,6 +2711,9 @@ struct _ClearParams {
             }
             uniformDirty = true;
           }
+        }
+        if (specPipe?.invalid) {
+          return false;
         }
         if (uniformDirty && specPipe) {
           bindCurrentUniformGroup(currentPipeline, specPipe);
