@@ -138,11 +138,11 @@ function escapeHtml(text: string): string {
 function getStoredResolution(): ResolutionPreset {
   try {
     const raw = window.localStorage.getItem(RESOLUTION_STORAGE_KEY);
-    if (raw === '1280x720' || raw === 'auto') return raw;
+    if (raw === '854x480' || raw === '1280x720' || raw === 'auto') return raw;
   } catch {
     // Ignore storage restriction
   }
-  return '854x480';
+  return 'auto';
 }
 
 function setStoredResolution(res: ResolutionPreset): void {
@@ -653,9 +653,9 @@ export function createLauncherView(
                 <div class="ml-setting-label">${L('画面解像度', 'Resolution')}</div>
                 <div class="ml-setting-control">
                   <select id="ml-resolution-select" class="ml-select">
-                    <option value="854x480">854 &times; 480</option>
-                    <option value="1280x720">1280 &times; 720</option>
                     <option value="auto">Auto Viewport</option>
+                    <option value="1280x720">1280 &times; 720</option>
+                    <option value="854x480">854 &times; 480</option>
                   </select>
                 </div>
               </div>
@@ -1399,7 +1399,7 @@ export function createLauncherView(
 
     resolutionSelect.addEventListener('change', () => {
       const val = resolutionSelect.value;
-      resolution = val === '1280x720' || val === 'auto' ? val : '854x480';
+      resolution = val === '854x480' || val === '1280x720' || val === 'auto' ? val : 'auto';
       setStoredResolution(resolution);
     });
 
