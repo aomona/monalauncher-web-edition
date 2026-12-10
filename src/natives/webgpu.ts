@@ -173,8 +173,7 @@ const STENCIL_OPS: GPUStencilOperation[] = [
   'decrement-wrap',  // 7 DECREMENT_WRAP
 ];
 
-// Matches explicit codes from WebGpuBridge.java
-const TOPO_LINES = 0;
+// Matches explicit codes from WebGpuBridge.java (TOPO_LINES = 0 is quad-expanded triangle-list)
 const TOPO_DEBUG_LINES = 1;
 const TOPO_DEBUG_LINE_STRIP = 2;
 const TOPO_POINTS = 3;
@@ -220,6 +219,7 @@ interface TextureViewRec {
   height: number;
   baseMip: number;
   mipLevels: number;
+  dimension: '2d' | '2d-array' | 'cube';
 }
 
 interface SamplerRec {
@@ -233,6 +233,18 @@ interface UniformSlotMeta {
   name: string;
   type: number; // UNI_*
   formatOrd: number;
+}
+
+interface SpecializedPipelineRec {
+  bgl: GPUBindGroupLayout;
+  pipeline: GPURenderPipeline;
+  uboSlots: number[];
+  unfiltMask: number;
+  nonFiltSamplerMask: number;
+  cubeMask: number;
+  intTexMask: number;
+  uintTexMask: number;
+  stripIndexFormat?: GPUIndexFormat;
 }
 
 interface PipelineRec {
@@ -257,12 +269,12 @@ interface PipelineRec {
   cullMode: GPUCullMode;
   topology: number;
   colorTargets: (Omit<GPUColorTargetState, 'format'> | null)[];
-  specialized: Map<string, { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number }>;
+  specialized: Map<string, SpecializedPipelineRec>;
   bindGroups: Map<string, GPUBindGroup>;
   hasTextureUniforms: boolean;
   hasPushConstants: boolean;
   lastSpecPassSig?: string;
-  lastSpec?: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number };
+  lastSpec?: SpecializedPipelineRec;
   lastBg?: GPUBindGroup;
   lastBgBgl?: GPUBindGroupLayout;
   lastBgPassSig?: string;
@@ -393,14 +405,23 @@ export async function initWebGpuSession(
       alphaMode: 'opaque',
     });
 
-    const g = globalThis as unknown as { __mwWebGpuErrors?: number; __mwWebGpuErrorLogs?: string[] };
+    const g = globalThis as unknown as {
+      __mwWebGpuErrors?: number;
+      __mwWebGpuErrorLogs?: string[];
+      __mwOnWebGpuError?: (msg: string) => void;
+    };
     g.__mwWebGpuErrors = 0;
     g.__mwWebGpuErrorLogs = [];
+    const loggedUniqueErrors = new Set<string>();
     device.onuncapturederror = (ev) => {
       g.__mwWebGpuErrors = (g.__mwWebGpuErrors || 0) + 1;
       const msg = ev.error?.message || String(ev.error);
       if ((g.__mwWebGpuErrorLogs?.length ?? 0) < 30) {
         g.__mwWebGpuErrorLogs!.push(msg);
+      }
+      if (!loggedUniqueErrors.has(msg) && loggedUniqueErrors.size < 25) {
+        loggedUniqueErrors.add(msg);
+        g.__mwOnWebGpuError?.(msg);
       }
       console.error('[MineWeb WebGPU uncaptured error]', msg);
     };
@@ -541,6 +562,9 @@ export function createWebGpuCore(
   // Default fallback resources for unbound uniform slots
   let dummyUniformBuf: GPUBuffer | null = null;
   let dummyTextureView: GPUTextureView | null = null;
+  let dummyCubeView: GPUTextureView | null = null;
+  let dummySintView: GPUTextureView | null = null;
+  let dummyUintView: GPUTextureView | null = null;
   let dummySampler: GPUSampler | null = null;
   let blitSampler: GPUSampler | null = null;
   let blitPipeline: { layout: GPUBindGroupLayout; pipeline: GPURenderPipeline } | null = null;
@@ -567,6 +591,9 @@ export function createWebGpuCore(
   let hasFloat32Filterable: boolean | null = null;
 
   const errorMessages: string[] = [];
+  (globalThis as unknown as { __mwOnWebGpuError?: (msg: string) => void }).__mwOnWebGpuError = (msg: string) => {
+    host.onLog?.('error', `[WebGPU] ${msg}`);
+  };
 
   function ensureEncoder(): GPUCommandEncoder {
     if (!activeEncoder) {
@@ -688,12 +715,19 @@ export function createWebGpuCore(
     return fanIndexBuf;
   }
 
-  function ensureDummyResources(): { buf: GPUBuffer; view: GPUTextureView; sampler: GPUSampler } {
+  function ensureDummyResources(): {
+    buf: GPUBuffer;
+    view: GPUTextureView;
+    cubeView: () => GPUTextureView;
+    sintView: () => GPUTextureView;
+    uintView: () => GPUTextureView;
+    sampler: GPUSampler;
+  } {
     const d = dev();
     if (!dummyUniformBuf) {
       dummyUniformBuf = d.createBuffer({
         label: 'MineWeb DummyUBO',
-        size: 256,
+        size: 65536,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
     }
@@ -710,7 +744,47 @@ export function createWebGpuCore(
     if (!dummySampler) {
       dummySampler = d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
     }
-    return { buf: dummyUniformBuf, view: dummyTextureView, sampler: dummySampler };
+    return {
+      buf: dummyUniformBuf,
+      view: dummyTextureView,
+      cubeView: () => {
+        if (!dummyCubeView) {
+          const t = d.createTexture({
+            label: 'MineWeb DummyCubeTex',
+            size: [1, 1, 6],
+            format: 'rgba8unorm',
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          });
+          dummyCubeView = t.createView({ dimension: 'cube', arrayLayerCount: 6 });
+        }
+        return dummyCubeView;
+      },
+      sintView: () => {
+        if (!dummySintView) {
+          const t = d.createTexture({
+            label: 'MineWeb DummySintTex',
+            size: [1, 1, 1],
+            format: 'rgba8sint',
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          });
+          dummySintView = t.createView();
+        }
+        return dummySintView;
+      },
+      uintView: () => {
+        if (!dummyUintView) {
+          const t = d.createTexture({
+            label: 'MineWeb DummyUintTex',
+            size: [1, 1, 1],
+            format: 'rgba8uint',
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          });
+          dummyUintView = t.createView();
+        }
+        return dummyUintView;
+      },
+      sampler: dummySampler,
+    };
   }
 
   function ensurePushConstBuf(): GPUBuffer {
@@ -919,9 +993,14 @@ struct _ClearParams {
     rec.revision++;
 
     const alignedOffset = dstOffset & ~3;
+    if (alignedOffset < 0 || alignedOffset >= rec.size) return;
     const prefix = dstOffset - alignedOffset;
-    const totalLen = prefix + src.byteLength;
-    const alignedLen = (totalLen + 3) & ~3;
+    const maxBytes = rec.size - alignedOffset;
+    const clampedSrcLen = Math.min(src.byteLength, Math.max(0, maxBytes - prefix));
+    if (clampedSrcLen <= 0) return;
+    const totalLen = prefix + clampedSrcLen;
+    const alignedLen = Math.min((totalLen + 3) & ~3, maxBytes & ~3);
+    if (alignedLen <= 0) return;
     if (prefix === 0 && alignedLen === src.byteLength) {
       dev().queue.writeBuffer(rec.gpuBuffer, dstOffset, src);
       return;
@@ -930,10 +1009,13 @@ struct _ClearParams {
       writeScratch = new Uint8Array(Math.max(alignedLen, writeScratch.byteLength * 2));
     }
     writeScratch.fill(0, 0, alignedLen);
-    if (prefix > 0 && rec.shadow) {
+    if (rec.shadow) {
       for (let i = 0; i < prefix; i++) writeScratch[i] = rec.shadow[alignedOffset + i];
+      for (let i = totalLen; i < alignedLen && alignedOffset + i < rec.shadow.byteLength; i++) {
+        writeScratch[i] = rec.shadow[alignedOffset + i];
+      }
     }
-    writeScratch.set(src, prefix);
+    writeScratch.set(clampedSrcLen === src.byteLength ? src : src.subarray(0, clampedSrcLen), prefix);
     dev().queue.writeBuffer(rec.gpuBuffer, alignedOffset, writeScratch, 0, alignedLen);
   }
 
@@ -974,12 +1056,14 @@ struct _ClearParams {
     return rec.tboView!;
   }
 
-  function getOrCreateSpecializedPipeline(pipe: PipelineRec): { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number } {
+  function getOrCreateSpecializedPipeline(pipe: PipelineRec): SpecializedPipelineRec {
     const d = dev();
     if (hasFloat32Filterable === null) {
       hasFloat32Filterable = d.features.has('float32-filterable');
     }
-    if (!pipe.hasTextureUniforms && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
+    const isStripTopo = pipe.topology === TOPO_TRIANGLE_STRIP || pipe.topology === TOPO_DEBUG_LINE_STRIP;
+    const stripFmt: GPUIndexFormat | undefined = isStripTopo ? (currentIndexBuf?.format ?? 'uint32') : undefined;
+    if (!pipe.hasTextureUniforms && !isStripTopo && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
       return pipe.lastSpec;
     }
     let unfiltMask = 0;
@@ -995,13 +1079,13 @@ struct _ClearParams {
         }
       }
     }
-    if (unfiltMask === 0 && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
+    if (unfiltMask === 0 && !isStripTopo && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
       return pipe.lastSpec;
     }
-    const key = `${activePassFormatSig}|${unfiltMask}`;
+    const key = stripFmt ? `${activePassFormatSig}|${unfiltMask}|${stripFmt}` : `${activePassFormatSig}|${unfiltMask}`;
     const existing = pipe.specialized.get(key);
     if (existing) {
-      if (unfiltMask === 0) {
+      if (unfiltMask === 0 && !isStripTopo) {
         pipe.lastSpecPassSig = activePassFormatSig;
         pipe.lastSpec = existing;
       }
@@ -1010,6 +1094,10 @@ struct _ClearParams {
 
     const entries: GPUBindGroupLayoutEntry[] = [];
     const uboSlots: number[] = [];
+    let nonFiltSamplerMask = unfiltMask;
+    let cubeMask = 0;
+    let intTexMask = 0;
+    let uintTexMask = 0;
 
     for (const u of pipe.uniforms) {
       if (u.type === UNI_UNIFORM_BUFFER) {
@@ -1024,6 +1112,8 @@ struct _ClearParams {
           Boolean(pipe.fragWgsl?.wgsl.includes(`var ${u.name}: texture_2d<i32>`));
         const isUint = pipe.vertWgsl.wgsl.includes(`var ${u.name}: texture_2d<u32>`) ||
           Boolean(pipe.fragWgsl?.wgsl.includes(`var ${u.name}: texture_2d<u32>`));
+        if (isInt) intTexMask |= 1 << u.slot;
+        if (isUint) uintTexMask |= 1 << u.slot;
         entries.push({
           binding: u.slot * 2,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
@@ -1038,6 +1128,8 @@ struct _ClearParams {
         );
         const isIntTex = hasWgslDecl(`var ${texName}: texture_2d<i32>`);
         const isUintTex = hasWgslDecl(`var ${texName}: texture_2d<u32>`);
+        if (isIntTex) intTexMask |= 1 << u.slot;
+        if (isUintTex) uintTexMask |= 1 << u.slot;
         entries.push({
           binding: u.slot * 2,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
@@ -1057,6 +1149,10 @@ struct _ClearParams {
         const isIntTex = hasWgslDecl(`var ${texName}: texture_2d<i32>`) || hasWgslDecl(`var ${texName}: texture_cube<i32>`);
         const isUintTex = hasWgslDecl(`var ${texName}: texture_2d<u32>`) || hasWgslDecl(`var ${texName}: texture_cube<u32>`);
         const needsUnfilterable = isIntTex || isUintTex || Boolean(unfiltMask & (1 << u.slot));
+        if (needsUnfilterable) nonFiltSamplerMask |= 1 << u.slot;
+        if (isCube) cubeMask |= 1 << u.slot;
+        if (isIntTex) intTexMask |= 1 << u.slot;
+        if (isUintTex) uintTexMask |= 1 << u.slot;
         entries.push({
           binding: u.slot * 2,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
@@ -1086,8 +1182,9 @@ struct _ClearParams {
     });
     const layout = d.createPipelineLayout({ label: `PL:${pipe.name}`, bindGroupLayouts: [bgl] });
 
+    // Matches VulkanConst.toVk(PrimitiveTopology): LINES is quad-expanded triangle-list; only DEBUG_LINES is line-list.
     let gpuTopo: GPUPrimitiveTopology = 'triangle-list';
-    if (pipe.topology === TOPO_LINES || pipe.topology === TOPO_DEBUG_LINES) gpuTopo = 'line-list';
+    if (pipe.topology === TOPO_DEBUG_LINES) gpuTopo = 'line-list';
     else if (pipe.topology === TOPO_DEBUG_LINE_STRIP) gpuTopo = 'line-strip';
     else if (pipe.topology === TOPO_POINTS) gpuTopo = 'point-list';
     else if (pipe.topology === TOPO_TRIANGLE_STRIP) gpuTopo = 'triangle-strip';
@@ -1096,6 +1193,9 @@ struct _ClearParams {
       if (fmt === null) return null;
       const cfg = pipe.colorTargets[idx] ?? pipe.colorTargets[0];
       if (!cfg) return { format: fmt };
+      if (/(?:uint|sint)$/.test(fmt) && cfg.blend) {
+        return { writeMask: cfg.writeMask, format: fmt };
+      }
       return { ...cfg, format: fmt };
     });
 
@@ -1109,6 +1209,7 @@ struct _ClearParams {
       },
       primitive: {
         topology: gpuTopo,
+        ...(stripFmt ? { stripIndexFormat: stripFmt } : {}),
         frontFace: 'cw', // Inverted from OpenGL 'ccw' due to Y-clip flip
         cullMode: pipe.cullMode,
       },
@@ -1147,20 +1248,30 @@ struct _ClearParams {
     }
 
     const pipeline = d.createRenderPipeline(desc);
-    const specPipe = { bgl, pipeline, uboSlots, unfiltMask };
+    const specPipe: SpecializedPipelineRec = {
+      bgl,
+      pipeline,
+      uboSlots,
+      unfiltMask,
+      nonFiltSamplerMask,
+      cubeMask,
+      intTexMask,
+      uintTexMask,
+      stripIndexFormat: stripFmt,
+    };
     pipe.specialized.set(key, specPipe);
-    if (unfiltMask === 0) {
+    if (unfiltMask === 0 && !isStripTopo) {
       pipe.lastSpecPassSig = activePassFormatSig;
       pipe.lastSpec = specPipe;
     }
     return specPipe;
   }
 
-  function bindCurrentUniformGroup(pipe: PipelineRec, specPipe: { bgl: GPUBindGroupLayout; uboSlots: number[]; unfiltMask: number }): void {
+  function bindCurrentUniformGroup(pipe: PipelineRec, specPipe: SpecializedPipelineRec): void {
     if (!activePass || (pipe.uniforms.length === 0 && !pipe.hasPushConstants)) return;
 
     const computeUboBindSize = (b: { bufId: number; offset: number; size: number } | null | undefined, bufRec: BufferRec | undefined): number => {
-      if (!bufRec) return 256;
+      if (!bufRec) return 65536;
       const requested = b && b.size > 0 ? ((b.size + 15) & ~15) : Math.min(bufRec.size, 65536);
       return Math.min(bufRec.size, Math.max(16, requested), 65536);
     };
@@ -1192,7 +1303,9 @@ struct _ClearParams {
           grown.set(dynamicOffsetScratch);
           dynamicOffsetScratch = grown;
         }
-        dynamicOffsetScratch[dynCount++] = bufRec ? Math.min(b!.offset, Math.max(0, (bufRec.size - bindSize) & ~255)) : 0;
+        dynamicOffsetScratch[dynCount++] = bufRec
+          ? Math.min((b!.offset & ~255) >>> 0, Math.max(0, (bufRec.size - bindSize) & ~255))
+          : 0;
       } else if (u.type === UNI_TEXEL_BUFFER) {
         const b = currentBoundBufs[u.slot];
         const bufRec = b ? buffers.get(b.bufId) : undefined;
@@ -1228,12 +1341,19 @@ struct _ClearParams {
     }
 
     const dummy = ensureDummyResources();
+    const fallbackTexView = (slot: number): GPUTextureView => {
+      const bit = 1 << slot;
+      if (specPipe.cubeMask & bit) return dummy.cubeView();
+      if (specPipe.intTexMask & bit) return dummy.sintView();
+      if (specPipe.uintTexMask & bit) return dummy.uintView();
+      return dummy.view;
+    };
     const ids = pipe.lastBgIds ?? new Int32Array(uLen);
     const extra = pipe.lastBgExtra ?? new Int32Array(uLen);
     pipe.lastBgIds = ids;
     pipe.lastBgExtra = extra;
 
-    const sigParts: string[] = [activePassFormatSig, `UF${specPipe.unfiltMask}`];
+    const sigParts: string[] = [activePassFormatSig, `UF${specPipe.unfiltMask}`, `NF${specPipe.nonFiltSamplerMask}`];
     for (let i = 0; i < uLen; i++) {
       const u = pipe.uniforms[i];
       if (u.type === UNI_UNIFORM_BUFFER) {
@@ -1283,24 +1403,30 @@ struct _ClearParams {
           const b = currentBoundBufs[u.slot];
           const bufRec = b ? buffers.get(b.bufId) : undefined;
           const fmtOrd = u.formatOrd >= 0 ? u.formatOrd : 25;
-          const tView = bufRec ? ensureTboView(bufRec, fmtOrd) : dummy.view;
+          const tView = bufRec ? ensureTboView(bufRec, fmtOrd) : fallbackTexView(u.slot);
           entries.push({ binding: u.slot * 2, resource: tView });
         } else if (u.type === UNI_INPUT_ATTACHMENT) {
           const tv = currentBoundTexs[u.slot];
           const viewRec = tv ? textureViews.get(tv.viewId) : undefined;
-          entries.push({ binding: u.slot * 2, resource: viewRec ? viewRec.gpuView : dummy.view });
+          entries.push({ binding: u.slot * 2, resource: viewRec ? viewRec.gpuView : fallbackTexView(u.slot) });
         } else {
           const tv = currentBoundTexs[u.slot];
           const viewRec = tv ? textureViews.get(tv.viewId) : undefined;
           const sampRec = tv ? samplers.get(tv.samplerId) : undefined;
-          const slotNeedsNonFiltering = Boolean(specPipe.unfiltMask & (1 << u.slot));
+          const bit = 1 << u.slot;
+          const wantsCube = Boolean(specPipe.cubeMask & bit);
+          const dimMatches = viewRec ? (wantsCube ? viewRec.dimension === 'cube' : viewRec.dimension === '2d') : false;
+          const slotNeedsNonFiltering = Boolean(specPipe.nonFiltSamplerMask & bit);
           const gpuSamp =
             slotNeedsNonFiltering && sampRec?.isFiltering
               ? dummy.sampler
               : sampRec
                 ? sampRec.gpuSampler
                 : dummy.sampler;
-          entries.push({ binding: u.slot * 2, resource: viewRec ? viewRec.gpuView : dummy.view });
+          entries.push({
+            binding: u.slot * 2,
+            resource: viewRec && dimMatches ? viewRec.gpuView : fallbackTexView(u.slot),
+          });
           entries.push({ binding: u.slot * 2 + 1, resource: gpuSamp });
         }
       }
@@ -1379,7 +1505,11 @@ struct _ClearParams {
       size: alignedSize,
       usage: gpuUsage,
     });
-    const keepShadow = Boolean(usage & (USAGE_UNIFORM_TEXEL_BUFFER | USAGE_MAP_READ));
+    const isPureCopyStaging =
+      (usage & USAGE_COPY_SRC) !== 0 &&
+      (usage & (USAGE_VERTEX | USAGE_INDEX | USAGE_UNIFORM)) === 0 &&
+      alignedSize <= 16 * 1024 * 1024;
+    const keepShadow = Boolean(usage & (USAGE_UNIFORM_TEXEL_BUFFER | USAGE_MAP_READ)) || isPureCopyStaging;
     buffers.set(id, {
       id,
       gpuBuffer,
@@ -1454,15 +1584,25 @@ struct _ClearParams {
       const d = buffers.get(dstId);
       const len = asLongNumber(size);
       if (!s || !d || len <= 0) return;
+      if (activePass) {
+        activePass.end();
+        activePass = null;
+      }
       const so = asLongNumber(srcOff);
       const doff = asLongNumber(dstOff);
-      if (d.shadow && s.shadow && doff + len <= d.shadow.byteLength && so + len <= s.shadow.byteLength) {
+      if (d.shadow && s.shadow && doff >= 0 && so >= 0 && doff + len <= d.shadow.byteLength && so + len <= s.shadow.byteLength) {
         d.shadow.set(s.shadow.subarray(so, so + len), doff);
       }
       d.revision++;
-      activeUsedBuffers.add(srcId);
-      activeUsedBuffers.add(dstId);
-      ensureEncoder().copyBufferToBuffer(s.gpuBuffer, so, d.gpuBuffer, doff, (len + 3) & ~3);
+      const aSo = so & ~3;
+      const aDo = doff & ~3;
+      const maxCopy = Math.min(s.size - aSo, d.size - aDo);
+      const copyLen = Math.min((len + 3) & ~3, maxCopy & ~3);
+      if (aSo >= 0 && aDo >= 0 && copyLen > 0) {
+        activeUsedBuffers.add(srcId);
+        activeUsedBuffers.add(dstId);
+        ensureEncoder().copyBufferToBuffer(s.gpuBuffer, aSo, d.gpuBuffer, aDo, copyLen);
+      }
     },
 
     readBufferToAddr(_lib, bufId: number, offset: Long, memAddr: Long, length: number) {
@@ -1543,12 +1683,16 @@ struct _ClearParams {
       const tex = textures.get(texId);
       if (!tex) return 0;
       const spec = formatSpecFor(tex.formatOrd, dev());
+      const dimension: '2d' | '2d-array' | 'cube' =
+        tex.isCubemap && tex.depthOrLayers === 6 ? 'cube' : tex.depthOrLayers > 1 ? '2d-array' : '2d';
+      const safeBaseMip = Math.max(0, Math.min(tex.mipLevels - 1, baseMipLevel | 0));
+      const safeMips = Math.max(1, Math.min(tex.mipLevels - safeBaseMip, mipLevels | 0));
       const gpuView = tex.gpuTexture.createView({
         format: tex.format,
-        dimension: tex.isCubemap && tex.depthOrLayers === 6 ? 'cube' : tex.depthOrLayers > 1 ? '2d-array' : '2d',
+        dimension,
         aspect: spec.isDepth && spec.hasStencil ? 'depth-only' : 'all',
-        baseMipLevel,
-        mipLevelCount: mipLevels,
+        baseMipLevel: safeBaseMip,
+        mipLevelCount: safeMips,
         baseArrayLayer: 0,
         arrayLayerCount: tex.depthOrLayers,
       });
@@ -1560,10 +1704,11 @@ struct _ClearParams {
         gpuView,
         format: tex.format,
         formatOrd: tex.formatOrd,
-        width: Math.max(1, tex.width >> baseMipLevel),
-        height: Math.max(1, tex.height >> baseMipLevel),
-        baseMip: baseMipLevel,
-        mipLevels,
+        width: Math.max(1, tex.width >> safeBaseMip),
+        height: Math.max(1, tex.height >> safeBaseMip),
+        baseMip: safeBaseMip,
+        mipLevels: safeMips,
+        dimension,
       });
       return id;
     },
@@ -1619,7 +1764,15 @@ struct _ClearParams {
 
     writeTextureAddr(_lib, texId: number, mipLevel: number, x: number, y: number, z: number, w: number, h: number, srcStride: number, formatOrd: number, memAddr: Long, byteLen: number) {
       const tex = textures.get(texId);
-      if (!tex || w <= 0 || h <= 0) return;
+      if (!tex || w <= 0 || h <= 0 || byteLen <= 0) return;
+      const mip = mipLevel | 0;
+      if (mip < 0 || mip >= tex.mipLevels) return;
+      const mipW = Math.max(1, tex.width >> mip);
+      const mipH = Math.max(1, tex.height >> mip);
+      if (x < 0 || y < 0 || x >= mipW || y >= mipH) return;
+      const cw = Math.min(w, mipW - x);
+      const ch = Math.min(h, mipH - y);
+      if (cw <= 0 || ch <= 0) return;
       if (activeEncoder && !activePass && activeUsedTextures.has(texId)) {
         flushSubmit();
       }
@@ -1628,17 +1781,32 @@ struct _ClearParams {
       const src = getArenaMemorySlice(memAddr, byteLen);
       const d = dev();
       if (spec.expandRgbToRgba) {
-        const exp = expandRgbBytes(src, spec, w, h, srcStride);
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: h }, [w, h, 1]);
+        const exp = expandRgbBytes(src, spec, cw, ch, srcStride);
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, layer] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: ch }, [cw, ch, 1]);
       } else {
-        const bpr = (srcStride > 0 ? srcStride : w) * spec.bytesPerBlock;
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, src, { bytesPerRow: bpr, rowsPerImage: h }, [w, h, 1]);
+        const bpr = Math.max(cw * spec.bytesPerBlock, (srcStride > 0 ? srcStride : w) * spec.bytesPerBlock);
+        const needed = bpr * (ch - 1) + cw * spec.bytesPerBlock;
+        let upload = src;
+        if (upload.byteLength < needed) {
+          const padded = new Uint8Array(needed);
+          padded.set(upload.subarray(0, Math.min(upload.byteLength, needed)));
+          upload = padded;
+        }
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, layer] }, upload, { bytesPerRow: bpr, rowsPerImage: ch }, [cw, ch, 1]);
       }
     },
 
     writeTextureBytes(_lib, texId: number, mipLevel: number, x: number, y: number, z: number, w: number, h: number, srcStride: number, formatOrd: number, data: Int8Array, srcOffset: number, byteLen: number) {
       const tex = textures.get(texId);
-      if (!tex || !data || w <= 0 || h <= 0) return;
+      if (!tex || !data || w <= 0 || h <= 0 || byteLen <= 0) return;
+      const mip = mipLevel | 0;
+      if (mip < 0 || mip >= tex.mipLevels) return;
+      const mipW = Math.max(1, tex.width >> mip);
+      const mipH = Math.max(1, tex.height >> mip);
+      if (x < 0 || y < 0 || x >= mipW || y >= mipH) return;
+      const cw = Math.min(w, mipW - x);
+      const ch = Math.min(h, mipH - y);
+      if (cw <= 0 || ch <= 0) return;
       if (activeEncoder && !activePass && activeUsedTextures.has(texId)) {
         flushSubmit();
       }
@@ -1647,85 +1815,122 @@ struct _ClearParams {
       const src = new Uint8Array(data.buffer, data.byteOffset + srcOffset, byteLen);
       const d = dev();
       if (spec.expandRgbToRgba) {
-        const exp = expandRgbBytes(src, spec, w, h, srcStride);
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: h }, [w, h, 1]);
+        const exp = expandRgbBytes(src, spec, cw, ch, srcStride);
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, layer] }, exp.bytes, { bytesPerRow: exp.bytesPerRow, rowsPerImage: ch }, [cw, ch, 1]);
       } else {
-        const bpr = (srcStride > 0 ? srcStride : w) * spec.bytesPerBlock;
-        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel, origin: [x, y, layer] }, src, { bytesPerRow: bpr, rowsPerImage: h }, [w, h, 1]);
+        const bpr = Math.max(cw * spec.bytesPerBlock, (srcStride > 0 ? srcStride : w) * spec.bytesPerBlock);
+        const needed = bpr * (ch - 1) + cw * spec.bytesPerBlock;
+        let upload = src;
+        if (upload.byteLength < needed) {
+          const padded = new Uint8Array(needed);
+          padded.set(upload.subarray(0, Math.min(upload.byteLength, needed)));
+          upload = padded;
+        }
+        d.queue.writeTexture({ texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, layer] }, upload, { bytesPerRow: bpr, rowsPerImage: ch }, [cw, ch, 1]);
       }
     },
 
     copyBufferToTexture(_lib, bufId: number, offset: Long, bufStride: number, bufHeight: number, texId: number, mipLevel: number, x: number, y: number, z: number, width: number, height: number, depth: number) {
       const buf = buffers.get(bufId);
       const tex = textures.get(texId);
-      if (!buf || !tex || width <= 0 || height <= 0) return;
-      if (activeEncoder && !activePass && buf.shadow && activeUsedTextures.has(texId) && ((bufStride > 0 ? bufStride : width) * formatSpecFor(tex.formatOrd, dev()).bytesPerBlock & 255) !== 0) {
-        flushSubmit();
+      if (!buf || !tex || width <= 0 || height <= 0 || depth <= 0) return;
+      if (activePass) {
+        activePass.end();
+        activePass = null;
       }
-      activeUsedTextures.add(texId);
+      const mip = mipLevel | 0;
+      if (mip < 0 || mip >= tex.mipLevels) return;
+      const mipW = Math.max(1, tex.width >> mip);
+      const mipH = Math.max(1, tex.height >> mip);
+      if (x < 0 || y < 0 || z < 0 || x >= mipW || y >= mipH || z >= tex.depthOrLayers) return;
+      const cw = Math.min(width, mipW - x);
+      const ch = Math.min(height, mipH - y);
+      const cd = Math.min(depth, tex.depthOrLayers - z);
+      if (cw <= 0 || ch <= 0 || cd <= 0) return;
+
       const spec = formatSpecFor(tex.formatOrd, dev());
       const rawRowBytes = (bufStride > 0 ? bufStride : width) * spec.bytesPerBlock;
       const off = asLongNumber(offset);
+      if (off < 0 || off >= buf.size) return;
+      const rowsImg = bufHeight > 0 ? bufHeight : height;
+      const rowDataBytes = cw * spec.bytesPerBlock;
+      const requiredBytes = rawRowBytes * Math.max(0, rowsImg * (cd - 1) + (ch - 1)) + rowDataBytes;
 
-      // WebGPU copyBufferToTexture requires bytesPerRow to be a multiple of 256
-      if ((rawRowBytes & 255) === 0 && !spec.expandRgbToRgba) {
+      // Prefer CPU shadow via queue.writeTexture when present (no 4-byte or 256-byte alignment restrictions, no temp GPUBuffer)
+      if (buf.shadow && off < buf.shadow.byteLength) {
+        if (activeEncoder && activeUsedTextures.has(texId)) {
+          flushSubmit();
+        }
+        const sub = buf.shadow.subarray(off);
+        if (spec.expandRgbToRgba) {
+          const exp = expandRgbBytes(sub, spec, cw, ch, bufStride);
+          dev().queue.writeTexture(
+            { texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, z] },
+            exp.bytes,
+            { bytesPerRow: exp.bytesPerRow, rowsPerImage: ch },
+            [cw, ch, cd],
+          );
+        } else {
+          let upload = sub;
+          if (upload.byteLength < requiredBytes) {
+            const padded = new Uint8Array(requiredBytes);
+            padded.set(upload.subarray(0, Math.min(upload.byteLength, requiredBytes)));
+            upload = padded;
+          }
+          dev().queue.writeTexture(
+            { texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, z] },
+            upload,
+            { bytesPerRow: rawRowBytes, rowsPerImage: rowsImg },
+            [cw, ch, cd],
+          );
+        }
+        return;
+      }
+
+      activeUsedTextures.add(texId);
+      // WebGPU copyBufferToTexture requires bytesPerRow to be a multiple of 256 and offset a multiple of bytesPerBlock
+      if (
+        (rawRowBytes & 255) === 0 &&
+        !spec.expandRgbToRgba &&
+        (off % spec.bytesPerBlock) === 0 &&
+        off + requiredBytes <= buf.size
+      ) {
         activeUsedBuffers.add(bufId);
         ensureEncoder().copyBufferToTexture(
-          { buffer: buf.gpuBuffer, offset: off, bytesPerRow: rawRowBytes, rowsPerImage: bufHeight > 0 ? bufHeight : height },
-          { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
-          [width, height, depth],
+          { buffer: buf.gpuBuffer, offset: off, bytesPerRow: rawRowBytes, rowsPerImage: rowsImg },
+          { texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, z] },
+          [cw, ch, cd],
         );
         return;
       }
 
-      // If buffer has CPU shadow or needs 256-align / RGB->RGBA expansion, fall back cleanly via queue.writeTexture if shadow exists,
-      // or compute 256-aligned bytesPerRow copy if aligned, else temporary aligned staging buffer
-      if (buf.shadow) {
-        const sub = buf.shadow.subarray(off);
-        if (spec.expandRgbToRgba) {
-          const exp = expandRgbBytes(sub, spec, width, height, bufStride);
-          dev().queue.writeTexture(
-            { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
-            exp.bytes,
-            { bytesPerRow: exp.bytesPerRow, rowsPerImage: height },
-            [width, height, depth],
-          );
-        } else {
-          dev().queue.writeTexture(
-            { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
-            sub,
-            { bytesPerRow: rawRowBytes, rowsPerImage: bufHeight > 0 ? bufHeight : height },
-            [width, height, depth],
-          );
-        }
-        return;
-      }
-
-      // GPU-side copyBufferToTexture row-by-row when rawRowBytes is not 256-aligned
-      const alignedRowBytes = Math.ceil(rawRowBytes / 256) * 256;
+      // GPU-side copyBufferToTexture row-by-row when rawRowBytes is not 256-aligned (strictly 4-byte aligned copyBufferToBuffer)
+      const alignedRowBytes = Math.max(256, Math.ceil(Math.max(rawRowBytes, rowDataBytes) / 256) * 256);
       const staging = dev().createBuffer({
         label: 'MineWeb CopyB2T Stage',
-        size: alignedRowBytes * height * depth,
+        size: alignedRowBytes * ch * cd,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       });
       const enc = ensureEncoder();
       activeUsedBuffers.add(bufId);
-      const rowCopyBytes = Math.min(rawRowBytes, width * spec.bytesPerBlock);
+      const rowCopyBytes = Math.min(rawRowBytes, rowDataBytes);
       const copyLenAligned = (rowCopyBytes + 3) & ~3;
-      const rowsImg = bufHeight > 0 ? bufHeight : height;
-      for (let dIdx = 0; dIdx < depth; dIdx++) {
-        for (let r = 0; r < height; r++) {
+      for (let dIdx = 0; dIdx < cd; dIdx++) {
+        for (let r = 0; r < ch; r++) {
           const sOff = off + (dIdx * rowsImg + r) * rawRowBytes;
-          const dOff = (dIdx * height + r) * alignedRowBytes;
-          if (sOff + copyLenAligned <= buf.size) {
-            enc.copyBufferToBuffer(buf.gpuBuffer, sOff, staging, dOff, copyLenAligned);
+          const alignedSOff = sOff & ~3;
+          const dOff = (dIdx * ch + r) * alignedRowBytes;
+          const maxLen = (buf.size - alignedSOff) & ~3;
+          const cLen = Math.min(copyLenAligned, maxLen);
+          if (alignedSOff >= 0 && cLen > 0) {
+            enc.copyBufferToBuffer(buf.gpuBuffer, alignedSOff, staging, dOff, cLen);
           }
         }
       }
       enc.copyBufferToTexture(
-        { buffer: staging, offset: 0, bytesPerRow: alignedRowBytes, rowsPerImage: height },
-        { texture: tex.gpuTexture, mipLevel, origin: [x, y, z] },
-        [width, height, depth],
+        { buffer: staging, offset: 0, bytesPerRow: alignedRowBytes, rowsPerImage: ch },
+        { texture: tex.gpuTexture, mipLevel: mip, origin: [x, y, z] },
+        [cw, ch, cd],
       );
       pendingDestroyBuffers.push(staging);
     },
@@ -1789,12 +1994,27 @@ struct _ClearParams {
       const src = textures.get(srcTexId);
       const dst = textures.get(dstTexId);
       if (!src || !dst || w <= 0 || h <= 0) return;
+      if (src.format !== dst.format) return;
+      if (srcTexId === dstTexId && srcMip === dstMip) return;
+      if (srcMip < 0 || srcMip >= src.mipLevels || dstMip < 0 || dstMip >= dst.mipLevels) return;
+      const srcMipW = Math.max(1, src.width >> srcMip);
+      const srcMipH = Math.max(1, src.height >> srcMip);
+      const dstMipW = Math.max(1, dst.width >> dstMip);
+      const dstMipH = Math.max(1, dst.height >> dstMip);
+      if (srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0) return;
+      const cw = Math.min(w, srcMipW - srcX, dstMipW - dstX);
+      const ch = Math.min(h, srcMipH - srcY, dstMipH - dstY);
+      if (cw <= 0 || ch <= 0) return;
+      if (activePass) {
+        activePass.end();
+        activePass = null;
+      }
       activeUsedTextures.add(srcTexId);
       activeUsedTextures.add(dstTexId);
       ensureEncoder().copyTextureToTexture(
         { texture: src.gpuTexture, mipLevel: srcMip, origin: [srcX, srcY, 0] },
         { texture: dst.gpuTexture, mipLevel: dstMip, origin: [dstX, dstY, 0] },
-        [w, h, 1],
+        [cw, ch, 1],
       );
     },
 
@@ -1837,6 +2057,8 @@ struct _ClearParams {
         uniforms.push({ slot, name: uName, type: uType, formatOrd });
         uniformBindingMap.set(uName, slot);
       }
+      // WebGPU setBindGroup dynamicOffsets must be ordered by ascending @binding(N)
+      uniforms.sort((a, b) => a.slot - b.slot);
 
       const d = dev();
       const mapSig = Array.from(uniformBindingMap.entries())
@@ -1899,20 +2121,24 @@ struct _ClearParams {
 
         const base = c * 7;
         const hasBlend = blendParams && blendParams[base] === 1;
+        const colorOp = BLEND_OPS[blendParams?.[base + 3]] ?? 'add';
+        const alphaOp = BLEND_OPS[blendParams?.[base + 6]] ?? 'add';
+        const colorMinMax = colorOp === 'min' || colorOp === 'max';
+        const alphaMinMax = alphaOp === 'min' || alphaOp === 'max';
         colorTargets.push({
           writeMask,
           ...(hasBlend
             ? {
                 blend: {
                   color: {
-                    srcFactor: BLEND_FACTORS[blendParams[base + 1]] ?? 'one',
-                    dstFactor: BLEND_FACTORS[blendParams[base + 2]] ?? 'zero',
-                    operation: BLEND_OPS[blendParams[base + 3]] ?? 'add',
+                    srcFactor: colorMinMax ? 'one' : (BLEND_FACTORS[blendParams[base + 1]] ?? 'one'),
+                    dstFactor: colorMinMax ? 'one' : (BLEND_FACTORS[blendParams[base + 2]] ?? 'zero'),
+                    operation: colorOp,
                   },
                   alpha: {
-                    srcFactor: BLEND_FACTORS[blendParams[base + 4]] ?? 'one',
-                    dstFactor: BLEND_FACTORS[blendParams[base + 5]] ?? 'zero',
-                    operation: BLEND_OPS[blendParams[base + 6]] ?? 'add',
+                    srcFactor: alphaMinMax ? 'one' : (BLEND_FACTORS[blendParams[base + 4]] ?? 'one'),
+                    dstFactor: alphaMinMax ? 'one' : (BLEND_FACTORS[blendParams[base + 5]] ?? 'zero'),
+                    operation: alphaOp,
                   },
                 },
               }
@@ -2264,8 +2490,19 @@ struct _ClearParams {
             firstClearColor = [colorClears[cBase], colorClears[cBase + 1], colorClears[cBase + 2], colorClears[cBase + 3]];
           }
         }
+        const cTex = textures.get(vRec.texId);
+        const passColorView = cTex && (vRec.mipLevels > 1 || vRec.dimension !== '2d')
+          ? cTex.gpuTexture.createView({
+              format: cTex.format,
+              dimension: '2d',
+              baseMipLevel: vRec.baseMip,
+              mipLevelCount: 1,
+              baseArrayLayer: 0,
+              arrayLayerCount: 1,
+            })
+          : vRec.gpuView;
         colorAttachments.push({
-          view: vRec.gpuView,
+          view: passColorView,
           loadOp: clear ? 'clear' : 'load',
           storeOp: 'store',
           ...(clear && colorClears ? { clearValue: [colorClears[cBase], colorClears[cBase + 1], colorClears[cBase + 2], colorClears[cBase + 3]] } : {}),
@@ -2289,9 +2526,17 @@ struct _ClearParams {
           const spec = dTex ? formatSpecFor(dTex.formatOrd, dev()) : undefined;
           depthFormat = dvRec.format;
           depthHasStencil = Boolean(spec?.hasStencil);
-          // For depth+stencil attachments in WebGPU, use the full-aspect texture view for RenderPass
-          const passDepthView = dTex && spec?.hasStencil
-            ? dTex.gpuTexture.createView({ aspect: 'all', baseMipLevel: dvRec.baseMip, mipLevelCount: dvRec.mipLevels })
+          const clampedDepthClear = Math.max(0, Math.min(1, Number.isFinite(depthClear) ? depthClear : 0));
+          // For depth+stencil attachments in WebGPU, use a single-mip full-aspect texture view for RenderPass
+          const passDepthView = dTex && (spec?.hasStencil || dvRec.mipLevels > 1 || dvRec.dimension !== '2d')
+            ? dTex.gpuTexture.createView({
+                dimension: '2d',
+                aspect: 'all',
+                baseMipLevel: dvRec.baseMip,
+                mipLevelCount: 1,
+                baseArrayLayer: 0,
+                arrayLayerCount: 1,
+              })
             : dvRec.gpuView;
           depthStencilAttachment = {
             view: passDepthView,
@@ -2299,7 +2544,7 @@ struct _ClearParams {
               ? {
                   depthLoadOp: dClear ? 'clear' : 'load',
                   depthStoreOp: 'store',
-                  ...(dClear ? { depthClearValue: depthClear } : {}),
+                  ...(dClear ? { depthClearValue: clampedDepthClear } : {}),
                 }
               : {}),
             ...(spec?.hasStencil
@@ -2365,7 +2610,7 @@ struct _ClearParams {
 
       // Matches VulkanRenderPass.<init>: viewport is always full attachment size; renderArea restricts scissor/clear.
       activePass.setViewport(0, 0, targetW, targetH, 0, 1);
-      activePassArea = { x: sx, y: sy, w: Math.max(1, sw), h: Math.max(1, sh) };
+      activePassArea = { x: sx, y: sy, w: sw, h: sh };
       if (sw > 0 && sh > 0) {
         activePass.setScissorRect(sx, sy, sw, sh);
         if (canEmulatePartialClear) {
@@ -2400,13 +2645,20 @@ struct _ClearParams {
       if (!activePass || !cmdBuf) return;
       const pass = activePass;
       let idx = 0;
-      let specPipe: { bgl: GPUBindGroupLayout; pipeline: GPURenderPipeline; uboSlots: number[]; unfiltMask: number } | null = null;
+      let specPipe: SpecializedPipelineRec | null = null;
       let uniformDirty = true;
       let quadIndexOverride = false;
 
       const ensureBound = () => {
         if (!currentPipeline) return false;
-        if (!specPipe || (uniformDirty && currentPipeline.hasTextureUniforms)) {
+        const isStripTopo =
+          currentPipeline.topology === TOPO_TRIANGLE_STRIP ||
+          currentPipeline.topology === TOPO_DEBUG_LINE_STRIP;
+        const stripMismatch =
+          isStripTopo &&
+          specPipe !== null &&
+          specPipe.stripIndexFormat !== (currentIndexBuf?.format ?? 'uint32');
+        if (!specPipe || stripMismatch || (uniformDirty && currentPipeline.hasTextureUniforms)) {
           const nextSpec = getOrCreateSpecializedPipeline(currentPipeline);
           if (nextSpec !== specPipe) {
             specPipe = nextSpec;
@@ -2477,9 +2729,13 @@ struct _ClearParams {
             const bRec = buffers.get(bufId);
             if (bRec) {
               activeUsedBuffers.add(bufId);
-              const offset = offLo + offHi * 4294967296;
-              const size = lenLo + lenHi * 4294967296;
-              pass.setVertexBuffer(slot, bRec.gpuBuffer, offset, size > 0 ? size : undefined);
+              const rawOff = offLo + offHi * 4294967296;
+              const offset = rawOff & ~3;
+              const rawSize = lenLo + lenHi * 4294967296;
+              if (offset >= 0 && offset < bRec.size) {
+                const clampedSize = rawSize > 0 ? Math.min(rawSize, bRec.size - offset) : undefined;
+                pass.setVertexBuffer(slot, bRec.gpuBuffer, offset, clampedSize);
+              }
             }
             break;
           }
@@ -2490,6 +2746,13 @@ struct _ClearParams {
             const bRec = buffers.get(bufId);
             if (bRec) {
               activeUsedBuffers.add(bufId);
+              if (
+                currentIndexBuf?.format !== format &&
+                currentPipeline &&
+                (currentPipeline.topology === TOPO_TRIANGLE_STRIP || currentPipeline.topology === TOPO_DEBUG_LINE_STRIP)
+              ) {
+                specPipe = null;
+              }
               currentIndexBuf = { bufId, format };
               quadIndexOverride = false;
               pass.setIndexBuffer(bRec.gpuBuffer, format);
