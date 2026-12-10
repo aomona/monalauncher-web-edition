@@ -1,4 +1,5 @@
 import { extensionFetch } from '../extension/bridge';
+import { getDateLocale, L } from '../i18n';
 
 export const DEFAULT_MS_CLIENT_ID = 'f8d68570-e721-4aba-9c3e-1052d41e431a';
 
@@ -311,7 +312,7 @@ function formatDashedUuid(raw: string): string {
 
 async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
-    throw new DOMException('サインインがキャンセルされました / Sign-in aborted', 'AbortError');
+    throw new DOMException(L('サインインがキャンセルされました', 'Sign-in aborted'), 'AbortError');
   }
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => {
@@ -320,7 +321,7 @@ async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = (): void => {
       window.clearTimeout(timer);
-      reject(new DOMException('サインインがキャンセルされました / Sign-in aborted', 'AbortError'));
+      reject(new DOMException(L('サインインがキャンセルされました', 'Sign-in aborted'), 'AbortError'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -370,7 +371,7 @@ export async function requestMicrosoftDeviceCode(
   });
 
   const res = await extensionFetch(
-    'https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode?mkt=ja-JP',
+    `https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode?mkt=${getDateLocale()}`,
     {
       method: 'POST',
       headers: {
@@ -387,7 +388,10 @@ export async function requestMicrosoftDeviceCode(
     throw new Error(
       data?.error_description ||
         data?.error ||
-        `Microsoft デバイスコード取得に失敗しました (HTTP ${res.status})`,
+        L(
+          `Microsoft デバイスコード取得に失敗しました (HTTP ${res.status})`,
+          `Failed to request Microsoft device code (HTTP ${res.status})`,
+        ),
     );
   }
 
@@ -437,16 +441,34 @@ interface McProfileResponse {
 function mapXstsError(xErr: number | undefined, fallback?: string): string {
   switch (xErr) {
     case 2148916233:
-      return 'この Microsoft アカウントには Xbox プロフィールがありません。先に Xbox アカウントを作成してください。';
+      return L(
+        'この Microsoft アカウントには Xbox プロフィールがありません。先に Xbox アカウントを作成してください。',
+        'This Microsoft account does not have an Xbox profile. Please create an Xbox profile first.',
+      );
     case 2148916235:
-      return 'お住まいの地域では Xbox Live が利用できません。';
+      return L(
+        'お住まいの地域では Xbox Live が利用できません。',
+        'Xbox Live is not available in your region.',
+      );
     case 2148916236:
     case 2148916237:
-      return 'Xbox アカウントで年齢確認が必要です。';
+      return L(
+        'Xbox アカウントで年齢確認が必要です。',
+        'Adult verification is required on your Xbox account.',
+      );
     case 2148916238:
-      return '未成年アカウントのため、大人が Microsoft ファミリーグループへ追加する必要があります。';
+      return L(
+        '未成年アカウントのため、大人が Microsoft ファミリーグループへ追加する必要があります。',
+        'This is a child account and must be added to a Microsoft Family group by an adult.',
+      );
     default:
-      return fallback || `XSTS 認証に失敗しました (XErr: ${String(xErr ?? 'unknown')})`;
+      return (
+        fallback ||
+        L(
+          `XSTS 認証に失敗しました (XErr: ${String(xErr ?? 'unknown')})`,
+          `XSTS authentication failed (XErr: ${String(xErr ?? 'unknown')})`,
+        )
+      );
   }
 }
 
@@ -457,7 +479,7 @@ async function exchangeMicrosoftTokenForMinecraft(
   signal?: AbortSignal,
 ): Promise<AuthProfile> {
   // Step 2: Xbox Live User Authentication
-  onStatus?.('Xbox Live 認証を実行中...');
+  onStatus?.(L('Xbox Live 認証を実行中...', 'Authenticating with Xbox Live...'));
   const xblRes = await extensionFetch('https://user.auth.xboxlive.com/user/authenticate', {
     method: 'POST',
     headers: {
@@ -481,11 +503,16 @@ async function exchangeMicrosoftTokenForMinecraft(
   const uhs = xblData?.DisplayClaims?.xui?.[0]?.uhs;
   const xuid = xblData?.DisplayClaims?.xui?.[0]?.xid;
   if (!xblRes.ok || !xblToken || !uhs) {
-    throw new Error(`Xbox Live 認証に失敗しました (HTTP ${xblRes.status})`);
+    throw new Error(
+      L(
+        `Xbox Live 認証に失敗しました (HTTP ${xblRes.status})`,
+        `Xbox Live authentication failed (HTTP ${xblRes.status})`,
+      ),
+    );
   }
 
   // Step 3: XSTS Token
-  onStatus?.('XSTS トークンを取得中...');
+  onStatus?.(L('XSTS トークンを取得中...', 'Fetching XSTS token...'));
   const xstsRes = await extensionFetch('https://xsts.auth.xboxlive.com/xsts/authorize', {
     method: 'POST',
     headers: {
@@ -511,7 +538,7 @@ async function exchangeMicrosoftTokenForMinecraft(
   const xstsXuid = xstsData.DisplayClaims?.xui?.[0]?.xid ?? xuid;
 
   // Step 4: Minecraft Services Login
-  onStatus?.('Minecraft Services にログイン中...');
+  onStatus?.(L('Minecraft Services にログイン中...', 'Signing in to Minecraft Services...'));
   const mcRes = await extensionFetch(
     'https://api.minecraftservices.com/authentication/login_with_xbox',
     {
@@ -530,19 +557,30 @@ async function exchangeMicrosoftTokenForMinecraft(
   const mcParsed = await safeParseJson<McLoginResponse>(mcRes);
   if (mcParsed.isHtml && mcRes.status === 403) {
     throw new Error(
-      'Minecraft Services への直接接続が一時的に拒否されました (HTTP 403)。MonaLauncher Web Helper 拡張機能が有効か確認して再試行してください。',
+      L(
+        'Minecraft Services への直接接続が一時的に拒否されました (HTTP 403)。MonaLauncher Web Helper 拡張機能が有効か確認して再試行してください。',
+        'Direct connection to Minecraft Services was rejected (HTTP 403). Please ensure MonaLauncher Web Helper extension is enabled and try again.',
+      ),
     );
   }
   if (!mcRes.ok || !mcParsed.data?.access_token) {
     throw new Error(
       mcParsed.data?.errorMessage ||
         mcParsed.data?.error ||
-        `Minecraft ログインに失敗しました (HTTP ${mcRes.status})`,
+        L(
+          `Minecraft ログインに失敗しました (HTTP ${mcRes.status})`,
+          `Minecraft login failed (HTTP ${mcRes.status})`,
+        ),
     );
   }
 
   // Step 5: Fetch Minecraft Profile (verifies Java Edition ownership)
-  onStatus?.('Minecraft プロフィールと所有権を確認中...');
+  onStatus?.(
+    L(
+      'Minecraft プロフィールと所有権を確認中...',
+      'Checking Minecraft profile and game ownership...',
+    ),
+  );
   const profileRes = await extensionFetch(
     'https://api.minecraftservices.com/minecraft/profile',
     {
@@ -558,19 +596,28 @@ async function exchangeMicrosoftTokenForMinecraft(
   const profileParsed = await safeParseJson<McProfileResponse>(profileRes);
   if (profileParsed.isHtml && profileRes.status === 403) {
     throw new Error(
-      'Minecraft プロフィール取得が一時的に拒否されました (HTTP 403)。MonaLauncher Web Helper 拡張機能が有効か確認して再試行してください。',
+      L(
+        'Minecraft プロフィール取得が一時的に拒否されました (HTTP 403)。MonaLauncher Web Helper 拡張機能が有効か確認して再試行してください。',
+        'Fetching Minecraft profile was rejected (HTTP 403). Please ensure MonaLauncher Web Helper extension is enabled and try again.',
+      ),
     );
   }
   if (profileRes.status === 404 || !profileParsed.data?.id || !profileParsed.data.name) {
     throw new Error(
-      'この Microsoft アカウントには Minecraft: Java Edition の所有権が見つかりませんでした。Java Edition 所有アカウントを使用するか、「デモでプレイ」をご利用ください。',
+      L(
+        'この Microsoft アカウントには Minecraft: Java Edition の所有権が見つかりませんでした。Java Edition 所有アカウントを使用するか、「デモでプレイ」をご利用ください。',
+        'No Minecraft: Java Edition license was found on this Microsoft account. Use an account that owns Java Edition, or choose "Play Demo".',
+      ),
     );
   }
   if (!profileRes.ok) {
     throw new Error(
       profileParsed.data?.errorMessage ||
         profileParsed.data?.error ||
-        `Minecraft プロフィール取得に失敗しました (HTTP ${profileRes.status})`,
+        L(
+          `Minecraft プロフィール取得に失敗しました (HTTP ${profileRes.status})`,
+          `Failed to fetch Minecraft profile (HTTP ${profileRes.status})`,
+        ),
     );
   }
 
@@ -585,7 +632,7 @@ async function exchangeMicrosoftTokenForMinecraft(
   };
 
   saveMsProfile(profile);
-  onStatus?.(`サインイン完了: ${profile.username}`);
+  onStatus?.(L(`サインイン完了: ${profile.username}`, `Signed in as ${profile.username}`));
   return profile;
 }
 
@@ -600,7 +647,10 @@ export async function completeMicrosoftDeviceCodeAuth(
   const deadline = Date.now() + deviceCode.expiresIn * 1000;
 
   onStatus?.(
-    `ブラウザで ${deviceCode.verificationUri} を開き、コード ${deviceCode.userCode} を入力してください...`,
+    L(
+      `ブラウザで ${deviceCode.verificationUri} を開き、コード ${deviceCode.userCode} を入力してください...`,
+      `Open ${deviceCode.verificationUri} in your browser and enter code ${deviceCode.userCode}...`,
+    ),
   );
 
   let msAccessToken = '';
@@ -642,21 +692,31 @@ export async function completeMicrosoftDeviceCodeAuth(
       continue;
     }
     if (tokenData?.error === 'expired_token' || tokenData?.error === 'bad_verification_code') {
-      throw new Error('認証コードの有効期限が切れました。もう一度お試しください。');
+      throw new Error(
+        L(
+          '認証コードの有効期限が切れました。もう一度お試しください。',
+          'Verification code expired. Please try again.',
+        ),
+      );
     }
     if (tokenData?.error === 'access_denied' || tokenData?.error === 'authorization_declined') {
-      throw new Error('Microsoft サインインがキャンセルされました。');
+      throw new Error(
+        L('Microsoft サインインがキャンセルされました。', 'Microsoft sign-in was canceled.'),
+      );
     }
 
     throw new Error(
       tokenData?.error_description ||
         tokenData?.error ||
-        `Microsoft トークン取得に失敗しました (HTTP ${tokenRes.status})`,
+        L(
+          `Microsoft トークン取得に失敗しました (HTTP ${tokenRes.status})`,
+          `Failed to obtain Microsoft token (HTTP ${tokenRes.status})`,
+        ),
     );
   }
 
   if (!msAccessToken) {
-    throw new Error('Microsoft サインインがタイムアウトしました。');
+    throw new Error(L('Microsoft サインインがタイムアウトしました。', 'Microsoft sign-in timed out.'));
   }
 
   return await exchangeMicrosoftTokenForMinecraft(msAccessToken, msRefreshToken, onStatus, signal);
@@ -673,11 +733,16 @@ export async function refreshMicrosoftSession(
   }
   if (!profile.refreshToken) {
     clearSavedMsProfile();
-    throw new Error('Microsoft セッションの有効期限が切れました。再度ログインしてください。');
+    throw new Error(
+      L(
+        'Microsoft セッションの有効期限が切れました。再度ログインしてください。',
+        'Microsoft session expired. Please sign in again.',
+      ),
+    );
   }
 
   const effectiveClientId = clientId.trim() || DEFAULT_MS_CLIENT_ID;
-  onStatus?.('Microsoft セッションを更新中...');
+  onStatus?.(L('Microsoft セッションを更新中...', 'Refreshing Microsoft session...'));
   const tokenBody = new URLSearchParams({
     grant_type: 'refresh_token',
     client_id: effectiveClientId,
@@ -701,7 +766,12 @@ export async function refreshMicrosoftSession(
   const { data: tokenData } = await safeParseJson<MsTokenResponse>(tokenRes);
   if (!tokenRes.ok || !tokenData?.access_token) {
     clearSavedMsProfile();
-    throw new Error('Microsoft セッションの有効期限が切れました。再度ログインしてください。');
+    throw new Error(
+      L(
+        'Microsoft セッションの有効期限が切れました。再度ログインしてください。',
+        'Microsoft session expired. Please sign in again.',
+      ),
+    );
   }
 
   return await exchangeMicrosoftTokenForMinecraft(

@@ -1,3 +1,4 @@
+import { L, onLocaleChange } from '../i18n';
 import type { VfsBridge, VfsEntry } from '../natives/contracts';
 
 const ROOT_PATH = '/files/.minecraft';
@@ -57,38 +58,38 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
   overlay.className = 'mw-fm-overlay is-hidden';
   overlay.setAttribute('role', 'dialog');
   overlay.setAttribute('aria-modal', 'true');
-  overlay.setAttribute('aria-label', 'Minecraft 仮想ファイルマネージャー');
+  overlay.setAttribute('aria-label', L('Minecraft 仮想ファイルマネージャー', 'Minecraft Virtual File Manager'));
 
   overlay.innerHTML = `
     <div class="mw-fm-dialog">
       <div class="mw-fm-header">
         <div class="mw-fm-title-wrap">
-          <span class="mw-fm-title">ファイルマネージャー (/files/.minecraft)</span>
+          <span id="mw-fm-title" class="mw-fm-title"></span>
           <span id="mw-fm-status" class="mw-fm-status mw-mono"></span>
         </div>
-        <button id="mw-fm-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#EDEDED;">閉じる</button>
+        <button id="mw-fm-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#EDEDED;"></button>
       </div>
       <div class="mw-fm-quickbar" id="mw-fm-quickbar"></div>
       <div class="mw-fm-toolbar">
-        <button id="mw-fm-up-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#525252;">.. 上へ</button>
+        <button id="mw-fm-up-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#525252;"></button>
         <div id="mw-fm-path" class="mw-fm-path mw-mono">${ROOT_PATH}</div>
         <div class="mw-fm-toolbar-actions">
-          <button id="mw-fm-mkdir-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#525252;">新規フォルダ</button>
-          <button id="mw-fm-upload-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">アップロード</button>
-          <button id="mw-fm-refresh-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#EDEDED;">更新</button>
+          <button id="mw-fm-mkdir-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#525252;"></button>
+          <button id="mw-fm-upload-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;"></button>
+          <button id="mw-fm-refresh-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#EDEDED;"></button>
           <input id="mw-fm-upload-input" type="file" multiple class="is-hidden" />
         </div>
       </div>
       <div id="mw-fm-list" class="mw-fm-list mw-mono"></div>
-      <div class="mw-fm-footer">
-        リソースパック (.zip) やスクリーンショット (.png) をブラウザから直接アップロード・ダウンロードできます（このウィンドウへのドラッグ＆ドロップにも対応）
-      </div>
+      <div id="mw-fm-footer" class="mw-fm-footer"></div>
     </div>
   `;
 
   container.appendChild(overlay);
 
   const dialog = overlay.querySelector<HTMLElement>('.mw-fm-dialog')!;
+  const titleEl = overlay.querySelector<HTMLElement>('#mw-fm-title')!;
+  const footerEl = overlay.querySelector<HTMLElement>('#mw-fm-footer')!;
   const quickbar = overlay.querySelector<HTMLElement>('#mw-fm-quickbar')!;
   const pathEl = overlay.querySelector<HTMLElement>('#mw-fm-path')!;
   const statusEl = overlay.querySelector<HTMLElement>('#mw-fm-status')!;
@@ -99,6 +100,21 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
   const uploadBtn = overlay.querySelector<HTMLButtonElement>('#mw-fm-upload-btn')!;
   const refreshBtn = overlay.querySelector<HTMLButtonElement>('#mw-fm-refresh-btn')!;
   const uploadInput = overlay.querySelector<HTMLInputElement>('#mw-fm-upload-input')!;
+
+  const applyLocale = (): void => {
+    overlay.setAttribute('aria-label', L('Minecraft 仮想ファイルマネージャー', 'Minecraft Virtual File Manager'));
+    titleEl.textContent = L('ファイルマネージャー (/files/.minecraft)', 'File Manager (/files/.minecraft)');
+    closeBtn.textContent = L('閉じる', 'Close');
+    upBtn.textContent = L('.. 上へ', '.. Up');
+    mkdirBtn.textContent = L('新規フォルダ', 'New Folder');
+    uploadBtn.textContent = L('アップロード', 'Upload');
+    refreshBtn.textContent = L('更新', 'Refresh');
+    footerEl.textContent = L(
+      'リソースパック (.zip) やスクリーンショット (.png) をブラウザから直接アップロード・ダウンロードできます（このウィンドウへのドラッグ＆ドロップにも対応）',
+      'Upload or download resource packs (.zip), screenshots (.png), and saves directly in your browser (drag & drop onto this window is also supported).',
+    );
+  };
+  applyLocale();
 
   let bridge: VfsBridge | null = null;
   let currentPath = ROOT_PATH;
@@ -133,7 +149,10 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
     if (entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'mw-fm-empty';
-      empty.textContent = 'このフォルダは空です。ファイルをドラッグ＆ドロップするか「アップロード」で追加できます。';
+      empty.textContent = L(
+        'このフォルダは空です。ファイルをドラッグ＆ドロップするか「アップロード」で追加できます。',
+        'This folder is empty. Drag & drop files here or click "Upload" to add files.',
+      );
       listEl.appendChild(empty);
       return;
     }
@@ -166,7 +185,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
         const dlBtn = document.createElement('button');
         dlBtn.type = 'button';
         dlBtn.className = 'mw-fm-act-btn';
-        dlBtn.textContent = '保存';
+        dlBtn.textContent = L('保存', 'Save');
         dlBtn.addEventListener('click', () => void downloadFile(fullPath, entry.name));
         actions.appendChild(dlBtn);
       }
@@ -174,7 +193,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'mw-fm-act-btn is-danger';
-      delBtn.textContent = '削除';
+      delBtn.textContent = L('削除', 'Delete');
       delBtn.addEventListener('click', () => void deleteEntry(fullPath, entry.name, entry.isDir));
       actions.appendChild(delBtn);
 
@@ -197,14 +216,14 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
       listEl.textContent = '';
       const msg = document.createElement('div');
       msg.className = 'mw-fm-empty';
-      msg.textContent = 'JVM の起動完了を待機しています...';
+      msg.textContent = L('JVM の起動完了を待機しています...', 'Waiting for JVM startup to complete...');
       listEl.appendChild(msg);
-      setStatus('待機中');
+      setStatus(L('待機中', 'Waiting'));
       return;
     }
 
     busy = true;
-    setStatus('読み込み中...');
+    setStatus(L('読み込み中...', 'Loading...'));
     try {
       const res = await bridge.list(target);
       currentPath = normalizePath(res.path);
@@ -212,7 +231,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
       upBtn.disabled = currentPath === ROOT_PATH;
       updateQuickbarActive();
       renderEntries(res.entries);
-      setStatus(`${res.entries.length} 件`);
+      setStatus(L(`${res.entries.length} 件`, `${res.entries.length} item${res.entries.length === 1 ? '' : 's'}`));
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -223,7 +242,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
   const downloadFile = async (filePath: string, fallbackName: string): Promise<void> => {
     if (!bridge || busy) return;
     busy = true;
-    setStatus(`${fallbackName} を取得中...`);
+    setStatus(L(`${fallbackName} を取得中...`, `Downloading ${fallbackName}...`));
     try {
       const res = await bridge.read(filePath);
       const blob = new Blob([res.data.slice()], { type: 'application/octet-stream' });
@@ -235,7 +254,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      setStatus(`${res.name || fallbackName} をダウンロードしました`);
+      setStatus(L(`${res.name || fallbackName} をダウンロードしました`, `Downloaded ${res.name || fallbackName}`));
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -250,12 +269,17 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
       let count = 0;
       for (const f of Array.from(files)) {
         const safeName = (f.name || 'file').replace(/[\\/\x00-\x1f]/g, '_');
-        setStatus(`アップロード中: ${safeName} (${count + 1}/${files.length})`);
+        setStatus(
+          L(
+            `アップロード中: ${safeName} (${count + 1}/${files.length})`,
+            `Uploading: ${safeName} (${count + 1}/${files.length})`,
+          ),
+        );
         const buf = new Uint8Array(await f.arrayBuffer());
         await bridge.write(`${currentPath}/${safeName}`, buf);
         count++;
       }
-      setStatus(`${count} 件アップロードしました`);
+      setStatus(L(`${count} 件アップロードしました`, `Uploaded ${count} file${count === 1 ? '' : 's'}`));
       await loadDir(currentPath);
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err), true);
@@ -268,12 +292,15 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
     if (!bridge || busy) return;
     const confirmed = window.confirm(
       isDir
-        ? `フォルダ「${name}」とその中身をすべて削除しますか？`
-        : `ファイル「${name}」を削除しますか？`,
+        ? L(
+            `フォルダ「${name}」とその中身をすべて削除しますか？`,
+            `Delete folder "${name}" and all its contents?`,
+          )
+        : L(`ファイル「${name}」を削除しますか？`, `Delete file "${name}"?`),
     );
     if (!confirmed) return;
     busy = true;
-    setStatus(`削除中: ${name}`);
+    setStatus(L(`削除中: ${name}`, `Deleting: ${name}`));
     try {
       await bridge.delete(targetPath);
       await loadDir(currentPath);
@@ -299,7 +326,7 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
   });
   mkdirBtn.addEventListener('click', () => {
     if (!bridge || busy) return;
-    const name = window.prompt('新規フォルダ名を入力してください:');
+    const name = window.prompt(L('新規フォルダ名を入力してください:', 'Enter new folder name:'));
     if (!name || !name.trim()) return;
     const safe = name.trim().replace(/[\\/\x00-\x1f]/g, '_');
     void bridge
@@ -332,6 +359,13 @@ export function createFileManagerModal(container: HTMLElement): FileManagerContr
     }
   };
   window.addEventListener('keydown', onEsc, true);
+
+  onLocaleChange(() => {
+    applyLocale();
+    if (openState) {
+      void loadDir(currentPath);
+    }
+  });
 
   const open = (initialPath?: string): void => {
     if (typeof document !== 'undefined' && document.pointerLockElement) {

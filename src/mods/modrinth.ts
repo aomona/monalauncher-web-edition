@@ -1,3 +1,4 @@
+import { L } from '../i18n';
 import { getCachedFile, putCachedFile } from '../mojang/cache';
 import {
   computeSha1Hex,
@@ -11,7 +12,12 @@ export interface OptimizationModSpec {
   slug: string;
   name: string;
   description: string;
+  descriptionEn: string;
   approxBytes: number;
+}
+
+export function getOptimizationModDescription(spec: OptimizationModSpec): string {
+  return L(spec.description, spec.descriptionEn);
 }
 
 export const OPTIMIZATION_MOD_SPECS: readonly OptimizationModSpec[] = [
@@ -19,30 +25,35 @@ export const OPTIMIZATION_MOD_SPECS: readonly OptimizationModSpec[] = [
     slug: 'lithium',
     name: 'Lithium',
     description: '物理・AI・チャンク処理の高速化',
+    descriptionEn: 'Speeds up physics, mob AI, and chunk ticking',
     approxBytes: 930_000,
   },
   {
     slug: 'ferrite-core',
     name: 'FerriteCore',
     description: 'ブロック状態・モデルのメモリ消費削減',
+    descriptionEn: 'Reduces memory usage of block states and models',
     approxBytes: 75_000,
   },
   {
     slug: 'badoptimizations',
     name: 'BadOptimizations',
     description: 'クライアント描画・ライトマップ等の最適化',
+    descriptionEn: 'Optimizes client rendering, lightmaps, and HUD caching',
     approxBytes: 80_000,
   },
   {
     slug: 'scalablelux',
     name: 'ScalableLux',
     description: 'チャンク読込時のライティング計算を高速化',
+    descriptionEn: 'Accelerates lighting calculations during chunk loading',
     approxBytes: 195_000,
   },
   {
     slug: 'immediatelyfast',
     name: 'ImmediatelyFast',
     description: 'エンティティ・看板・HUD描画をバッチ化',
+    descriptionEn: 'Batches entity, sign, and HUD immediate-mode rendering',
     approxBytes: 100_000,
   },
 ] as const;
@@ -79,7 +90,7 @@ interface ResolvedModFileMeta {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new DOMException('ダウンロードがキャンセルされました / Download aborted', 'AbortError');
+    throw new DOMException(L('ダウンロードがキャンセルされました', 'Download aborted'), 'AbortError');
   }
 }
 
@@ -149,7 +160,10 @@ async function resolveModrinthVersionMeta(
     const versions = (await response.json()) as ModrinthVersionEntry[];
     if (!Array.isArray(versions) || versions.length === 0) {
       console.warn(
-        `[MineWeb] Modrinth に Minecraft ${mcVersion} (Fabric) 対応の ${spec.name} がまだ公開されていないためスキップします。`,
+        L(
+          `[MineWeb] Modrinth に Minecraft ${mcVersion} (Fabric) 対応の ${spec.name} がまだ公開されていないためスキップします。`,
+          `[MineWeb] Skipping ${spec.name}: no Minecraft ${mcVersion} (Fabric) release found on Modrinth yet.`,
+        ),
       );
       return null;
     }
@@ -159,7 +173,12 @@ async function resolveModrinthVersionMeta(
     const primary = files.find((f) => f.primary) ?? files[0];
     const sha1 = primary?.hashes?.sha1?.trim().toLowerCase() ?? '';
     if (!primary?.url || !primary.filename || !/^[0-9a-f]{40}$/.test(sha1)) {
-      throw new Error(`Modrinth の ${spec.name} メタデータに有効な JAR / SHA-1 がありません。`);
+      throw new Error(
+        L(
+          `Modrinth の ${spec.name} メタデータに有効な JAR / SHA-1 がありません。`,
+          `Modrinth metadata for ${spec.name} does not contain a valid JAR / SHA-1.`,
+        ),
+      );
     }
 
     const meta: ResolvedModFileMeta = {
@@ -178,7 +197,10 @@ async function resolveModrinthVersionMeta(
       return stored;
     }
     throw new Error(
-      `Modrinth から ${spec.name} を取得できませんでした: ${err instanceof Error ? err.message : String(err)}`,
+      L(
+        `Modrinth から ${spec.name} を取得できませんでした: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to fetch ${spec.name} from Modrinth: ${err instanceof Error ? err.message : String(err)}`,
+      ),
     );
   }
 }
@@ -193,13 +215,16 @@ export async function downloadOptimizationMods(options: {
 
   onProgress?.({
     stage: 'libraries',
-    currentFile: 'Modrinth 軽量化 Mod 一覧を確認中...',
+    currentFile: L('Modrinth 軽量化 Mod 一覧を確認中...', 'Checking Modrinth optimization mods...'),
     completedFiles: 0,
     totalFiles: specCount,
     downloadedBytes: 0,
     totalBytes: OPTIMIZATION_PACK_ESTIMATE_BYTES,
     sourceOrigin: 'api.modrinth.com',
-    message: `Modrinth から軽量化 Mod (${OPTIMIZATION_MOD_SPECS.map((m) => m.name).join(' / ')}) を確認中...`,
+    message: L(
+      `Modrinth から軽量化 Mod (${OPTIMIZATION_MOD_SPECS.map((m) => m.name).join(' / ')}) を確認中...`,
+      `Checking optimization mods from Modrinth (${OPTIMIZATION_MOD_SPECS.map((m) => m.name).join(' / ')})...`,
+    ),
   });
 
   const resolvedList: Array<{ spec: OptimizationModSpec; meta: ResolvedModFileMeta }> = [];
@@ -234,7 +259,10 @@ export async function downloadOptimizationMods(options: {
       const actualSha1 = await computeSha1Hex(bytes);
       if (actualSha1 !== meta.sha1) {
         throw new Error(
-          `SHA-1 検証エラー (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
+          L(
+            `SHA-1 検証エラー (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
+            `SHA-1 verification error (${spec.name}): expected ${meta.sha1}, got ${actualSha1}`,
+          ),
         );
       }
       await putCachedFile(meta.sha1, `modrinth/${spec.slug}/${meta.filename}`, bytes);
@@ -262,7 +290,10 @@ export async function downloadOptimizationMods(options: {
       downloadedBytes,
       totalBytes: Math.max(totalBytesEstimate, downloadedBytes),
       sourceOrigin,
-      message: `Modrinth 軽量化 Mod を取得中: ${spec.name} (${completedFiles}/${totalCount})...`,
+      message: L(
+        `Modrinth 軽量化 Mod を取得中: ${spec.name} (${completedFiles}/${totalCount})...`,
+        `Downloading optimization mod from Modrinth: ${spec.name} (${completedFiles}/${totalCount})...`,
+      ),
     });
   }
 

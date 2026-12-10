@@ -9,6 +9,7 @@ import {
   type BrowserInfo,
   type ExtensionStatus,
 } from '../extension/bridge';
+import { isEnglish, L, toggleLocale } from '../i18n';
 
 export type OnboardingStep = 1 | 2 | 3;
 export type OnboardingVariant = 'inline' | 'modal';
@@ -29,6 +30,7 @@ export interface OnboardingWidgetOptions {
 export interface OnboardingWidgetController {
   setExtensionStatus: (status: ExtensionStatus) => void;
   goToStep: (step: OnboardingStep) => void;
+  getStep: () => OnboardingStep;
   refreshDiagnostics: () => void;
 }
 
@@ -105,12 +107,21 @@ function toneToBadgeClass(tone: EnvTone): string {
 function getUnsupportedNotice(browserInfo: BrowserInfo): string | null {
   if (browserInfo.isSupported) return null;
   if (browserInfo.isMobile) {
-    return 'スマートフォン・タブレット環境では拡張機能や WebGPU が制限されるため非対応です。PC 版 Google Chrome / Microsoft Edge / Firefox のご利用をおすすめします。';
+    return L(
+      'スマートフォン・タブレット環境では拡張機能や WebGPU が制限されるため非対応です。PC 版 Google Chrome / Microsoft Edge / Firefox のご利用をおすすめします。',
+      'Mobile and tablet browsers restrict browser extensions and WebGPU, so they are unsupported. Please use desktop Google Chrome, Microsoft Edge, or Firefox.',
+    );
   }
   if (browserInfo.family === 'safari') {
-    return 'Safari は拡張機能仕様により現在非対応です。PC 版 Google Chrome、Microsoft Edge、または Firefox で開いてください。';
+    return L(
+      'Safari は拡張機能仕様により現在非対応です。PC 版 Google Chrome、Microsoft Edge、または Firefox で開いてください。',
+      'Safari is currently unsupported due to extension API limitations. Please open this page in desktop Google Chrome, Microsoft Edge, or Firefox.',
+    );
   }
-  return 'お使いのブラウザでは専用拡張機能が動作しない場合があります。PC 版 Google Chrome、Microsoft Edge、または Firefox を推奨します。';
+  return L(
+    'お使いのブラウザでは専用拡張機能が動作しない場合があります。PC 版 Google Chrome、Microsoft Edge、または Firefox を推奨します。',
+    'The helper extension may not work in this browser. Desktop Google Chrome, Microsoft Edge, or Firefox is recommended.',
+  );
 }
 
 async function copyTextWithFeedback(
@@ -145,7 +156,7 @@ async function copyTextWithFeedback(
   }
 
   if (!copied) return;
-  btn.textContent = 'コピー済み';
+  btn.textContent = L('コピー済み', 'Copied');
   window.setTimeout(() => {
     btn.textContent = defaultLabel;
   }, 1500);
@@ -175,31 +186,48 @@ function getInitialEnvSnapshot(browserInfo: BrowserInfo): EnvProbeSnapshot {
       : undefined;
 
   return {
-    browserText: browserInfo.isMobile ? `${browserInfo.label} (モバイル)` : browserInfo.label,
+    browserText: browserInfo.isMobile
+      ? L(`${browserInfo.label} (モバイル)`, `${browserInfo.label} (Mobile)`)
+      : browserInfo.label,
     browserTone: browserInfo.isSupported ? 'ok' : 'warn',
-    browserBadge: browserInfo.isSupported ? '対応' : '要確認',
-    gpuText: hasGpuApi ? 'WebGPU を確認中...' : 'WebGL2（互換モード）',
-    gpuTone: hasGpuApi ? 'neutral' : 'neutral',
-    gpuBadge: hasGpuApi ? '確認中' : '互換',
-    coiText: coiReady ? '有効 (SharedArrayBuffer)' : '未有効（再読み込み推奨）',
+    browserBadge: browserInfo.isSupported ? L('対応', 'Supported') : L('要確認', 'Check'),
+    gpuText: hasGpuApi
+      ? L('WebGPU を確認中...', 'Checking WebGPU...')
+      : L('WebGL2（互換モード）', 'WebGL2 (Compatibility)'),
+    gpuTone: 'neutral',
+    gpuBadge: hasGpuApi ? L('確認中', 'Checking') : L('互換', 'Compat'),
+    coiText: coiReady
+      ? L('有効 (SharedArrayBuffer)', 'Enabled (SharedArrayBuffer)')
+      : L('未有効（再読み込み推奨）', 'Inactive (Reload recommended)'),
     coiTone: coiReady ? 'ok' : 'warn',
-    coiBadge: coiReady ? '正常' : '注意',
+    coiBadge: coiReady ? L('正常', 'OK') : L('注意', 'Notice'),
     memoryText:
       typeof devMem === 'number' && devMem > 0
-        ? `認識メモリ 約 ${devMem} GB（推奨 4 GB 以上）`
-        : '約 1.5〜3 GB 使用（空き 4 GB 以上推奨）',
+        ? L(
+            `認識メモリ 約 ${devMem} GB（推奨 4 GB 以上）`,
+            `Detected ~${devMem} GB RAM (4 GB+ recommended)`,
+          )
+        : L(
+            '約 1.5〜3 GB 使用（空き 4 GB 以上推奨）',
+            'Uses ~1.5–3 GB RAM (4 GB+ free recommended)',
+          ),
     memoryTone: typeof devMem === 'number' && devMem > 0 ? (devMem >= 4 ? 'ok' : 'warn') : 'neutral',
-    memoryBadge: typeof devMem === 'number' && devMem > 0 ? (devMem >= 4 ? '十分' : '控えめ') : '目安',
+    memoryBadge:
+      typeof devMem === 'number' && devMem > 0
+        ? devMem >= 4
+          ? L('十分', 'Good')
+          : L('控えめ', 'Low')
+        : L('目安', 'Est.'),
   };
 }
 
 async function probeWebGpuAdapter(): Promise<{ text: string; tone: EnvTone; badge: string }> {
   if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
-    return { text: 'WebGL2（互換モード）', tone: 'neutral', badge: '互換' };
+    return { text: L('WebGL2（互換モード）', 'WebGL2 (Compatibility)'), tone: 'neutral', badge: L('互換', 'Compat') };
   }
   const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
   if (!gpu?.requestAdapter) {
-    return { text: 'WebGL2（互換モード）', tone: 'neutral', badge: '互換' };
+    return { text: L('WebGL2（互換モード）', 'WebGL2 (Compatibility)'), tone: 'neutral', badge: L('互換', 'Compat') };
   }
 
   try {
@@ -208,38 +236,48 @@ async function probeWebGpuAdapter(): Promise<{ text: string; tone: EnvTone; badg
       new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
     ]);
     if (adapter) {
-      return { text: 'WebGPU 対応（高速描画）', tone: 'ok', badge: '最適' };
+      return { text: L('WebGPU 対応（高速描画）', 'WebGPU Ready (Fast)'), tone: 'ok', badge: L('最適', 'Best') };
     }
-    return { text: 'WebGL2 フォールバック', tone: 'neutral', badge: '互換' };
+    return { text: L('WebGL2 フォールバック', 'WebGL2 Fallback'), tone: 'neutral', badge: L('互換', 'Compat') };
   } catch {
-    return { text: 'WebGL2 フォールバック', tone: 'neutral', badge: '互換' };
+    return { text: L('WebGL2 フォールバック', 'WebGL2 Fallback'), tone: 'neutral', badge: L('互換', 'Compat') };
   }
 }
 
 function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean): string {
   const safeUrl = escapeHtml(chromiumUrl);
+  const copyLabel = L('URL をコピー', 'Copy URL');
   const manualStepsHtml = `
     <ol class="ml-step-list">
       <li>
-        ダウンロードした <code>monalauncher-web-helper.zip</code> を右クリックなどでフォルダへ展開します。
+        ${L(
+          'ダウンロードした <code>monalauncher-web-helper.zip</code> を右クリックなどでフォルダへ展開します。',
+          'Extract the downloaded <code>monalauncher-web-helper.zip</code> into a folder.',
+        )}
       </li>
       <li>
-        アドレスバーに
+        ${L('アドレスバーに', 'Open')}
         <span class="ml-step-inline">
           <code>${safeUrl}</code>
           <button
             type="button"
             class="ml-btn ml-btn-subtle ml-btn-sm ml-copy-inline-btn"
             data-copy-text="${safeUrl}"
-            data-default-label="URL をコピー"
+            data-default-label="${copyLabel}"
           >
-            URL をコピー
+            ${copyLabel}
           </button>
         </span>
-        を入力して開き、右上の「<strong>デベロッパー モード</strong>」を ON にします。
+        ${L(
+          'を入力して開き、右上の「<strong>デベロッパー モード</strong>」を ON にします。',
+          'in the address bar and turn on <strong>Developer mode</strong> in the top-right corner.',
+        )}
       </li>
       <li>
-        「<strong>パッケージ化されていない拡張機能を読み込む</strong>」をクリックし、展開したフォルダを選択します。
+        ${L(
+          '「<strong>パッケージ化されていない拡張機能を読み込む</strong>」をクリックし、展開したフォルダを選択します。',
+          'Click <strong>Load unpacked</strong> and select the extracted folder.',
+        )}
       </li>
     </ol>
   `;
@@ -247,7 +285,10 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
   if (hasPublishedStore && EXTENSION_CHROME_STORE_URL) {
     return `
       <p class="ml-muted" style="margin:0;">
-        Google Chrome / Microsoft Edge のどちらでも Chrome Web Store から 1 クリックで追加できます。追加後は「導入済み・再確認」を押してください。
+        ${L(
+          'Google Chrome / Microsoft Edge のどちらでも Chrome Web Store から 1 クリックで追加できます。追加後は「導入済み・再確認」を押してください。',
+          'Install in one click from the Chrome Web Store on both Google Chrome and Microsoft Edge. Afterward, click "Installed · Recheck".',
+        )}
       </p>
       <div class="ml-onboarding-cta-row">
         <a
@@ -256,11 +297,11 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
           rel="noopener noreferrer"
           class="ml-btn ml-btn-primary"
         >
-          Chrome Web Store で追加（1 クリック）&#8599;
+          ${L('Chrome Web Store で追加（1 クリック）', 'Add from Chrome Web Store (1-Click)')} &#8599;
         </a>
       </div>
       <details class="ml-onboarding-details">
-        <summary>手動（ZIP）で導入する場合</summary>
+        <summary>${L('手動（ZIP）で導入する場合', 'Install manually via ZIP')}</summary>
         <div class="ml-onboarding-details-body">
           <div style="margin-bottom:10px;">
             <a
@@ -268,7 +309,7 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
               download="monalauncher-web-helper.zip"
               class="ml-btn ml-btn-secondary ml-btn-sm"
             >
-              拡張機能 ZIP をダウンロード (Chrome / Edge)
+              ${L('拡張機能 ZIP をダウンロード (Chrome / Edge)', 'Download Extension ZIP (Chrome / Edge)')}
             </a>
           </div>
           ${manualStepsHtml}
@@ -279,7 +320,10 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
 
   return `
     <p class="ml-muted" style="margin:0;">
-      Chrome Web Store は公開準備中です。公開までは下の ZIP から約 1 分で安全に導入できます。
+      ${L(
+        'Chrome Web Store は公開準備中です。公開までは下の ZIP から約 1 分で安全に導入できます。',
+        'Chrome Web Store listing is coming soon. Until then, you can install safely from the ZIP below in about a minute.',
+      )}
     </p>
     <div class="ml-onboarding-cta-row">
       <a
@@ -287,7 +331,7 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
         download="monalauncher-web-helper.zip"
         class="ml-btn ml-btn-primary"
       >
-        拡張機能 ZIP をダウンロード (Chrome / Edge)
+        ${L('拡張機能 ZIP をダウンロード (Chrome / Edge)', 'Download Extension ZIP (Chrome / Edge)')}
       </a>
     </div>
     ${manualStepsHtml}
@@ -295,30 +339,39 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
 }
 
 function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
-  const amoUrl = escapeHtml(EXTENSION_FIREFOX_AMO_URL);
+  const amoUrl = escapeHtml(
+    isEnglish() ? EXTENSION_FIREFOX_AMO_URL.replace('/ja/', '/en-US/') : EXTENSION_FIREFOX_AMO_URL,
+  );
   const ffDebugUrl = 'about:debugging#/runtime/this-firefox';
+  const copyLabel = L('URL をコピー', 'Copy URL');
   const manualStepsHtml = `
     <ol class="ml-step-list">
       <li>
-        <code>monalauncher-web-helper-firefox.zip</code> をダウンロードしてフォルダに保存します（展開しても、ZIP のままでも読み込めます）。
+        ${L(
+          '<code>monalauncher-web-helper-firefox.zip</code> をダウンロードしてフォルダに保存します（展開しても、ZIP のままでも読み込めます）。',
+          'Download <code>monalauncher-web-helper-firefox.zip</code> to a folder (works either extracted or as a ZIP).',
+        )}
       </li>
       <li>
-        アドレスバーに
+        ${L('アドレスバーに', 'Open')}
         <span class="ml-step-inline">
           <code>${ffDebugUrl}</code>
           <button
             type="button"
             class="ml-btn ml-btn-subtle ml-btn-sm ml-copy-inline-btn"
             data-copy-text="${ffDebugUrl}"
-            data-default-label="URL をコピー"
+            data-default-label="${copyLabel}"
           >
-            URL をコピー
+            ${copyLabel}
           </button>
         </span>
-        を入力して開きます。
+        ${L('を入力して開きます。', 'in the address bar.')}
       </li>
       <li>
-        「<strong>一時的なアドオンを読み込む</strong>」からダウンロードした ZIP（または展開した <code>manifest.json</code>）を選択します。
+        ${L(
+          '「<strong>一時的なアドオンを読み込む</strong>」からダウンロードした ZIP（または展開した <code>manifest.json</code>）を選択します。',
+          'Click <strong>Load Temporary Add-on…</strong> and select the downloaded ZIP (or extracted <code>manifest.json</code>).',
+        )}
       </li>
     </ol>
   `;
@@ -332,11 +385,11 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
           rel="noopener noreferrer"
           class="ml-btn ml-btn-primary"
         >
-          Firefox Add-ons で追加（1 クリック）&#8599;
+          ${L('Firefox Add-ons で追加（1 クリック）', 'Add from Firefox Add-ons (1-Click)')} &#8599;
         </a>
       </div>
       <details class="ml-onboarding-details">
-        <summary>手動（ZIP）で導入する場合</summary>
+        <summary>${L('手動（ZIP）で導入する場合', 'Install manually via ZIP')}</summary>
         <div class="ml-onboarding-details-body">
           <div style="margin-bottom:10px;">
             <a
@@ -344,7 +397,7 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
               download="monalauncher-web-helper-firefox.zip"
               class="ml-btn ml-btn-secondary ml-btn-sm"
             >
-              Firefox 版 ZIP をダウンロード
+              ${L('Firefox 版 ZIP をダウンロード', 'Download Firefox ZIP')}
             </a>
           </div>
           ${manualStepsHtml}
@@ -355,7 +408,10 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
 
   return `
     <p class="ml-muted" style="margin:0;">
-      Firefox Add-ons は現在審査・公開待ちです。公開までは ZIP ファイルからすぐにお試しいただけます。
+      ${L(
+        'Firefox Add-ons は現在審査・公開待ちです。公開までは ZIP ファイルからすぐにお試しいただけます。',
+        'Firefox Add-ons review is pending. You can install right away using the ZIP file below.',
+      )}
     </p>
     <div class="ml-onboarding-cta-row">
       <a
@@ -363,7 +419,7 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
         download="monalauncher-web-helper-firefox.zip"
         class="ml-btn ml-btn-primary"
       >
-        Firefox 版 ZIP をダウンロード
+        ${L('Firefox 版 ZIP をダウンロード', 'Download Firefox ZIP')}
       </a>
       <a
         href="${amoUrl}"
@@ -371,7 +427,7 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
         rel="noopener noreferrer"
         class="ml-btn ml-btn-secondary ml-btn-sm"
       >
-        Firefox Add-ons ストアページ（公開待ち）&#8599;
+        ${L('Firefox Add-ons ストアページ（公開待ち）', 'Firefox Add-ons Store Page (Pending)')} &#8599;
       </a>
     </div>
     ${manualStepsHtml}
@@ -403,39 +459,50 @@ export function createOnboardingWidget(
         isInline
           ? `
         <header class="ml-onboarding-brand">
-          <div class="ml-brand-title-row">
-            <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
-            <span class="ml-badge ml-mono">はじめてのガイド</span>
+          <div class="ml-brand-title-row" style="justify-content:space-between;">
+            <div class="ml-brand-title-row">
+              <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
+              <span class="ml-badge ml-mono">${L('はじめてのガイド', 'Getting Started')}</span>
+            </div>
+            <button type="button" class="ml-btn ml-btn-subtle ml-btn-sm" data-action="toggle-lang" title="Switch language / 言語を切り替え" aria-label="Switch language">
+              ${isEnglish() ? '日本語' : 'English'}
+            </button>
           </div>
           <p class="ml-muted" style="margin:0;">
-            ブラウザだけで Minecraft: Java Edition 26.4 を始めるための 3 ステップ案内です（所要時間 約 1〜2 分）。
+            ${L(
+              'ブラウザだけで Minecraft: Java Edition 26.4 を始めるための 3 ステップ案内です（所要時間 約 1〜2 分）。',
+              'A quick 3-step guide to start playing Minecraft: Java Edition 26.4 right in your browser (~1–2 min).',
+            )}
           </p>
         </header>
       `
           : ''
       }
 
-      <nav class="ml-stepper" aria-label="オンボーディング手順">
+      <nav class="ml-stepper" aria-label="${L('オンボーディング手順', 'Onboarding Steps')}">
         <button type="button" class="ml-step-pill" data-step-btn="1">
           <span class="ml-step-num" aria-hidden="true">1</span>
-          <span>はじめに</span>
+          <span>${L('はじめに', 'Overview')}</span>
         </button>
         <button type="button" class="ml-step-pill" data-step-btn="2">
           <span class="ml-step-num" aria-hidden="true">2</span>
-          <span>拡張機能の導入</span>
+          <span>${L('拡張機能の導入', 'Extension Setup')}</span>
         </button>
         <button type="button" class="ml-step-pill" data-step-btn="3">
           <span class="ml-step-num" aria-hidden="true">3</span>
-          <span>遊び方とヒント</span>
+          <span>${L('遊び方とヒント', 'Play & Tips')}</span>
         </button>
       </nav>
 
       <!-- Step 1: Welcome & Environment Check -->
       <section class="ml-onboarding-panel" data-step-panel="1">
         <div class="ml-onboarding-intro">
-          <h2 class="ml-section-title">仕組みと 3 つの特徴</h2>
+          <h2 class="ml-section-title">${L('仕組みと 3 つの特徴', 'How It Works')}</h2>
           <p class="ml-muted" style="margin:0;">
-            アプリのインストールや外部中継サーバーに頼らず、お使いのブラウザ上で完結します。
+            ${L(
+              'アプリのインストールや外部中継サーバーに頼らず、お使いのブラウザ上で完結します。',
+              'Everything runs directly in your browser—no desktop installer or external relay server required.',
+            )}
           </p>
         </div>
 
@@ -443,27 +510,36 @@ export function createOnboardingWidget(
           <li class="ml-onboarding-point">
             <span class="ml-point-index" aria-hidden="true">01</span>
             <div class="ml-point-body">
-              <div class="ml-point-title">ブラウザだけで Java 版 26.4 が動作</div>
+              <div class="ml-point-title">${L('ブラウザだけで Java 版 26.4 が動作', 'Runs Java Edition 26.4 in Your Browser')}</div>
               <div class="ml-muted">
-                WebAssembly (CheerpJ 5.0) と WebGPU / WebGL2 により、Java 実行環境を別途入れずにプレイできます。
+                ${L(
+                  'WebAssembly (CheerpJ 5.0) と WebGPU / WebGL2 により、Java 実行環境を別途入れずにプレイできます。',
+                  'Powered by WebAssembly (CheerpJ 5.0) and WebGPU / WebGL2—no separate Java installation needed.',
+                )}
               </div>
             </div>
           </li>
           <li class="ml-onboarding-point">
             <span class="ml-point-index" aria-hidden="true">02</span>
             <div class="ml-point-body">
-              <div class="ml-point-title">中継サーバーなしの直接通信で安心</div>
+              <div class="ml-point-title">${L('中継サーバーなしの直接通信で安心', 'Direct Connection — No Relay Servers')}</div>
               <div class="ml-muted">
-                専用の無料拡張機能を通じて公式サーバー（Mojang / Microsoft / Fabric / Modrinth）へ直接接続します。認証情報もワールドもブラウザ内だけに保存されます。
+                ${L(
+                  '専用の無料拡張機能を通じて公式サーバー（Mojang / Microsoft / Fabric / Modrinth）へ直接接続します。認証情報もワールドもブラウザ内だけに保存されます。',
+                  'Connects directly to official hosts (Mojang / Microsoft / Fabric / Modrinth) via the free helper extension. Credentials and worlds stay exclusively in your browser.',
+                )}
               </div>
             </div>
           </li>
           <li class="ml-onboarding-point">
             <span class="ml-point-index" aria-hidden="true">03</span>
             <div class="ml-point-body">
-              <div class="ml-point-title">キャッシュ保存で 2 回目以降は高速起動</div>
+              <div class="ml-point-title">${L('キャッシュ保存で 2 回目以降は高速起動', 'Cached Locally for Fast Re-launches')}</div>
               <div class="ml-muted">
-                初回のみゲームファイル（約 577 MB）をブラウザに保存し、次回からは更新チェックだけですぐ起動できます。
+                ${L(
+                  '初回のみゲームファイル（約 577 MB）をブラウザに保存し、次回からは更新チェックだけですぐ起動できます。',
+                  'Game files (~577 MB) are downloaded and cached in your browser once; future launches start right away.',
+                )}
               </div>
             </div>
           </li>
@@ -471,34 +547,34 @@ export function createOnboardingWidget(
 
         <div class="ml-env-section">
           <div class="ml-env-head">
-            <h3 class="ml-ext-gate-title">お使いの環境チェック</h3>
-            <span class="ml-caption">自動診断</span>
+            <h3 class="ml-ext-gate-title">${L('お使いの環境チェック', 'Environment Check')}</h3>
+            <span class="ml-caption">${L('自動診断', 'Auto-check')}</span>
           </div>
           <div class="ml-env-grid">
             <div class="ml-env-item">
               <div class="ml-env-label-row">
-                <span class="ml-caption">ブラウザ</span>
+                <span class="ml-caption">${L('ブラウザ', 'Browser')}</span>
                 <span class="${toneToBadgeClass(initialEnv.browserTone)}" data-env-badge="browser">${escapeHtml(initialEnv.browserBadge)}</span>
               </div>
               <div class="ml-env-value" data-env-value="browser">${escapeHtml(initialEnv.browserText)}</div>
             </div>
             <div class="ml-env-item">
               <div class="ml-env-label-row">
-                <span class="ml-caption">グラフィックス API</span>
+                <span class="ml-caption">${L('グラフィックス API', 'Graphics API')}</span>
                 <span class="${toneToBadgeClass(initialEnv.gpuTone)}" data-env-badge="gpu">${escapeHtml(initialEnv.gpuBadge)}</span>
               </div>
               <div class="ml-env-value" data-env-value="gpu">${escapeHtml(initialEnv.gpuText)}</div>
             </div>
             <div class="ml-env-item">
               <div class="ml-env-label-row">
-                <span class="ml-caption">高速並列実行 (COI)</span>
+                <span class="ml-caption">${L('高速並列実行 (COI)', 'Cross-Origin Isolation (COI)')}</span>
                 <span class="${toneToBadgeClass(initialEnv.coiTone)}" data-env-badge="coi">${escapeHtml(initialEnv.coiBadge)}</span>
               </div>
               <div class="ml-env-value" data-env-value="coi">${escapeHtml(initialEnv.coiText)}</div>
             </div>
             <div class="ml-env-item">
               <div class="ml-env-label-row">
-                <span class="ml-caption">推奨メモリ</span>
+                <span class="ml-caption">${L('推奨メモリ', 'Recommended Memory')}</span>
                 <span class="${toneToBadgeClass(initialEnv.memoryTone)}" data-env-badge="memory">${escapeHtml(initialEnv.memoryBadge)}</span>
               </div>
               <div class="ml-env-value" data-env-value="memory">${escapeHtml(initialEnv.memoryText)}</div>
@@ -514,11 +590,11 @@ export function createOnboardingWidget(
         <footer class="ml-onboarding-footer">
           ${
             isInline
-              ? `<button type="button" class="ml-btn ml-btn-subtle ml-btn-sm" data-action="skip">スキップしてログイン画面へ</button>`
+              ? `<button type="button" class="ml-btn ml-btn-subtle ml-btn-sm" data-action="skip">${L('スキップしてログイン画面へ', 'Skip to Sign In')}</button>`
               : `<span aria-hidden="true"></span>`
           }
           <button type="button" class="ml-btn ml-btn-primary" data-action="next-1">
-            次へ：拡張機能を準備する &rarr;
+            ${L('次へ：拡張機能を準備する', 'Next: Set Up Extension')} &rarr;
           </button>
         </footer>
       </section>
@@ -526,33 +602,36 @@ export function createOnboardingWidget(
       <!-- Step 2: Extension Setup -->
       <section class="ml-onboarding-panel is-hidden" data-step-panel="2">
         <div class="ml-onboarding-intro">
-          <h2 class="ml-section-title">専用拡張機能の導入（MonaLauncher Web Helper）</h2>
+          <h2 class="ml-section-title">${L('専用拡張機能の導入（MonaLauncher Web Helper）', 'Install Helper Extension (MonaLauncher Web Helper)')}</h2>
         </div>
 
         <div class="ml-onboarding-explain">
-          <div class="ml-ext-gate-title">なぜ拡張機能が必要なの？安全なの？</div>
+          <div class="ml-ext-gate-title">${L('なぜ拡張機能が必要なの？安全なの？', 'Why is an extension needed? Is it safe?')}</div>
           <p class="ml-muted" style="margin:0;">
-            通常の Web ページはブラウザのセキュリティ制限（CORS）により Mojang や Microsoft のサーバーと直接通信できません。専用の無料拡張機能を使うことで、外部の中継サーバーを介さず公式ホストと安全に直接通信できます。個人情報の収集は一切ありません。
+            ${L(
+              '通常の Web ページはブラウザのセキュリティ制限（CORS）により Mojang や Microsoft のサーバーと直接通信できません。専用の無料拡張機能を使うことで、外部の中継サーバーを介さず公式ホストと安全に直接通信できます。個人情報の収集は一切ありません。',
+              'Standard web pages cannot talk directly to Mojang or Microsoft servers due to browser CORS restrictions. This free helper extension lets your browser communicate directly with official hosts—no third-party relay server and zero personal data collection.',
+            )}
           </p>
           <div>
             <a href="/privacy.html" target="_blank" rel="noopener noreferrer" class="ml-link-btn ml-caption">
-              プライバシーポリシーを確認 &#8599;
+              ${L('プライバシーポリシーを確認', 'View Privacy Policy')} &#8599;
             </a>
           </div>
         </div>
 
         <div class="ml-ext-live-banner" data-ext-banner>
           <div class="ml-ext-live-text">
-            <span class="ml-badge ml-mono" data-ext-banner-badge>確認中</span>
-            <span class="ml-muted" data-ext-banner-msg>拡張機能の状態を確認しています...</span>
+            <span class="ml-badge ml-mono" data-ext-banner-badge>${L('確認中', 'Checking')}</span>
+            <span class="ml-muted" data-ext-banner-msg>${L('拡張機能の状態を確認しています...', 'Checking extension status...')}</span>
           </div>
           <button type="button" class="ml-btn ml-btn-secondary ml-btn-sm" data-action="banner-recheck">
-            導入済み・再確認
+            ${L('導入済み・再確認', 'Installed · Recheck')}
           </button>
         </div>
 
         <div class="ml-browser-section">
-          <div class="ml-browser-tabs" role="tablist" aria-label="ブラウザを選択">
+          <div class="ml-browser-tabs" role="tablist" aria-label="${L('ブラウザを選択', 'Select Browser')}">
             <button type="button" class="ml-browser-tab" role="tab" data-browser-tab="chromium">
               Chrome / Edge
             </button>
@@ -572,10 +651,10 @@ export function createOnboardingWidget(
 
         <footer class="ml-onboarding-footer">
           <button type="button" class="ml-btn ml-btn-secondary" data-action="prev-2">
-            &larr; 戻る
+            &larr; ${L('戻る', 'Back')}
           </button>
           <button type="button" class="ml-btn ml-btn-primary" data-action="next-2">
-            次へ：遊び方を選ぶ &rarr;
+            ${L('次へ：遊び方を選ぶ', 'Next: Choose How to Play')} &rarr;
           </button>
         </footer>
       </section>
@@ -583,29 +662,38 @@ export function createOnboardingWidget(
       <!-- Step 3: Play Mode & Tips -->
       <section class="ml-onboarding-panel is-hidden" data-step-panel="3">
         <div class="ml-onboarding-intro">
-          <h2 class="ml-section-title">遊び方を選ぶ &amp; プレイ前のヒント</h2>
+          <h2 class="ml-section-title">${L('遊び方を選ぶ &amp; プレイ前のヒント', 'Choose How to Play &amp; Quick Tips')}</h2>
           <p class="ml-muted" style="margin:0;">
-            アカウントをお持ちの方も、まずは試したい方もすぐ始められます。
+            ${L(
+              'アカウントをお持ちの方も、まずは試したい方もすぐ始められます。',
+              'Jump right in with your Microsoft account or try Demo mode first.',
+            )}
           </p>
         </div>
 
         <div class="ml-mode-grid">
           <div class="ml-mode-card is-recommended">
             <div class="ml-mode-card-head">
-              <div class="ml-mode-card-title">Microsoft ログイン</div>
-              <span class="ml-badge ml-badge-success">推奨・フル版</span>
+              <div class="ml-mode-card-title">${L('Microsoft ログイン', 'Microsoft Sign In')}</div>
+              <span class="ml-badge ml-badge-success">${L('推奨・フル版', 'Recommended · Full')}</span>
             </div>
             <p class="ml-muted" style="margin:0;">
-              お持ちの Minecraft: Java Edition で制限なく遊べます（サバイバル・スキン表示・WebSocket マルチプレイ対応）。
+              ${L(
+                'お持ちの Minecraft: Java Edition で制限なく遊べます（サバイバル・スキン表示・WebSocket マルチプレイ対応）。',
+                'Play your own Minecraft: Java Edition without limits (Survival, custom skins, and WebSocket multiplayer supported).',
+              )}
             </p>
             <div class="ml-caption ml-mode-steps">
-              認証手順: ① 確認コードをコピー &rarr; ② <code>microsoft.com/link</code> で入力 &rarr; ③ 自動でログイン完了
+              ${L(
+                '認証手順: ① 確認コードをコピー &rarr; ② <code>microsoft.com/link</code> で入力 &rarr; ③ 自動でログイン完了',
+                'Steps: 1. Copy the code &rarr; 2. Enter it at <code>microsoft.com/link</code> &rarr; 3. Signed in automatically',
+              )}
             </div>
             ${
               isInline
                 ? `
               <button type="button" class="ml-btn ml-btn-primary" data-action="choose-ms">
-                Microsoft でログインして始める
+                ${L('Microsoft でログインして始める', 'Sign In with Microsoft')}
               </button>
             `
                 : ''
@@ -614,20 +702,26 @@ export function createOnboardingWidget(
 
           <div class="ml-mode-card">
             <div class="ml-mode-card-head">
-              <div class="ml-mode-card-title">デモモードで試す</div>
-              <span class="ml-badge">アカウント不要</span>
+              <div class="ml-mode-card-title">${L('デモモードで試す', 'Try Demo Mode')}</div>
+              <span class="ml-badge">${L('アカウント不要', 'No Account Needed')}</span>
             </div>
             <p class="ml-muted" style="margin:0;">
-              アカウントなしですぐ動作確認できます（プレイ時間制限あり・マルチプレイ不可）。
+              ${L(
+                'アカウントなしですぐ動作確認できます（プレイ時間制限あり・マルチプレイ不可）。',
+                'Test right away without an account (time-limited demo world, no multiplayer).',
+              )}
             </p>
             <div class="ml-caption ml-mode-steps">
-              お使いの PC での FPS や WebGPU 動作テストにも最適です。いつでも切り替えられます。
+              ${L(
+                'お使いの PC での FPS や WebGPU 動作テストにも最適です。いつでも切り替えられます。',
+                'Great for checking FPS and WebGPU performance on your machine. You can switch accounts anytime.',
+              )}
             </div>
             ${
               isInline
                 ? `
               <button type="button" class="ml-btn ml-btn-secondary" data-action="choose-demo">
-                デモで始める
+                ${L('デモで始める', 'Start Demo')}
               </button>
             `
                 : ''
@@ -640,9 +734,12 @@ export function createOnboardingWidget(
             ? `
           <div class="ml-notice ml-notice-warning is-hidden" data-step3-ext-warn>
             <div class="ml-step3-warn-row">
-              <span>ゲームを開始するには Step 2 の拡張機能（MonaLauncher Web Helper）の導入が必要です。</span>
+              <span>${L(
+                'ゲームを開始するには Step 2 の拡張機能（MonaLauncher Web Helper）の導入が必要です。',
+                'Please install the MonaLauncher Web Helper extension in Step 2 before starting.',
+              )}</span>
               <button type="button" class="ml-btn ml-btn-secondary ml-btn-sm" data-action="back-to-ext">
-                Step 2 に戻る
+                ${L('Step 2 に戻る', 'Back to Step 2')}
               </button>
             </div>
           </div>
@@ -651,26 +748,35 @@ export function createOnboardingWidget(
         }
 
         <div class="ml-tips-box">
-          <h3 class="ml-ext-gate-title">プレイ前の 3 つのヒント</h3>
+          <h3 class="ml-ext-gate-title">${L('プレイ前の 3 つのヒント', '3 Tips Before You Play')}</h3>
           <ul class="ml-tips-list">
             <li>
-              <strong>初回ダウンロードは 1 回だけ:</strong> 初回は公式ファイル（約 577 MB）をブラウザ内キャッシュに保存します。通常は軽量化 Mod 付きの「Fabric（推奨）」構成がおすすめです。
+              ${L(
+                '<strong>初回ダウンロードは 1 回だけ:</strong> 初回は公式ファイル（約 577 MB）をブラウザ内キャッシュに保存します。通常は軽量化 Mod 付きの「Fabric（推奨）」構成がおすすめです。',
+                '<strong>One-time download:</strong> Official files (~577 MB) are cached locally in your browser on first run. We recommend the "Fabric (Recommended)" profile with optimization mods.',
+              )}
             </li>
             <li>
-              <strong>視点操作とショートカット（全画面推奨）:</strong> 画面をクリックすると視点移動が始まります。「全画面」にすると <kbd>Ctrl+W</kbd> や <kbd>Esc</kbd> もブラウザに奪われずゲームへ届きます（全画面解除は <kbd>Esc</kbd> 長押し）。
+              ${L(
+                '<strong>視点操作とショートカット（全画面推奨）:</strong> 画面をクリックすると視点移動が始まります。「全画面」にすると <kbd>Ctrl+W</kbd> や <kbd>Esc</kbd> もブラウザに奪われずゲームへ届きます（全画面解除は <kbd>Esc</kbd> 長押し）。',
+                '<strong>Mouse look &amp; shortcuts (Fullscreen recommended):</strong> Click the canvas to lock the pointer. In Fullscreen, <kbd>Ctrl+W</kbd> and <kbd>Esc</kbd> go to the game instead of the browser (hold <kbd>Esc</kbd> to exit fullscreen).',
+              )}
             </li>
             <li>
-              <strong>マルチプレイ対応:</strong> WebSocket 対応サーバーへ直接接続します。「設定 &rarr; マルチプレイ」から専用 Fabric サーバー Mod JAR もダウンロードできます。
+              ${L(
+                '<strong>マルチプレイ対応:</strong> WebSocket 対応サーバーへ直接接続します。「設定 &rarr; マルチプレイ」から専用 Fabric サーバー Mod JAR もダウンロードできます。',
+                '<strong>Multiplayer ready:</strong> Connects directly to WebSocket-enabled servers. You can also download the Fabric server mod JAR from Settings &rarr; Multiplayer.',
+              )}
             </li>
           </ul>
         </div>
 
         <footer class="ml-onboarding-footer">
           <button type="button" class="ml-btn ml-btn-secondary" data-action="prev-3">
-            &larr; 戻る
+            &larr; ${L('戻る', 'Back')}
           </button>
           <button type="button" class="ml-btn ml-btn-primary" data-action="finish">
-            ${isInline ? 'ログイン画面へ進む' : 'ガイドを閉じる'}
+            ${isInline ? L('ログイン画面へ進む', 'Continue to Sign In') : L('ガイドを閉じる', 'Close Guide')}
           </button>
         </footer>
       </section>
@@ -737,17 +843,23 @@ export function createOnboardingWidget(
 
     if (extStatus.installed) {
       const ver = extStatus.version ?? '1.0.0';
-      extBannerBadge.textContent = `導入完了 v${ver}`;
+      extBannerBadge.textContent = L(`導入完了 v${ver}`, `Installed v${ver}`);
       extBannerBadge.className = 'ml-badge ml-badge-success ml-mono';
-      extBannerMsg.textContent = `MonaLauncher Web Helper v${ver} を検出しました。次のステップへ進めます。`;
+      extBannerMsg.textContent = L(
+        `MonaLauncher Web Helper v${ver} を検出しました。次のステップへ進めます。`,
+        `MonaLauncher Web Helper v${ver} detected. You can proceed to the next step.`,
+      );
     } else if (extStatus.checking) {
-      extBannerBadge.textContent = '確認中';
+      extBannerBadge.textContent = L('確認中', 'Checking');
       extBannerBadge.className = 'ml-badge ml-mono';
-      extBannerMsg.textContent = '拡張機能の接続状態を確認しています...';
+      extBannerMsg.textContent = L('拡張機能の接続状態を確認しています...', 'Checking extension connection...');
     } else {
-      extBannerBadge.textContent = '未検出';
+      extBannerBadge.textContent = L('未検出', 'Not Found');
       extBannerBadge.className = 'ml-badge ml-badge-warning ml-mono';
-      extBannerMsg.textContent = '下の手順で導入すると自動で認識されます（タブに戻ると自動確認します）。';
+      extBannerMsg.textContent = L(
+        '下の手順で導入すると自動で認識されます（タブに戻ると自動確認します）。',
+        'Follow the steps below—it will be detected automatically when you return to this tab.',
+      );
     }
 
     const canLaunchAuth = extStatus.installed && !extStatus.checking;
@@ -770,8 +882,10 @@ export function createOnboardingWidget(
     const coiReady = typeof window !== 'undefined' && window.crossOriginIsolated === true;
     if (envCoiBadge && envCoiValue) {
       envCoiBadge.className = toneToBadgeClass(coiReady ? 'ok' : 'warn');
-      envCoiBadge.textContent = coiReady ? '正常' : '注意';
-      envCoiValue.textContent = coiReady ? '有効 (SharedArrayBuffer)' : '未有効（再読み込み推奨）';
+      envCoiBadge.textContent = coiReady ? L('正常', 'OK') : L('注意', 'Notice');
+      envCoiValue.textContent = coiReady
+        ? L('有効 (SharedArrayBuffer)', 'Enabled (SharedArrayBuffer)')
+        : L('未有効（再読み込み推奨）', 'Inactive (Reload recommended)');
     }
 
     void probeWebGpuAdapter()
@@ -824,12 +938,16 @@ export function createOnboardingWidget(
   for (const copyBtn of host.querySelectorAll<HTMLButtonElement>('[data-copy-text]')) {
     copyBtn.addEventListener('click', () => {
       const text = copyBtn.dataset.copyText || '';
-      const label = copyBtn.dataset.defaultLabel || 'コピー';
+      const label = copyBtn.dataset.defaultLabel || L('コピー', 'Copy');
       if (text) {
         void copyTextWithFeedback(text, copyBtn, label);
       }
     });
   }
+
+  host.querySelector('[data-action="toggle-lang"]')?.addEventListener('click', () => {
+    toggleLocale();
+  });
 
   // Wire step navigation & actions
   host.querySelector('[data-action="skip"]')?.addEventListener('click', () => {
@@ -879,6 +997,7 @@ export function createOnboardingWidget(
       syncExtensionUI();
     },
     goToStep,
+    getStep: () => currentStep,
     refreshDiagnostics: runDiagnostics,
   };
 }

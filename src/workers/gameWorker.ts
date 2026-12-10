@@ -3,6 +3,7 @@ import {
   normalizeBodyBytes,
   normalizeHeadersRecord,
 } from '../extension/bridge';
+import { L, setLocale } from '../i18n';
 import { installConsoleLogCapture, runMinecraftRuntime } from '../launcher/boot';
 import { ensureStorageReady } from '../mojang/cache';
 import type {
@@ -53,7 +54,7 @@ let nextExtFetchId = 1;
 function workerExtensionFetch(url: string | URL, init?: RequestInit): Promise<Response> {
   const signal = init?.signal ?? undefined;
   if (signal?.aborted) {
-    return Promise.reject(new DOMException('通信がキャンセルされました / Aborted', 'AbortError'));
+    return Promise.reject(new DOMException(L('通信がキャンセルされました', 'Request aborted'), 'AbortError'));
   }
 
   const targetUrl = typeof url === 'string' ? url : url.toString();
@@ -69,7 +70,7 @@ function workerExtensionFetch(url: string | URL, init?: RequestInit): Promise<Re
     if (signal) {
       const onAbort = (): void => {
         if (pendingExtFetches.delete(id)) {
-          reject(new DOMException('通信がキャンセルされました / Aborted', 'AbortError'));
+          reject(new DOMException(L('通信がキャンセルされました', 'Request aborted'), 'AbortError'));
         }
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -142,6 +143,9 @@ function handleInputMessage(event: WorkerInputEvent): void {
 }
 
 async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
+  if (config.locale) {
+    setLocale(config.locale, { persist: false });
+  }
   currentMetrics = config.initialMetrics;
   const g = globalThis as unknown as {
     __mwPageSearch?: string;

@@ -1,5 +1,6 @@
 import './style.css';
 import { isExtensionReady } from './extension/bridge';
+import { initLocale, L } from './i18n';
 import { installConsoleLogCapture, launchMinecraft263 } from './launcher/boot';
 import { refreshMicrosoftSession } from './mojang/auth';
 import { clearCache, ensureStorageReady, getCacheStats } from './mojang/cache';
@@ -37,6 +38,7 @@ function resolveCanvasResolution(
 }
 
 function bootstrapApp(): void {
+  initLocale();
   initTheme();
 
   const appRoot = document.getElementById('app');
@@ -89,13 +91,16 @@ function bootstrapApp(): void {
   const handleLaunch = async (request: LaunchRequest): Promise<void> => {
     if (!isExtensionReady()) {
       launcher.setError(
-        'MonaLauncher Web Helper 拡張機能が検出されません。拡張機能を導入・有効化してページを再読み込みしてください。',
+        L(
+          'MonaLauncher Web Helper 拡張機能が検出されません。拡張機能を導入・有効化してページを再読み込みしてください。',
+          'MonaLauncher Web Helper extension was not detected. Please install and enable it, then reload the page.',
+        ),
       );
       return;
     }
 
     if (!isEulaAccepted()) {
-      launcher.setError('Minecraft EULA への同意が必要です。');
+      launcher.setError(L('Minecraft EULA への同意が必要です。', 'You must agree to the Minecraft EULA.'));
       return;
     }
 
@@ -113,13 +118,13 @@ function bootstrapApp(): void {
       ) {
         launcher.setProgress({
           stage: 'manifest',
-          currentFile: 'Microsoft セッションを更新中...',
+          currentFile: L('Microsoft セッションを更新中...', 'Refreshing Microsoft session...'),
           completedFiles: 0,
           totalFiles: 1,
           downloadedBytes: 0,
           totalBytes: 0,
           sourceOrigin: 'login.microsoftonline.com',
-          message: 'Microsoft セッションを更新中...',
+          message: L('Microsoft セッションを更新中...', 'Refreshing Microsoft session...'),
         });
         try {
           auth = await refreshMicrosoftSession(auth, undefined, activeDownloadAbort.signal);
@@ -163,7 +168,7 @@ function bootstrapApp(): void {
       // is visible with non-zero bounding dimensions before CheerpJ starts.
       showView('game');
       gameShell.setErrorBanner(null);
-      gameShell.setStatus('booting', 'ブラウザキャンバスを準備中...');
+      gameShell.setStatus('booting', L('ブラウザキャンバスを準備中...', 'Preparing browser canvas...'));
 
       await nextAnimationFrame();
       await nextAnimationFrame();
@@ -234,11 +239,11 @@ function bootstrapApp(): void {
         },
       });
 
-      gameShell.setStatus('exited', `終了コード: ${exitCode}`);
+      gameShell.setStatus('exited', L(`終了コード: ${exitCode}`, `Exit code: ${exitCode}`));
     } catch (err) {
       if (isAbortError(err)) {
         launcher.resetProgress();
-        launcher.setError('ダウンロードが中止されました。');
+        launcher.setError(L('ダウンロードが中止されました。', 'Download was canceled.'));
         showView('launcher');
       } else {
         const message = err instanceof Error ? err.message : String(err);
@@ -246,8 +251,8 @@ function bootstrapApp(): void {
           launcher.setError(message);
         } else {
           const stack = err instanceof Error ? err.stack || err.message : String(err);
-          gameShell.setStatus('error', '起動エラー');
-          gameShell.setErrorBanner(`起動に失敗しました: ${message}`);
+          gameShell.setStatus('error', L('起動エラー', 'Launch error'));
+          gameShell.setErrorBanner(L(`起動に失敗しました: ${message}`, `Launch failed: ${message}`));
           gameShell.appendLog({
             timestamp: Date.now(),
             level: 'error',

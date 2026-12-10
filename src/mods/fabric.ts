@@ -1,3 +1,4 @@
+import { L } from '../i18n';
 import { getCachedFile, putCachedFile } from '../mojang/cache';
 import {
   computeSha1Hex,
@@ -50,7 +51,7 @@ interface CachedFabricProfile {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new DOMException('ダウンロードがキャンセルされました / Download aborted', 'AbortError');
+    throw new DOMException(L('ダウンロードがキャンセルされました', 'Download aborted'), 'AbortError');
   }
 }
 
@@ -144,7 +145,12 @@ async function resolveFabricProfile(
     const { response: profileRes } = await fetchDirectResponse(profileUrl, signal);
     const profile = (await profileRes.json()) as FabricProfileJson;
     if (!Array.isArray(profile.libraries)) {
-      throw new Error('Fabric プロファイル JSON に libraries 配列が含まれていません。');
+      throw new Error(
+        L(
+          'Fabric プロファイル JSON に libraries 配列が含まれていません。',
+          'Fabric profile JSON is missing the libraries array.',
+        ),
+      );
     }
     writeStoredProfile(mcVersion, { loaderVersion, profile });
     return { loaderVersion, profile, fromCache: false };
@@ -191,13 +197,19 @@ export async function downloadFabricLoader(options: {
 
   onProgress?.({
     stage: 'libraries',
-    currentFile: `Fabric Loader (${mcVersion}) メタデータを取得中...`,
+    currentFile: L(
+      `Fabric Loader (${mcVersion}) メタデータを取得中...`,
+      `Fetching Fabric Loader (${mcVersion}) metadata...`,
+    ),
     completedFiles: 0,
     totalFiles: 1,
     downloadedBytes: 0,
     totalBytes: 0,
     sourceOrigin: 'meta.fabricmc.net',
-    message: `Minecraft ${mcVersion} 用 Fabric Loader 情報を取得中...`,
+    message: L(
+      `Minecraft ${mcVersion} 用 Fabric Loader 情報を取得中...`,
+      `Fetching Fabric Loader metadata for Minecraft ${mcVersion}...`,
+    ),
   });
 
   const { loaderVersion, profile } = await resolveFabricProfile(mcVersion, signal);
@@ -263,7 +275,10 @@ export async function downloadFabricLoader(options: {
       downloadedBytes,
       totalBytes: Math.max(totalBytesEstimate, downloadedBytes),
       sourceOrigin,
-      message: `Fabric Loader (${loaderVersion}) ライブラリを取得中 (${completedFiles}/${libs.length})...`,
+      message: L(
+        `Fabric Loader (${loaderVersion}) ライブラリを取得中 (${completedFiles}/${libs.length})...`,
+        `Downloading Fabric Loader (${loaderVersion}) libraries (${completedFiles}/${libs.length})...`,
+      ),
     });
   }
 

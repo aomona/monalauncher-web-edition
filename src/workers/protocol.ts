@@ -12,6 +12,7 @@ import type {
   WorkerInputEvent,
 } from '../natives/contracts';
 import type { GraphicsBackendPreference } from '../ui/graphicsBackend';
+import type { Locale } from '../i18n';
 import type { BootStage, LogEntry } from '../launcher/boot';
 
 export const AUDIO_SAB_SLOTS = 1024;
@@ -71,6 +72,7 @@ export interface WorkerLaunchConfig {
   pageUrlSearch: string;
   pageOrigin: string;
   devicePixelRatio: number;
+  locale?: Locale;
 }
 
 export type MainToWorkerMessage =

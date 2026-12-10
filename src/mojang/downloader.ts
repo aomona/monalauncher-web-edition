@@ -1,3 +1,4 @@
+import { L } from '../i18n';
 import { isEulaAccepted } from '../ui/eula';
 import {
   getCachedFile,
@@ -142,7 +143,7 @@ interface AssetIndexJson {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new DOMException('ダウンロードがキャンセルされました / Download aborted', 'AbortError');
+    throw new DOMException(L('ダウンロードがキャンセルされました', 'Download aborted'), 'AbortError');
   }
 }
 
@@ -357,7 +358,10 @@ async function downloadVerifiedWithCache(params: {
     (sourceOrigin === 'libraries.minecraft.net' || sourceOrigin === 'resources.download.minecraft.net')
   ) {
     throw new Error(
-      `公式サーバー (${sourceOrigin}) への直接接続に失敗しました。MonaLauncher Web Helper 拡張機能がインストール・有効化されているか確認してください。`,
+      L(
+        `公式サーバー (${sourceOrigin}) への直接接続に失敗しました。MonaLauncher Web Helper 拡張機能がインストール・有効化されているか確認してください。`,
+        `Failed to connect directly to official server (${sourceOrigin}). Please verify that the MonaLauncher Web Helper extension is installed and enabled.`,
+      ),
     );
   }
 
@@ -406,7 +410,10 @@ export async function downloadMinecraft263(
 ): Promise<MinecraftDownloadBundle> {
   if (!isEulaAccepted()) {
     throw new Error(
-      'Minecraft EULA への同意が必要です。EULA に同意してからダウンロードを実行してください。',
+      L(
+        'Minecraft EULA への同意が必要です。EULA に同意してからダウンロードを実行してください。',
+        'You must agree to the Minecraft EULA before downloading.',
+      ),
     );
   }
 
@@ -427,14 +434,22 @@ export async function downloadMinecraft263(
     downloadedBytes: 0,
     totalBytes: 0,
     sourceOrigin: 'piston-meta.mojang.com',
-    message: 'Mojang 公式バージョンマニフェストを取得中...',
+    message: L(
+      'Mojang 公式バージョンマニフェストを取得中...',
+      'Fetching official Mojang version manifest...',
+    ),
   });
 
   const manifestBytes = await fetchBytesWithProgress(MOJANG_VERSION_MANIFEST_URL, signal);
   const manifest = JSON.parse(utf8.decode(manifestBytes)) as VersionManifestV2;
   const versionEntry = manifest.versions.find((v) => v.id === TARGET_MC_VERSION);
   if (!versionEntry?.url) {
-    throw new Error(`公式マニフェストから Minecraft ${TARGET_MC_VERSION} が見つかりませんでした。`);
+    throw new Error(
+      L(
+        `公式マニフェストから Minecraft ${TARGET_MC_VERSION} が見つかりませんでした。`,
+        `Minecraft ${TARGET_MC_VERSION} was not found in the official manifest.`,
+      ),
+    );
   }
 
   // Stage 2: 26.4.json (direct from piston-meta.mojang.com + optional SHA-1 & cache)
@@ -447,7 +462,7 @@ export async function downloadMinecraft263(
     downloadedBytes: 0,
     totalBytes: 0,
     sourceOrigin: 'piston-meta.mojang.com',
-    message: `${TARGET_MC_VERSION}.json を取得中...`,
+    message: L(`${TARGET_MC_VERSION}.json を取得中...`, `Fetching ${TARGET_MC_VERSION}.json...`),
   });
 
   let versionBytes: Uint8Array;
@@ -479,10 +494,20 @@ export async function downloadMinecraft263(
   const clientInfo = versionJson.downloads?.client;
   const assetIndexInfo = versionJson.assetIndex;
   if (!clientInfo?.url || !clientInfo.sha1) {
-    throw new Error(`${TARGET_MC_VERSION}.json に downloads.client 情報がありません。`);
+    throw new Error(
+      L(
+        `${TARGET_MC_VERSION}.json に downloads.client 情報がありません。`,
+        `${TARGET_MC_VERSION}.json is missing downloads.client info.`,
+      ),
+    );
   }
   if (!assetIndexInfo?.url || !assetIndexInfo.sha1 || !assetIndexInfo.id) {
-    throw new Error(`${TARGET_MC_VERSION}.json に assetIndex 情報がありません。`);
+    throw new Error(
+      L(
+        `${TARGET_MC_VERSION}.json に assetIndex 情報がありません。`,
+        `${TARGET_MC_VERSION}.json is missing assetIndex info.`,
+      ),
+    );
   }
 
   // Stage 3: client.jar (direct from piston-data.mojang.com with streaming + SHA-1 + IDB)
@@ -497,7 +522,10 @@ export async function downloadMinecraft263(
     downloadedBytes: 0,
     totalBytes: clientInfo.size,
     sourceOrigin: 'piston-data.mojang.com',
-    message: 'client.jar をダウンロード & SHA-1 検証中...',
+    message: L(
+      'client.jar をダウンロード & SHA-1 検証中...',
+      'Downloading & verifying SHA-1 for client.jar...',
+    ),
   });
 
   const clientResult = await downloadVerifiedWithCache({
@@ -553,13 +581,19 @@ export async function downloadMinecraft263(
 
   emit({
     stage: 'libraries',
-    currentFile: `${filteredLibs.length} 個の Java ライブラリ`,
+    currentFile: L(
+      `${filteredLibs.length} 個の Java ライブラリ`,
+      `${filteredLibs.length} Java libraries`,
+    ),
     completedFiles: 0,
     totalFiles: filteredLibs.length,
     downloadedBytes: 0,
     totalBytes: totalLibBytes,
     sourceOrigin: 'libraries.minecraft.net',
-    message: `Java ライブラリ (${filteredLibs.length} 件) を取得 & SHA-1 検証中...`,
+    message: L(
+      `Java ライブラリ (${filteredLibs.length} 件) を取得 & SHA-1 検証中...`,
+      `Downloading & verifying ${filteredLibs.length} Java libraries...`,
+    ),
   });
 
   const libSha1s: string[] = [];
@@ -620,7 +654,10 @@ export async function downloadMinecraft263(
     downloadedBytes: 0,
     totalBytes: assetIndexInfo.size,
     sourceOrigin: 'piston-meta.mojang.com',
-    message: `アセットインデックス (${assetIndexInfo.id}.json) を取得中...`,
+    message: L(
+      `アセットインデックス (${assetIndexInfo.id}.json) を取得中...`,
+      `Fetching asset index (${assetIndexInfo.id}.json)...`,
+    ),
   });
 
   const assetIndexResult = await downloadVerifiedWithCache({
@@ -674,13 +711,16 @@ export async function downloadMinecraft263(
 
   emit({
     stage: 'assets',
-    currentFile: `${assetTasks.length} 件のアセット`,
+    currentFile: L(`${assetTasks.length} 件のアセット`, `${assetTasks.length} assets`),
     completedFiles: 0,
     totalFiles: assetTasks.length,
     downloadedBytes: 0,
     totalBytes: totalAssetBytes,
     sourceOrigin: 'resources.download.minecraft.net',
-    message: `完全公式アセット (${assetTasks.length} 件) を取得中...`,
+    message: L(
+      `完全公式アセット (${assetTasks.length} 件) を取得中...`,
+      `Downloading full official assets (${assetTasks.length} files)...`,
+    ),
   });
 
   const cachedMetaMap = await getCachedMetaMap();
@@ -712,7 +752,10 @@ export async function downloadMinecraft263(
     lastAssetReportAt = performance.now();
     emit({
       stage: 'assets',
-      currentFile: `${completedAssets} / ${assetTasks.length} 件のキャッシュを確認済み`,
+      currentFile: L(
+        `${completedAssets} / ${assetTasks.length} 件のキャッシュを確認済み`,
+        `Verified ${completedAssets} / ${assetTasks.length} cached assets`,
+      ),
       completedFiles: completedAssets,
       totalFiles: assetTasks.length,
       downloadedBytes: downloadedAssetBytes,
@@ -763,13 +806,16 @@ export async function downloadMinecraft263(
   // Stage 7: Complete
   emit({
     stage: 'complete',
-    currentFile: 'SHA-1 検証完了',
+    currentFile: L('SHA-1 検証完了', 'SHA-1 verification complete'),
     completedFiles: assetTasks.length,
     totalFiles: assetTasks.length,
     downloadedBytes: downloadedAssetBytes,
     totalBytes: totalAssetBytes,
     sourceOrigin: 'cache',
-    message: '公式バイナリとアセットの取得・SHA-1 検証が完了しました。',
+    message: L(
+      '公式バイナリとアセットの取得・SHA-1 検証が完了しました。',
+      'Official binaries and assets downloaded and verified with SHA-1.',
+    ),
   });
 
   return {

@@ -1,4 +1,5 @@
 import { extensionFetch, extensionFetchRaw } from '../extension/bridge';
+import { getLocale, L } from '../i18n';
 import { createAllWebNatives } from '../natives/index';
 import { initWebGpuSession } from '../natives/webgpu';
 import { initWebGpuRenderWorker, type WebGpuWorkerHandle } from '../natives/webgpuProxy';
@@ -1348,7 +1349,14 @@ function loadLegacyCheerpJScript(): Promise<void> {
         'error',
         () => {
           cheerpjScriptPromise = null;
-          reject(new Error(`CheerpJ 5.0 ローダーの読み込みに失敗しました: ${CHEERPJ_LOADER_URL}`));
+          reject(
+            new Error(
+              L(
+                `CheerpJ 5.0 ローダーの読み込みに失敗しました: ${CHEERPJ_LOADER_URL}`,
+                `Failed to load CheerpJ 5.0 loader: ${CHEERPJ_LOADER_URL}`,
+              ),
+            ),
+          );
         },
         { once: true },
       );
@@ -1364,12 +1372,26 @@ function loadLegacyCheerpJScript(): Promise<void> {
         resolve();
       } else {
         cheerpjScriptPromise = null;
-        reject(new Error('CheerpJ loader.js が読み込まれましたが cheerpjInit が見つかりません。'));
+        reject(
+          new Error(
+            L(
+              'CheerpJ loader.js が読み込まれましたが cheerpjInit が見つかりません。',
+              'CheerpJ loader.js loaded, but cheerpjInit was not found.',
+            ),
+          ),
+        );
       }
     };
     script.onerror = () => {
       cheerpjScriptPromise = null;
-      reject(new Error(`CheerpJ 5.0 ローダーの取得に失敗しました: ${CHEERPJ_LOADER_URL}`));
+      reject(
+        new Error(
+          L(
+            `CheerpJ 5.0 ローダーの取得に失敗しました: ${CHEERPJ_LOADER_URL}`,
+            `Failed to fetch CheerpJ 5.0 loader: ${CHEERPJ_LOADER_URL}`,
+          ),
+        ),
+      );
     };
     document.head.appendChild(script);
   });
@@ -1391,7 +1413,10 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
     timestamp: Date.now(),
     level: 'info',
     source: 'launcher',
-    message: `CheerpJ 5.0 ローダーを読み込み中: ${cj3Url}`,
+    message: L(
+      `CheerpJ 5.0 ローダーを読み込み中: ${cj3Url}`,
+      `Loading CheerpJ 5.0 loader: ${cj3Url}`,
+    ),
   });
 
   cheerpjScriptPromise = (async () => {
@@ -1451,7 +1476,8 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
       }
 
       const patchMsg =
-        `CheerpJ 5.0 ランタイムパッチ適用 (ifaceDefault=${report.ifaceDefault}, unparkNull=${report.unparkNull}, ` +
+        L('CheerpJ 5.0 ランタイムパッチ適用', 'Applied CheerpJ 5.0 runtime patches') +
+        ` (ifaceDefault=${report.ifaceDefault}, unparkNull=${report.unparkNull}, ` +
         `parkClamp=${report.parkClamp}, gtLog=${report.gtLog}, ytGuard=${report.ytGuard}, wasmMem1GB=${report.wasmMem1GB}, ` +
         `zkKeys=${report.zkKeys}, irCache=${report.irCache}, mhFast=${report.mhFast}[vh=${report.vhCount}], aMPFast=${report.aMPFast}, g9Cache=${report.g9Cache}, unsafeArrFast=${report.unsafeArrFast}, jitOpt=${report.jitOpt}, ` +
         `ifaceVtableJit=${report.ifaceVtableJit}, mathIntrinsics=${report.mathIntrinsics}, ` +
@@ -1491,7 +1517,10 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
       if (typeof document === 'undefined') {
         throw err instanceof Error ? err : new Error(String(err));
       }
-      const warnMsg = `CheerpJ 5.0 パッチ済みローダー読み込みに失敗したため標準 loader.js にフォールバックします: ${err instanceof Error ? err.message : String(err)}`;
+      const warnMsg = L(
+        `CheerpJ 5.0 パッチ済みローダー読み込みに失敗したため標準 loader.js にフォールバックします: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to load patched CheerpJ 5.0 loader; falling back to standard loader.js: ${err instanceof Error ? err.message : String(err)}`,
+      );
       console.warn(warnMsg);
       onLog?.({
         timestamp: Date.now(),
@@ -1510,13 +1539,19 @@ async function fetchPublicJar(url: string, name: string): Promise<Uint8Array> {
   const res = await fetch(url, { cache: 'no-cache' });
   if (!res.ok) {
     throw new Error(
-      `public/${name} の取得に失敗しました (HTTP ${res.status})。"pnpm run build:shim" で JAR をビルドしてください。`,
+      L(
+        `public/${name} の取得に失敗しました (HTTP ${res.status})。"pnpm run build:shim" で JAR をビルドしてください。`,
+        `Failed to fetch public/${name} (HTTP ${res.status}). Run "pnpm run build:shim" to build the JAR.`,
+      ),
     );
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (bytes.byteLength < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
     throw new Error(
-      `${name} が有効な JAR/ZIP アーカイブではありません。"pnpm run build:shim" の出力を確認してください。`,
+      L(
+        `${name} が有効な JAR/ZIP アーカイブではありません。"pnpm run build:shim" の出力を確認してください。`,
+        `${name} is not a valid JAR/ZIP archive. Check the output of "pnpm run build:shim".`,
+      ),
     );
   }
   return bytes;
@@ -1537,7 +1572,7 @@ function upgradeStrMountForDirectories(): StrMountHandle {
 
   if (!strMount || !FileDataCtor) {
     if (typeof globalThis.cheerpOSAddStringFile !== 'function') {
-      throw new Error('CheerpOS VFS (/str/) が初期化されていません。');
+      throw new Error(L('CheerpOS VFS (/str/) が初期化されていません。', 'CheerpOS VFS (/str/) is not initialized.'));
     }
     const mountFile = (fullPath: string, data: Uint8Array): void => {
       globalThis.cheerpOSAddStringFile!(fullPath, data);
@@ -1818,7 +1853,10 @@ export async function runMinecraftRuntime(
 ): Promise<{ exitCode: number }> {
   if (cheerpjInitialized) {
     throw new Error(
-      'CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
+      L(
+        'CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
+        'CheerpJ 5.0 JVM can only be initialized once per page session. Reload the page to launch again.',
+      ),
     );
   }
 
@@ -1914,10 +1952,13 @@ export async function runMinecraftRuntime(
         resolvedGraphics = 'webgpu';
       } else if (graphicsPref === 'webgpu') {
         throw new Error(
-          'WebGPU コンテキストを初期化できませんでした。WebGPU 対応ブラウザで起動するか、描画APIを「Auto」または「WebGL2」に変更してください。',
+          L(
+            'WebGPU コンテキストを初期化できませんでした。WebGPU 対応ブラウザで起動するか、描画APIを「Auto」または「WebGL2」に変更してください。',
+            'Failed to initialize WebGPU context. Use a WebGPU-capable browser or switch Graphics API to "Auto" or "WebGL2".',
+          ),
         );
       } else {
-        log('info', 'WebGPU が利用できないため WebGL2 へフォールバックします。');
+        log('info', L('WebGPU が利用できないため WebGL2 へフォールバックします。', 'WebGPU unavailable; falling back to WebGL2.'));
       }
     }
   }
@@ -1947,13 +1988,16 @@ export async function runMinecraftRuntime(
     }
     if (!gl) {
       throw new Error(
-        'WebGL2 コンテキストを初期化できませんでした。ブラウザのハードウェアアクセラレーションが有効か確認してください。',
+        L(
+          'WebGL2 コンテキストを初期化できませんでした。ブラウザのハードウェアアクセラレーションが有効か確認してください。',
+          'Failed to initialize WebGL2 context. Please ensure hardware acceleration is enabled in your browser.',
+        ),
       );
     }
   }
 
   const isFabric = options.loader === 'fabric' && Boolean(options.fabric);
-  setStage('loading-runtime', 'CheerpJ 5.0 と lwjgl-web-shim.jar を準備中...');
+  setStage('loading-runtime', L('CheerpJ 5.0 と lwjgl-web-shim.jar を準備中...', 'Preparing CheerpJ 5.0 and lwjgl-web-shim.jar...'));
   const [, shimBytes, gameShimBytes, compatFabricBytes, compatVanillaBytes, webgpuJarBytes] = await Promise.all([
     ensureCheerpJLoader(callbacks?.onLog),
     fetchPublicJar(LWJGL_SHIM_JAR_URL, 'lwjgl-web-shim.jar'),
@@ -1969,21 +2013,33 @@ export async function runMinecraftRuntime(
     resolvedGraphics === 'webgl2' ? preloadShaderCache() : Promise.resolve(),
   ]);
 
-  setStage('fetching-shim', `lwjgl-web-shim.jar 取得完了 (${shimBytes.byteLength.toLocaleString()} bytes)`);
+  setStage(
+    'fetching-shim',
+    L(
+      `lwjgl-web-shim.jar 取得完了 (${shimBytes.byteLength.toLocaleString()} bytes)`,
+      `Fetched lwjgl-web-shim.jar (${shimBytes.byteLength.toLocaleString()} bytes)`,
+    ),
+  );
 
   hostCallbacks.canvas = activeCanvas;
   const natives = createAllWebNatives(hostCallbacks);
 
-  setStage('init-jvm', 'CheerpJ 5.0 (Java 25) JVM を初期化中...');
+  setStage('init-jvm', L('CheerpJ 5.0 (Java 25) JVM を初期化中...', 'Initializing CheerpJ 5.0 (Java 25) JVM...'));
   installCheerpJJitOverflowGuard(
     (name, len) => {
-      const msg = `CheerpJ JIT uint8 register overflow 検出 (${name}, ${len.toLocaleString()} bytes) -> インタプリタ実行へフォールバック`;
+      const msg = L(
+        `CheerpJ JIT uint8 register overflow 検出 (${name}, ${len.toLocaleString()} bytes) -> インタプリタ実行へフォールバック`,
+        `CheerpJ JIT uint8 register overflow detected (${name}, ${len.toLocaleString()} bytes) -> falling back to interpreter`,
+      );
       console.info(msg);
       log('info', msg);
     },
     (count) => {
       if (count <= 3 || count % 5 === 0) {
-        const msg = `CheerpJ JIT inlined try/catch SyntaxError 自動修復累計: ${count}`;
+        const msg = L(
+          `CheerpJ JIT inlined try/catch SyntaxError 自動修復累計: ${count}`,
+          `CheerpJ JIT inlined try/catch SyntaxError auto-repaired total: ${count}`,
+        );
         console.info(msg);
         log('info', msg);
       }
@@ -2057,10 +2113,21 @@ export async function runMinecraftRuntime(
   cheerpjInitialized = true;
 
   if (typeof globalThis.cheerpjRunMain !== 'function') {
-    throw new Error('CheerpJ 初期化後に cheerpjRunMain が見つかりませんでした。');
+    throw new Error(
+      L(
+        'CheerpJ 初期化後に cheerpjRunMain が見つかりませんでした。',
+        'cheerpjRunMain was not found after CheerpJ initialization.',
+      ),
+    );
   }
 
-  setStage('mounting-vfs', 'CheerpOS 仮想ファイルシステム (/str/) に JAR とアセットをマウント中...');
+  setStage(
+    'mounting-vfs',
+    L(
+      'CheerpOS 仮想ファイルシステム (/str/) に JAR とアセットをマウント中...',
+      'Mounting JARs and assets to CheerpOS VFS (/str/)...',
+    ),
+  );
   const { mountFile, mountLazyFile, ensureDir } = upgradeStrMountForDirectories();
   hostCallbacks.mountVfsFile = mountFile;
 
@@ -2258,7 +2325,10 @@ export async function runMinecraftRuntime(
     if ((i + 1) % 1000 === 0) {
       setStage(
         'mounting-vfs',
-        `アセットを VFS にマウント中 (${i + 1} / ${bundle.assets.length})...`,
+        L(
+          `アセットを VFS にマウント中 (${i + 1} / ${bundle.assets.length})...`,
+          `Mounting assets to VFS (${i + 1} / ${bundle.assets.length})...`,
+        ),
       );
       await yieldToBrowser();
     }
@@ -2329,11 +2399,17 @@ export async function runMinecraftRuntime(
   );
   log('info', `Main: ${targetMainClass} ${redactedArgs.join(' ')}`);
 
-  setStage('starting-main', `${targetMainClass} を起動中...`);
+  setStage('starting-main', L(`${targetMainClass} を起動中...`, `Starting ${targetMainClass}...`));
   try {
     const exitCode = await globalThis.cheerpjRunMain(entryClass, classPath, ...args);
 
-    setStage('exited', `JVM プロセスが終了しました (exit code: ${exitCode})`);
+    setStage(
+      'exited',
+      L(
+        `JVM プロセスが終了しました (exit code: ${exitCode})`,
+        `JVM process exited (exit code: ${exitCode})`,
+      ),
+    );
     return { exitCode };
   } finally {
     webGpuWorker?.terminate();
@@ -2344,12 +2420,20 @@ export async function launchMinecraft263(
   options: LaunchOptions,
 ): Promise<{ exitCode: number }> {
   if (!isEulaAccepted()) {
-    throw new Error('Minecraft EULA に同意していないため起動できません。');
+    throw new Error(
+      L(
+        'Minecraft EULA に同意していないため起動できません。',
+        'Cannot launch without accepting the Minecraft EULA.',
+      ),
+    );
   }
 
   if (cheerpjInitialized) {
     throw new Error(
-      'CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
+      L(
+        'CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
+        'CheerpJ 5.0 JVM can only be initialized once per page session. Reload the page to launch again.',
+      ),
     );
   }
 
@@ -2357,12 +2441,20 @@ export async function launchMinecraft263(
 
   // Ensure canvas is mounted in DOM and has non-zero dimensions BEFORE JVM startup / transferControlToOffscreen
   if (!canvas.isConnected) {
-    throw new Error('<canvas id="mc-canvas"> が DOM に接続されていません。');
+    throw new Error(
+      L(
+        '<canvas id="mc-canvas"> が DOM に接続されていません。',
+        '<canvas id="mc-canvas"> is not connected to the DOM.',
+      ),
+    );
   }
   const rect = canvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) {
     throw new Error(
-      '<canvas id="mc-canvas"> の表示サイズが 0 です。ゲームビューを表示してから起動してください。',
+      L(
+        '<canvas id="mc-canvas"> の表示サイズが 0 です。ゲームビューを表示してから起動してください。',
+        '<canvas id="mc-canvas"> has zero visible size. Show the game view before launching.',
+      ),
     );
   }
   const dpr = getEffectiveDpr();
@@ -2379,7 +2471,10 @@ export async function launchMinecraft263(
   const workerSupported = isGameWorkerSupported();
   if (execPref === 'worker' && !workerSupported) {
     throw new Error(
-      'Dedicated Worker (OffscreenCanvas) がこのブラウザでサポートされていません。実行モードを「Auto」または「Main Thread」に変更してください。',
+      L(
+        'Dedicated Worker (OffscreenCanvas) がこのブラウザでサポートされていません。実行モードを「Auto」または「Main Thread」に変更してください。',
+        'Dedicated Worker (OffscreenCanvas) is not supported in this browser. Switch Execution Mode to "Auto" or "Main Thread".',
+      ),
     );
   }
 
@@ -2417,7 +2512,13 @@ export async function launchMinecraft263(
 
   cheerpjInitialized = true;
   g.__mwExecutionMode = 'worker';
-  callbacks?.onStage?.('loading-runtime', 'Dedicated Game Worker (OffscreenCanvas) を起動中...');
+  callbacks?.onStage?.(
+    'loading-runtime',
+    L(
+      'Dedicated Game Worker (OffscreenCanvas) を起動中...',
+      'Starting Dedicated Game Worker (OffscreenCanvas)...',
+    ),
+  );
 
   const initialMetrics = getCanvasMetricsSnapshot(canvas, {
     width: launchWidth,
@@ -2623,6 +2724,7 @@ export async function launchMinecraft263(
             pageUrlSearch: typeof window !== 'undefined' ? window.location.search : '',
             pageOrigin: typeof window !== 'undefined' ? window.location.origin : '',
             devicePixelRatio: dpr,
+            locale: getLocale(),
           },
         },
         [offscreenCanvas],

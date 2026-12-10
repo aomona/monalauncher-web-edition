@@ -1,3 +1,4 @@
+import { L } from '../i18n';
 import {
   asLongNumber,
   maybeFinishWorldLoading,
@@ -1019,7 +1020,13 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       pushEvent({ type: SDL_EVENT_DROP_FILE, windowId: winId, x: mouseX, y: mouseY, text: p });
     }
     pushEvent({ type: SDL_EVENT_DROP_COMPLETE, windowId: winId, x: mouseX, y: mouseY });
-    host.onLog?.('info', `[Drop] ${mountedPaths.length} 件のファイルを Minecraft へドロップしました: ${mountedPaths.join(', ')}`);
+    host.onLog?.(
+      'info',
+      L(
+        `[Drop] ${mountedPaths.length} 件のファイルを Minecraft へドロップしました: ${mountedPaths.join(', ')}`,
+        `[Drop] Dropped ${mountedPaths.length} file(s) into Minecraft: ${mountedPaths.join(', ')}`,
+      ),
+    );
   }
 
   let currentCursorCss = 'default';

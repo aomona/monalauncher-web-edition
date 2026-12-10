@@ -1,3 +1,4 @@
+import { L } from '../i18n';
 import { asLongNumber, decodeUtf8Slice, encodeUtf8Int8, type NativeRegistry } from './contracts';
 import {
   NET_RX_RING_HDR_BYTES,
@@ -518,7 +519,10 @@ export function buildWebSocketCandidates(
       ) {
         activeNetConfig.onLog?.(
           'warn',
-          `[WS] HTTPS ページから非 TLS (ws://) "${qp.directWsUrl}" へ接続しています。Mixed Content で拒否される場合は wss:// を使用してください。`,
+          L(
+            `[WS] HTTPS ページから非 TLS (ws://) "${qp.directWsUrl}" へ接続しています。Mixed Content で拒否される場合は wss:// を使用してください。`,
+            `[WS] Connecting to non-TLS (ws://) "${qp.directWsUrl}" from an HTTPS page. Use wss:// if blocked by Mixed Content policy.`,
+          ),
         );
       }
       return { urls: [{ url: qp.directWsUrl, redactedUrl: qp.directWsUrl }] };
@@ -565,7 +569,10 @@ export function buildWebSocketCandidates(
     ) {
       activeNetConfig.onLog?.(
         'warn',
-        `[WS-TCP] HTTPS ページから非 TLS (ws://) プロキシ "${wsUrlObj.origin}" へ接続しています。Mixed Content で拒否される場合は wss:// を使用してください。`,
+        L(
+          `[WS-TCP] HTTPS ページから非 TLS (ws://) プロキシ "${wsUrlObj.origin}" へ接続しています。Mixed Content で拒否される場合は wss:// を使用してください。`,
+          `[WS-TCP] Connecting to non-TLS (ws://) proxy "${wsUrlObj.origin}" from an HTTPS page. Use wss:// if blocked by Mixed Content policy.`,
+        ),
       );
     }
   } catch (err) {

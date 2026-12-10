@@ -1,3 +1,4 @@
+import { L } from '../i18n';
 import { computeSha1Hex } from '../mojang/downloader';
 
 export type ModLoaderType = 'vanilla' | 'fabric';
@@ -291,7 +292,12 @@ export async function getEnabledModJars(): Promise<MountedModJar[]> {
 
 export async function addModFile(fileName: string, bytes: Uint8Array): Promise<StoredModMeta> {
   if (bytes.byteLength < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
-    throw new Error(`${fileName} は有効な JAR/ZIP ファイルではありません。`);
+    throw new Error(
+      L(
+        `${fileName} は有効な JAR/ZIP ファイルではありません。`,
+        `${fileName} is not a valid JAR/ZIP file.`,
+      ),
+    );
   }
   const id = await computeSha1Hex(bytes);
   const meta = await parseFabricModMetadata(fileName, bytes);
@@ -311,7 +317,12 @@ export async function addModFile(fileName: string, bytes: Uint8Array): Promise<S
 
   const db = await openModsDb();
   if (!db) {
-    throw new Error('IndexedDB が利用できないため Mod を保存できません。');
+    throw new Error(
+      L(
+        'IndexedDB が利用できないため Mod を保存できません。',
+        'IndexedDB is unavailable; cannot save mod.',
+      ),
+    );
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -319,8 +330,8 @@ export async function addModFile(fileName: string, bytes: Uint8Array): Promise<S
       const tx = db.transaction(STORE_MODS, 'readwrite');
       tx.objectStore(STORE_MODS).put(record);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Mod の保存に失敗しました。'));
-      tx.onabort = () => reject(tx.error ?? new Error('Mod の保存が中断されました。'));
+      tx.onerror = () => reject(tx.error ?? new Error(L('Mod の保存に失敗しました。', 'Failed to save mod.')));
+      tx.onabort = () => reject(tx.error ?? new Error(L('Mod の保存が中断されました。', 'Saving mod was aborted.')));
     } catch (err) {
       reject(err);
     }
@@ -346,7 +357,7 @@ export async function setModEnabled(id: string, enabled: boolean): Promise<void>
         }
       };
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Mod 状態の更新に失敗しました。'));
+      tx.onerror = () => reject(tx.error ?? new Error(L('Mod 状態の更新に失敗しました。', 'Failed to update mod state.')));
     } catch (err) {
       reject(err);
     }
@@ -362,7 +373,7 @@ export async function removeMod(id: string): Promise<void> {
       const tx = db.transaction(STORE_MODS, 'readwrite');
       tx.objectStore(STORE_MODS).delete(id);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Mod の削除に失敗しました。'));
+      tx.onerror = () => reject(tx.error ?? new Error(L('Mod の削除に失敗しました。', 'Failed to remove mod.')));
     } catch (err) {
       reject(err);
     }
@@ -378,7 +389,7 @@ export async function clearMods(): Promise<void> {
       const tx = db.transaction(STORE_MODS, 'readwrite');
       tx.objectStore(STORE_MODS).clear();
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Mod 一覧の削除に失敗しました。'));
+      tx.onerror = () => reject(tx.error ?? new Error(L('Mod 一覧の削除に失敗しました。', 'Failed to clear mod list.')));
     } catch (err) {
       reject(err);
     }

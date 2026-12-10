@@ -1,3 +1,5 @@
+import { L } from '../i18n';
+
 export interface ExtensionStatus {
   installed: boolean;
   checking: boolean;
@@ -50,7 +52,7 @@ export function detectBrowserInfo(): BrowserInfo {
   if (typeof navigator === 'undefined') {
     return {
       family: 'other',
-      label: 'その他のブラウザ',
+      label: L('その他のブラウザ', 'Other browser'),
       isMobile: false,
       isChromium: false,
       isSupported: false,
@@ -105,7 +107,7 @@ export function detectBrowserInfo(): BrowserInfo {
   }
   return {
     family: 'other',
-    label: 'その他のブラウザ',
+    label: L('その他のブラウザ', 'Other browser'),
     isMobile,
     isChromium: false,
     isSupported: false,
@@ -119,8 +121,12 @@ export function hasExtensionDomMarker(): boolean {
   return Boolean(document.documentElement?.dataset?.monalauncherExtVersion);
 }
 
-const EXT_MISSING_ERROR =
-  'MonaLauncher Web Helper 拡張機能が検出されません。拡張機能を導入・有効化してページを再読み込みしてください。';
+function getExtMissingError(): string {
+  return L(
+    'MonaLauncher Web Helper 拡張機能が検出されません。拡張機能を導入・有効化してページを再読み込みしてください。',
+    'MonaLauncher Web Helper extension was not detected. Please install and enable it, then reload the page.',
+  );
+}
 const EXT_FETCH_TIMEOUT_MS = 25_000;
 
 let currentStatus: ExtensionStatus = {
@@ -336,7 +342,7 @@ function sendExtensionMessage(
   }
 
   if (signal?.aborted) {
-    return Promise.reject(new DOMException('通信がキャンセルされました / Aborted', 'AbortError'));
+    return Promise.reject(new DOMException(L('通信がキャンセルされました', 'Request aborted'), 'AbortError'));
   }
 
   const id = `ml-${Date.now()}-${nextReqSeq++}`;
@@ -346,7 +352,14 @@ function sendExtensionMessage(
       if (pending) {
         pendingRequests.delete(id);
         pending.cleanupAbort?.();
-        reject(new Error('拡張機能からの応答がタイムアウトしました。拡張機能が有効か確認してください。'));
+        reject(
+          new Error(
+            L(
+              '拡張機能からの応答がタイムアウトしました。拡張機能が有効か確認してください。',
+              'Timed out waiting for the extension response. Please verify the extension is enabled.',
+            ),
+          ),
+        );
       }
     }, timeoutMs);
 
@@ -357,7 +370,7 @@ function sendExtensionMessage(
         if (pending) {
           pendingRequests.delete(id);
           window.clearTimeout(timer);
-          reject(new DOMException('通信がキャンセルされました / Aborted', 'AbortError'));
+          reject(new DOMException(L('通信がキャンセルされました', 'Request aborted'), 'AbortError'));
         }
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -433,7 +446,7 @@ export function detectExtension(
         installed: false,
         checking: false,
         version: null,
-        error: reply.error || EXT_MISSING_ERROR,
+        error: reply.error || getExtMissingError(),
       };
       if (!silent || currentStatus.checking) {
         setStatus(next);
@@ -470,7 +483,7 @@ export async function extensionFetchRaw(
 
   const domExtVersion = document.documentElement?.dataset?.monalauncherExtVersion;
   if (!currentStatus.installed && !domExtVersion) {
-    throw new Error(EXT_MISSING_ERROR);
+    throw new Error(getExtMissingError());
   }
 
   const targetUrl = typeof url === 'string' ? url : url.toString();
@@ -493,7 +506,13 @@ export async function extensionFetchRaw(
   );
 
   if (!reply.ok || typeof reply.status !== 'number') {
-    throw new Error(reply.error || `拡張機能経由の通信に失敗しました: ${targetUrl}`);
+    throw new Error(
+      reply.error ||
+        L(
+          `拡張機能経由の通信に失敗しました: ${targetUrl}`,
+          `Request via browser extension failed: ${targetUrl}`,
+        ),
+    );
   }
 
   if (!currentStatus.installed && domExtVersion) {

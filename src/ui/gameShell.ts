@@ -1,3 +1,4 @@
+import { L, onLocaleChange } from '../i18n';
 import type { MineWebRuntimeStats, VfsBridge } from '../natives/contracts';
 import type { LogEntry } from '../launcher/boot';
 import { createFileManagerModal } from './fileManager';
@@ -39,7 +40,7 @@ export function createGameShell(
           <span id="mw-game-dot" class="mw-status-dot is-booting" aria-hidden="true"></span>
           <div class="mw-hud-titles">
             <span id="mw-game-title" class="mw-hud-title">MonaLauncher Web Edition · 26.4</span>
-            <span id="mw-game-status" class="mw-hud-status mw-mono">初期化待機中...</span>
+            <span id="mw-game-status" class="mw-hud-status mw-mono"></span>
           </div>
         </div>
 
@@ -54,23 +55,17 @@ export function createGameShell(
         </div>
 
         <div class="mw-hud-actions">
-          <select id="mw-hud-scale-select" class="mw-select mw-hud-select" title="描画スケール / Render Scale" aria-label="描画スケール / Render Scale">
+          <select id="mw-hud-scale-select" class="mw-select mw-hud-select">
             <option value="auto">Scale: Auto</option>
             <option value="1.5">Scale: 1.5x</option>
             <option value="1">Scale: 1.0x</option>
           </select>
-          <button id="mw-files-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">
-            ファイル
-          </button>
-          <button id="mw-fullscreen-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">
-            全画面
-          </button>
+          <button id="mw-files-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;"></button>
+          <button id="mw-fullscreen-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;"></button>
           <button id="mw-logs-toggle-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">
-            ログ <span id="mw-logs-badge" class="mw-log-badge is-hidden">0</span>
+            <span id="mw-logs-label"></span> <span id="mw-logs-badge" class="mw-log-badge is-hidden">0</span>
           </button>
-          <button id="mw-back-launcher-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#A1A1A1;">
-            ランチャーに戻る
-          </button>
+          <button id="mw-back-launcher-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#A1A1A1;"></button>
         </div>
       </header>
 
@@ -83,18 +78,16 @@ export function createGameShell(
           <div id="mw-boot-overlay" class="mw-boot-overlay">
             <div class="mw-boot-card">
               <div class="mw-spinner" aria-hidden="true"></div>
-              <div id="mw-boot-overlay-text" class="mw-boot-text">CheerpJ 5.0 JVM を起動しています...</div>
-              <div class="ml-muted">初回起動時は JAR の読み込みとシェーダー変換に数秒〜数十秒かかります</div>
+              <div id="mw-boot-overlay-text" class="mw-boot-text"></div>
+              <div id="mw-boot-overlay-sub" class="ml-muted"></div>
             </div>
           </div>
 
           <div id="mw-drop-overlay" class="mw-drop-overlay" aria-hidden="true">
-            <div class="mw-drop-card">ファイルをドロップして Minecraft に渡す（リソースパック / データパック）</div>
+            <div id="mw-drop-card" class="mw-drop-card"></div>
           </div>
 
-          <div id="mw-pointer-prompt" class="mw-pointer-prompt">
-            クリックで視点ロック · 全画面で <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Ctrl+W</kbd> / <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> もゲームへ入力（全画面解除は <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> 長押し）
-          </div>
+          <div id="mw-pointer-prompt" class="mw-pointer-prompt"></div>
         </div>
 
         <aside id="mw-log-drawer" class="mw-log-drawer is-collapsed" aria-label="JVM and Renderer Debug Logs">
@@ -138,6 +131,8 @@ export function createGameShell(
 
   const bootOverlay = root.querySelector<HTMLElement>('#mw-boot-overlay')!;
   const bootOverlayText = root.querySelector<HTMLElement>('#mw-boot-overlay-text')!;
+  const bootOverlaySub = root.querySelector<HTMLElement>('#mw-boot-overlay-sub')!;
+  const dropCard = root.querySelector<HTMLElement>('#mw-drop-card')!;
   const pointerPrompt = root.querySelector<HTMLElement>('#mw-pointer-prompt')!;
 
   const hudScaleSelect = root.querySelector<HTMLSelectElement>('#mw-hud-scale-select')!;
@@ -148,8 +143,45 @@ export function createGameShell(
     fileManager.open();
   });
   const logsToggleBtn = root.querySelector<HTMLButtonElement>('#mw-logs-toggle-btn')!;
+  const logsLabel = root.querySelector<HTMLElement>('#mw-logs-label')!;
   const logsBadge = root.querySelector<HTMLElement>('#mw-logs-badge')!;
   const backBtn = root.querySelector<HTMLButtonElement>('#mw-back-launcher-btn')!;
+
+  let statusCustom = false;
+  let runningFirstFrame = false;
+
+  const applyLocale = (): void => {
+    const scaleLabel = L('描画スケール', 'Render Scale');
+    hudScaleSelect.title = scaleLabel;
+    hudScaleSelect.setAttribute('aria-label', scaleLabel);
+    filesBtn.textContent = L('ファイル', 'Files');
+    const fsActive = Boolean(document.fullscreenElement);
+    fullscreenBtn.textContent = fsActive
+      ? L('全画面解除', 'Exit Fullscreen')
+      : L('全画面', 'Fullscreen');
+    logsLabel.textContent = L('ログ', 'Logs');
+    backBtn.textContent = L('ランチャーに戻る', 'Back to Launcher');
+    if (runningFirstFrame) {
+      statusEl.textContent = L('実行中', 'Running');
+    } else if (!statusCustom) {
+      statusEl.textContent = L('初期化待機中...', 'Waiting to initialize...');
+      bootOverlayText.textContent = L('CheerpJ 5.0 JVM を起動しています...', 'Starting CheerpJ 5.0 JVM...');
+    }
+    bootOverlaySub.textContent = L(
+      '初回起動時は JAR の読み込みとシェーダー変換に数秒〜数十秒かかります',
+      'Initial startup takes several seconds for JAR loading and shader translation.',
+    );
+    dropCard.textContent = L(
+      'ファイルをドロップして Minecraft に渡す（リソースパック / データパック）',
+      'Drop files to pass into Minecraft (Resource Packs / Data Packs)',
+    );
+    pointerPrompt.innerHTML = L(
+      'クリックで視点ロック · 全画面で <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Ctrl+W</kbd> / <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> もゲームへ入力（全画面解除は <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> 長押し）',
+      'Click to lock pointer · In fullscreen, <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Ctrl+W</kbd> / <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> go to game (hold <kbd style="background:#171717;color:#EDEDED;border-color:#262626;">Esc</kbd> to exit fullscreen)',
+    );
+  };
+  applyLocale();
+  onLocaleChange(applyLocale);
 
   const logDrawer = root.querySelector<HTMLElement>('#mw-log-drawer')!;
   const logList = root.querySelector<HTMLElement>('#mw-log-list')!;
@@ -295,7 +327,9 @@ export function createGameShell(
 
   document.addEventListener('fullscreenchange', () => {
     const active = Boolean(document.fullscreenElement);
-    fullscreenBtn.textContent = active ? '全画面解除 / Exit Fullscreen' : '全画面';
+    fullscreenBtn.textContent = active
+      ? L('全画面解除', 'Exit Fullscreen')
+      : L('全画面', 'Fullscreen');
     const nav = navigator as Navigator & {
       keyboard?: { lock?: (keyCodes?: string[]) => Promise<void>; unlock?: () => void };
     };
@@ -338,6 +372,8 @@ export function createGameShell(
       canvas.height = h;
     },
     setStatus(state, detail) {
+      statusCustom = true;
+      runningFirstFrame = false;
       statusDot.className = `mw-status-dot is-${state}`;
       statusEl.textContent = detail;
       if (state === 'booting') {
@@ -370,9 +406,10 @@ export function createGameShell(
       pointerPrompt.classList.toggle('is-hidden', locked);
     },
     markFirstFrame() {
+      runningFirstFrame = true;
       bootOverlay.classList.add('is-hidden');
       statusDot.className = 'mw-status-dot is-running';
-      statusEl.textContent = '実行中 / Running';
+      statusEl.textContent = L('実行中', 'Running');
     },
     appendLog(entry) {
       if (!drawerOpen && (entry.level === 'warn' || entry.level === 'error')) {
