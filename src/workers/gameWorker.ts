@@ -311,7 +311,10 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       },
     });
 
+    flushAudioBatch();
     emitDiagnostics();
+    // Allow any asynchronous CheerpOS /files/ IndexedDB close/flush to settle before termination
+    await new Promise<void>((r) => globalThis.setTimeout(r, 60));
     postToMain({ type: 'exited', exitCode });
   } catch (err) {
     emitDiagnostics();

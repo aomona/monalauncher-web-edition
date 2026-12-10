@@ -1454,6 +1454,12 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       initialized = false;
       desiredRelativeMode = false;
       tryExitPointerLock();
+      if (host.inputBridge) {
+        host.inputBridge.setFullscreen(false);
+        host.inputBridge.setCursor?.('default');
+      } else if (typeof document !== 'undefined' && document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
       removeListeners();
       windows.clear();
       contexts.clear();

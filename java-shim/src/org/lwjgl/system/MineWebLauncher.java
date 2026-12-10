@@ -453,6 +453,21 @@ public final class MineWebLauncher {
             Class<?> mainCls = Class.forName(targetMain);
             Method m = mainCls.getMethod("main", String[].class);
             m.invoke(null, (Object) args);
+            // Minecraft 26.4 returns normally from Main.main() after exitWorldAndClose()
+            // and relies on non-daemon threads dying (or a 15s watchdog calling System.exit(-8)).
+            // Exit cleanly with code 0 immediately so browser launcher returns promptly.
+            System.out.println("[MineWebLauncher] Main returned normally; exiting JVM (code 0)");
+            Thread haltWatchdog = new Thread(() -> {
+                try {
+                    Thread.sleep(2000L);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+                Runtime.getRuntime().halt(0);
+            }, "MineWeb-ExitWatchdog");
+            haltWatchdog.setDaemon(true);
+            haltWatchdog.start();
+            System.exit(0);
         } catch (InvocationTargetException ite) {
             Throwable cause = ite.getTargetException();
             System.out.println("[MINEWEB_MAIN_CRASH]");

@@ -25,6 +25,7 @@ export interface GameShellController {
   setVfsBridge: (bridge: VfsBridge | null) => void;
   openFileManager: (path?: string) => void;
   setGamepadConnected: (connected: boolean, name?: string) => void;
+  resetForRelaunch: () => void;
 }
 
 const MAX_LOG_LINES = 1500;
@@ -116,7 +117,7 @@ export function createGameShell(
   `;
 
   const shellEl = root.querySelector<HTMLElement>('#mw-game-shell')!;
-  const canvas = root.querySelector<HTMLCanvasElement>('#mc-canvas')!;
+  let canvas = root.querySelector<HTMLCanvasElement>('#mc-canvas')!;
   const stageEl = root.querySelector<HTMLElement>('#mw-canvas-stage')!;
   const statusDot = root.querySelector<HTMLElement>('#mw-game-dot')!;
   const titleEl = root.querySelector<HTMLElement>('#mw-game-title')!;
@@ -474,6 +475,75 @@ export function createGameShell(
       if (connected && name) {
         gamepadChip.title = `Gamepad: ${name}`;
       }
+    },
+    resetForRelaunch() {
+      fileManager.close();
+      fileManager.setBridge(null);
+
+      if (typeof document !== 'undefined') {
+        if (document.pointerLockElement) {
+          try {
+            document.exitPointerLock();
+          } catch {
+            // Ignore pointer lock exit errors.
+          }
+        }
+        if (document.fullscreenElement && document.exitFullscreen) {
+          void document.exitFullscreen().catch(() => {});
+        }
+      }
+      const nav = navigator as Navigator & {
+        keyboard?: { unlock?: () => void };
+      };
+      nav.keyboard?.unlock?.();
+
+      if (canvasTransferred) {
+        const fresh = document.createElement('canvas');
+        fresh.id = 'mc-canvas';
+        fresh.width = 854;
+        fresh.height = 480;
+        fresh.tabIndex = 0;
+        canvas.replaceWith(fresh);
+        canvas = fresh;
+        canvasTransferred = false;
+      } else {
+        canvas.classList.remove('is-auto-viewport');
+        canvas.style.cursor = 'default';
+      }
+
+      statusCustom = false;
+      runningFirstFrame = false;
+      titleEl.textContent = 'MonaLauncher Web Edition · 26.4';
+      statusDot.className = 'mw-status-dot is-booting';
+      statusEl.textContent = L('準備中...', 'Starting...');
+      bootOverlay.classList.remove('is-hidden');
+      bootOverlayText.textContent = L('Minecraft を起動中...', 'Starting Minecraft...');
+      pointerPrompt.classList.remove('is-hidden');
+      fsToast.classList.add('is-hidden');
+      if (fsToastTimer !== null) {
+        window.clearTimeout(fsToastTimer);
+        fsToastTimer = null;
+      }
+      gamepadChip.classList.add('is-hidden');
+      errorBanner.textContent = '';
+      errorBanner.classList.add('is-hidden');
+
+      statFps.textContent = '0';
+      statDraws.textContent = '0';
+      statTris.textContent = '0';
+      statShaders.textContent = '0';
+      statTex.textContent = '0';
+      statGlErr.textContent = '0';
+      statGlErr.classList.remove('is-gl-err');
+
+      logEntries.length = 0;
+      pendingEntries = [];
+      logList.textContent = '';
+      warnErrorCount = 0;
+      drawerDirty = false;
+      logsBadge.textContent = '0';
+      logsBadge.classList.add('is-hidden');
+      setDrawerOpen(false);
     },
   };
 }

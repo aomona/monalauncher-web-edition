@@ -40,7 +40,7 @@ const WEBGPU_SHIM_JAR_URL = '/mineweb-webgpu-shim.jar';
 const WEBGPU_FABRIC_JAR_URL = '/mineweb-webgpu-fabric.jar';
 
 const MINEWEB_LOG4J2_XML = `<?xml version="1.0" encoding="UTF-8"?>
-<Configuration status="WARN">
+<Configuration status="WARN" shutdownHook="disable">
     <Appenders>
         <Console name="SysOut" target="SYSTEM_OUT">
             <PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level]: %msg{nolookups}%n%ex" />

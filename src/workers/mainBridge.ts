@@ -522,6 +522,21 @@ export function attachMainInputHost(
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       document.removeEventListener('visibilitychange', onVisibilityChange);
 
+      if (typeof document !== 'undefined' && document.pointerLockElement === canvas) {
+        try {
+          document.exitPointerLock();
+        } catch {
+          // Ignore teardown pointer lock errors.
+        }
+      }
+      canvas.style.cursor = 'default';
+      if (typeof window !== 'undefined' && typeof window.speechSynthesis !== 'undefined') {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore speech teardown errors.
+        }
+      }
       resizeObserver?.disconnect();
       resizeObserver = null;
       unsubscribeRenderScale();

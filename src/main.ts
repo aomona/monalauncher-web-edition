@@ -57,8 +57,10 @@ function bootstrapApp(): void {
 
   let activeDownloadAbort: AbortController | null = null;
   let jvmStarted = false;
+  let mainThreadJvmUsed = false;
   let allowUnload = false;
   let detachConsoleCapture: (() => void) | null = null;
+  let launcherRef: ReturnType<typeof createLauncherView> | null = null;
 
   window.addEventListener('beforeunload', (e) => {
     if (jvmStarted && !allowUnload) {
@@ -74,11 +76,13 @@ function bootstrapApp(): void {
 
   const gameShell = createGameShell(gameViewEl, {
     onBackToLauncher: () => {
-      if (jvmStarted) {
+      if (jvmStarted || mainThreadJvmUsed) {
         allowUnload = true;
         window.location.reload();
         return;
       }
+      gameShell.resetForRelaunch();
+      launcherRef?.resetProgress();
       showView('launcher');
     },
   });
@@ -187,7 +191,7 @@ function bootstrapApp(): void {
       jvmStarted = true;
       let firstFrameSeen = false;
 
-      const { exitCode } = await launchMinecraft263({
+      const { exitCode, executionMode } = await launchMinecraft263({
         bundle,
         loader: request.loader,
         graphicsBackend: request.graphicsBackend,
@@ -240,8 +244,40 @@ function bootstrapApp(): void {
         },
       });
 
-      gameShell.setStatus('exited', L(`終了コード: ${exitCode}`, `Exit code: ${exitCode}`));
+      jvmStarted = false;
+      if (executionMode === 'main') {
+        mainThreadJvmUsed = true;
+      }
+
+      if (exitCode === 0) {
+        if (mainThreadJvmUsed) {
+          allowUnload = true;
+          window.location.reload();
+          return;
+        }
+        gameShell.resetForRelaunch();
+        launcher.resetProgress();
+        showView('launcher');
+        void refreshCacheStats(launcher);
+      } else {
+        if (document.pointerLockElement) {
+          try {
+            document.exitPointerLock();
+          } catch {
+            // Ignore pointer lock exit errors.
+          }
+        }
+        if (document.fullscreenElement && document.exitFullscreen) {
+          void document.exitFullscreen().catch(() => {});
+        }
+        gameShell.setStatus(
+          'error',
+          L(`異常終了 (終了コード: ${exitCode})`, `Exited abnormally (exit code: ${exitCode})`),
+        );
+        gameShell.openDrawer(true);
+      }
     } catch (err) {
+      jvmStarted = false;
       if (isAbortError(err)) {
         launcher.resetProgress();
         launcher.setError(L('ダウンロードが中止されました。', 'Download was canceled.'));
@@ -282,6 +318,7 @@ function bootstrapApp(): void {
       activeDownloadAbort?.abort();
     },
   });
+  launcherRef = launcher;
 
   showView('launcher');
   void refreshCacheStats(launcher);

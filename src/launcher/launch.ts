@@ -56,7 +56,8 @@ export interface LaunchOptions {
   callbacks?: BootCallbacks;
 }
 
-let workerSessionStarted = false;
+let activeSessionRunning = false;
+let mainThreadJvmInitialized = false;
 
 function addTightTransfer(view: Uint8Array | null | undefined, seen: Set<ArrayBuffer>, list: Transferable[]): void {
   if (!view || view.byteLength === 0) return;
@@ -104,7 +105,7 @@ function collectLaunchTransferables(
  */
 export async function launchMinecraft263(
   options: LaunchOptions,
-): Promise<{ exitCode: number }> {
+): Promise<{ exitCode: number; executionMode: 'worker' | 'main' }> {
   if (!isEulaAccepted()) {
     throw new Error(
       L(
@@ -114,11 +115,11 @@ export async function launchMinecraft263(
     );
   }
 
-  if (workerSessionStarted) {
+  if (activeSessionRunning) {
     throw new Error(
       L(
-        'CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
-        'CheerpJ 5.0 JVM can only be initialized once per page session. Reload the page to launch again.',
+        'Minecraft はすでに起動中です。',
+        'Minecraft is already running.',
       ),
     );
   }
@@ -179,25 +180,39 @@ export async function launchMinecraft263(
   };
 
   if (!useWorker) {
-    workerSessionStarted = true;
+    if (mainThreadJvmInitialized) {
+      throw new Error(
+        L(
+          'Main Thread モードの CheerpJ 5.0 JVM はページセッションにつき 1 回のみ初期化できます。再起動するにはページをリロードしてください。',
+          'Main Thread CheerpJ 5.0 JVM can only be initialized once per page session. Reload the page to launch again.',
+        ),
+      );
+    }
+    activeSessionRunning = true;
+    mainThreadJvmInitialized = true;
     g.__mwExecutionMode = 'main';
-    const { runMinecraftRuntime } = await import('./boot');
-    return await runMinecraftRuntime({
-      bundle: options.bundle,
-      loader: options.loader,
-      graphicsBackend: options.graphicsBackend ?? getStoredGraphicsBackend(),
-      fabric: options.fabric,
-      mods: options.mods,
-      auth: options.auth,
-      network: options.network,
-      canvas,
-      launchWidth,
-      launchHeight,
-      callbacks,
-    });
+    try {
+      const { runMinecraftRuntime } = await import('./boot');
+      const res = await runMinecraftRuntime({
+        bundle: options.bundle,
+        loader: options.loader,
+        graphicsBackend: options.graphicsBackend ?? getStoredGraphicsBackend(),
+        fabric: options.fabric,
+        mods: options.mods,
+        auth: options.auth,
+        network: options.network,
+        canvas,
+        launchWidth,
+        launchHeight,
+        callbacks,
+      });
+      return { exitCode: res.exitCode, executionMode: 'main' };
+    } finally {
+      activeSessionRunning = false;
+    }
   }
 
-  workerSessionStarted = true;
+  activeSessionRunning = true;
   g.__mwExecutionMode = 'worker';
   callbacks?.onStage?.(
     'loading-runtime',
@@ -269,7 +284,7 @@ export async function launchMinecraft263(
   callbacks?.onVfsBridgeReady?.(workerVfsBridge);
 
   try {
-    return await new Promise<{ exitCode: number }>((resolve, reject) => {
+    const res = await new Promise<{ exitCode: number }>((resolve, reject) => {
       let settled = false;
 
       worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
@@ -431,9 +446,15 @@ export async function launchMinecraft263(
         transferables,
       );
     });
+    return { exitCode: res.exitCode, executionMode: 'worker' };
   } finally {
+    for (const [, p] of pendingWorkerVfs) {
+      p.reject(new Error('Game session ended'));
+    }
+    pendingWorkerVfs.clear();
     inputHost.dispose();
     audioHost.dispose();
     worker.terminate();
+    activeSessionRunning = false;
   }
 }
