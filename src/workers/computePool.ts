@@ -1,6 +1,5 @@
 import { decodeImageBytes, type DecodedImageResult } from '../natives/imageDecode';
 import {
-  evalPerlinSample,
   SAB_CTRL_STRIDE,
   SAB_OP_PERLIN_GRID,
   SAB_PERLIN_COORDS_FLOAT_OFFSET,
@@ -8,16 +7,26 @@ import {
   SAB_PERLIN_DATA_BYTES,
   SAB_PERLIN_MAX_SAMPLES,
   SAB_PERLIN_OUT_FLOAT_OFFSET,
+  SAB_STATE_BUSY,
+  SAB_STATE_ERROR,
+  SAB_STATE_IDLE,
+  SAB_STATE_SHUTDOWN,
 } from '../natives/perlin';
 import { unpackShaderIr } from '../natives/shader';
 import { translateIrToWgsl, type WgslTranslationResult } from '../natives/wgsl';
+import { createWasmKernelBackend, type ComputeBackendKind, type WasmKernelBackend } from '../wasm/kernels';
+import { dispatchSabVolumeSync, SAB_WAIT_TIMEOUT_MS } from '../wasm/sabDispatch';
 
 export interface ComputePoolStats {
   workerCount: number;
   sabReady: boolean;
+  sabWorkerCount: number;
+  sabReadyWorkers: number;
+  wasmBackend: ComputeBackendKind;
   imagesDecoded: number;
   shadersTranslated: number;
   sabSyncDispatches: number;
+  sabVolumeDispatches: number;
 }
 
 export interface ComputePool {
@@ -33,6 +42,45 @@ export interface ComputePool {
     count: number,
     out: Float32Array,
   ): void;
+  perlinAddToVolumeSync(
+    perms: ArrayLike<number>,
+    vals: Float32Array,
+    sX: number,
+    sY: number,
+    sZ: number,
+    mbX: number,
+    mbY: number,
+    mbZ: number,
+    stX: number,
+    stY: number,
+    stZ: number,
+    ox: number,
+    oy: number,
+    oz: number,
+    xzS: number,
+    yS: number,
+    amp: number,
+  ): boolean;
+  smearedPerlinAddToVolumeSync(
+    perms: ArrayLike<number>,
+    vals: Float32Array,
+    sX: number,
+    sY: number,
+    sZ: number,
+    mbX: number,
+    mbY: number,
+    mbZ: number,
+    stX: number,
+    stY: number,
+    stZ: number,
+    ox: number,
+    oy: number,
+    oz: number,
+    xzS: number,
+    yS: number,
+    amp: number,
+    fudgeYScale: number,
+  ): boolean;
   getStats(): ComputePoolStats;
   terminate(): void;
 }
@@ -43,7 +91,13 @@ interface PendingTask {
   reject: (err: Error) => void;
 }
 
-export function createComputePool(options?: { workerCount?: number; enableSab?: boolean }): ComputePool {
+const SAB_GRID_MIN_SAMPLES = 8192;
+
+export function createComputePool(options?: {
+  workerCount?: number;
+  sabWorkerCount?: number;
+  enableSab?: boolean;
+}): ComputePool {
   const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
   const requestedCount = options?.workerCount ?? Math.max(2, Math.min(4, hw - 2));
   const asyncWorkers: Worker[] = [];
@@ -57,11 +111,20 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
   let imagesDecoded = 0;
   let shadersTranslated = 0;
   let sabSyncDispatches = 0;
+  let sabVolumeDispatches = 0;
 
   let sabReady = false;
   let sabCtrl: Int32Array | null = null;
   let sabDataI32: Int32Array | null = null;
   let sabDataF32: Float32Array | null = null;
+  let sabDataF64: Float64Array | null = null;
+  const readyWorkerScratch = new Int32Array(8);
+
+  let inlineBackend: WasmKernelBackend = createWasmKernelBackend({
+    onAsyncUpgrade(upgraded) {
+      inlineBackend = upgraded;
+    },
+  });
 
   const canSpawnWorker = typeof Worker !== 'undefined';
 
@@ -102,27 +165,41 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
   }
 
   // Only enable synchronous Atomics.wait SAB compute workers inside a parent Worker (where Atomics.wait is permitted).
+  const defaultSabCount =
+    options?.sabWorkerCount !== undefined
+      ? Math.max(0, Math.min(4, options.sabWorkerCount))
+      : requestedCount === 0
+        ? 0
+        : Math.max(2, Math.min(4, hw - 2));
+
   const allowSab =
     (options?.enableSab ?? true) &&
+    defaultSabCount > 0 &&
     canSpawnWorker &&
     typeof SharedArrayBuffer !== 'undefined' &&
     typeof Atomics !== 'undefined' &&
     typeof Atomics.wait === 'function' &&
-    typeof document === 'undefined' &&
-    asyncWorkers.length > 0;
+    typeof document === 'undefined';
 
   if (allowSab) {
     try {
-      const sabCount = Math.min(2, requestedCount);
-      const ctrlSab = new SharedArrayBuffer(sabCount * SAB_CTRL_STRIDE * 4);
+      const ctrlSab = new SharedArrayBuffer(defaultSabCount * SAB_CTRL_STRIDE * 4);
       const dataSab = new SharedArrayBuffer(SAB_PERLIN_DATA_BYTES);
       sabCtrl = new Int32Array(ctrlSab);
       sabDataI32 = new Int32Array(dataSab);
       sabDataF32 = new Float32Array(dataSab);
+      sabDataF64 = new Float64Array(dataSab);
 
-      for (let i = 0; i < sabCount; i++) {
+      for (let i = 0; i < defaultSabCount; i++) {
         const sw = new Worker(new URL('./computeWorker.ts', import.meta.url), { type: 'module' });
-        sw.postMessage({ type: 'initSab', ctrlSab, dataSab, workerIndex: i });
+        const wIdx = i;
+        sw.onerror = () => {
+          if (sabCtrl) {
+            Atomics.store(sabCtrl, wIdx * SAB_CTRL_STRIDE, SAB_STATE_ERROR);
+            Atomics.notify(sabCtrl, wIdx * SAB_CTRL_STRIDE, 1);
+          }
+        };
+        sw.postMessage({ type: 'initSab', ctrlSab, dataSab, workerIndex: wIdx });
         sabWorkers.push(sw);
       }
       sabReady = sabWorkers.length > 0;
@@ -130,7 +207,21 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
       sabReady = false;
       for (const sw of sabWorkers) sw.terminate();
       sabWorkers.length = 0;
+      sabCtrl = null;
+      sabDataI32 = null;
+      sabDataF32 = null;
+      sabDataF64 = null;
     }
+  }
+
+  function countReadySabWorkers(): number {
+    if (!sabReady || !sabCtrl) return 0;
+    let ready = 0;
+    for (let i = 0; i < sabWorkers.length; i++) {
+      const st = Atomics.load(sabCtrl, i * SAB_CTRL_STRIDE);
+      if (st === SAB_STATE_IDLE || st === SAB_STATE_BUSY) ready++;
+    }
+    return ready;
   }
 
   function runOnWorker<T>(buildMsg: (id: number) => { payload: unknown; transfer?: Transferable[] }): Promise<T> {
@@ -239,58 +330,218 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
 
     evalPerlinGridSync(perms, coordsInt, coordsFloat, count, out): void {
       if (count <= 0) return;
-      if (sabReady && sabCtrl && sabDataI32 && sabDataF32 && count <= SAB_PERLIN_MAX_SAMPLES && count >= 64) {
-        for (let i = 0; i < 256; i++) {
-          sabDataI32[i] = perms[i] | 0;
-        }
-        sabDataI32.set(coordsInt.subarray(0, count * 3), SAB_PERLIN_COORDS_INT_OFFSET);
-        sabDataF32.set(coordsFloat.subarray(0, count * 4), SAB_PERLIN_COORDS_FLOAT_OFFSET);
-
-        const n = sabWorkers.length;
-        const step = Math.ceil(count / n);
-        for (let w = 0; w < n; w++) {
-          const start = w * step;
-          const end = Math.min(count, start + step);
-          const base = w * SAB_CTRL_STRIDE;
-          Atomics.store(sabCtrl, base + 1, SAB_OP_PERLIN_GRID);
-          Atomics.store(sabCtrl, base + 2, start);
-          Atomics.store(sabCtrl, base + 3, end);
-          Atomics.store(sabCtrl, base, 1);
-          Atomics.notify(sabCtrl, base, 1);
-        }
-        for (let w = 0; w < n; w++) {
-          const base = w * SAB_CTRL_STRIDE;
-          while (Atomics.load(sabCtrl, base) !== 2) {
-            Atomics.wait(sabCtrl, base, 1, 5);
+      if (
+        !terminated &&
+        sabReady &&
+        sabCtrl &&
+        sabDataI32 &&
+        sabDataF32 &&
+        count <= SAB_PERLIN_MAX_SAMPLES &&
+        count >= SAB_GRID_MIN_SAMPLES
+      ) {
+        let readyCount = 0;
+        for (let w = 0; w < sabWorkers.length; w++) {
+          if (Atomics.load(sabCtrl, w * SAB_CTRL_STRIDE) === SAB_STATE_IDLE) {
+            readyWorkerScratch[readyCount++] = w;
           }
-          Atomics.store(sabCtrl, base, 0);
         }
-        out.set(sabDataF32.subarray(SAB_PERLIN_OUT_FLOAT_OFFSET, SAB_PERLIN_OUT_FLOAT_OFFSET + count));
-        sabSyncDispatches++;
-        return;
+        if (readyCount > 0) {
+          for (let i = 0; i < 256; i++) {
+            sabDataI32[i] = perms[i] & 255;
+          }
+          // Caller computes slice 0 inline; ready SAB workers compute remaining slices in parallel
+          const totalParts = readyCount + 1;
+          const inlineEnd = Math.floor(count / totalParts);
+          const remoteCount = count - inlineEnd;
+
+          sabDataI32.set(
+            coordsInt.subarray(inlineEnd * 3, count * 3),
+            SAB_PERLIN_COORDS_INT_OFFSET + inlineEnd * 3,
+          );
+          sabDataF32.set(
+            coordsFloat.subarray(inlineEnd * 4, count * 4),
+            SAB_PERLIN_COORDS_FLOAT_OFFSET + inlineEnd * 4,
+          );
+
+          const step = Math.ceil(remoteCount / readyCount);
+          let dispatched = 0;
+          for (let k = 0; k < readyCount; k++) {
+            const start = inlineEnd + k * step;
+            const end = Math.min(count, start + step);
+            if (start >= end) break;
+            const wIdx = readyWorkerScratch[k];
+            const base = wIdx * SAB_CTRL_STRIDE;
+            Atomics.store(sabCtrl, base + 1, SAB_OP_PERLIN_GRID);
+            Atomics.store(sabCtrl, base + 2, start);
+            Atomics.store(sabCtrl, base + 3, end);
+            Atomics.store(sabCtrl, base, SAB_STATE_BUSY);
+            Atomics.notify(sabCtrl, base, 1);
+            dispatched++;
+          }
+
+          // Compute slice 0 inline on Wasm SIMD128 while SAB workers run
+          if (inlineEnd > 0) {
+            inlineBackend.perlinEvalGrid(perms, coordsInt, coordsFloat, inlineEnd, out, 0, 0);
+          }
+
+          let anyFailed = false;
+          for (let k = 0; k < dispatched; k++) {
+            const wIdx = readyWorkerScratch[k];
+            const base = wIdx * SAB_CTRL_STRIDE;
+            let st = Atomics.load(sabCtrl, base);
+            if (st === SAB_STATE_BUSY) {
+              const deadline = Date.now() + SAB_WAIT_TIMEOUT_MS;
+              while (st === SAB_STATE_BUSY) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) break;
+                Atomics.wait(sabCtrl, base, SAB_STATE_BUSY, Math.min(10, remaining));
+                st = Atomics.load(sabCtrl, base);
+              }
+            }
+            if (st !== SAB_STATE_IDLE) {
+              anyFailed = true;
+              Atomics.store(sabCtrl, base, SAB_STATE_ERROR);
+              const fStart = Atomics.load(sabCtrl, base + 2);
+              const fEnd = Atomics.load(sabCtrl, base + 3);
+              inlineBackend.perlinEvalGrid(perms, coordsInt, coordsFloat, fEnd - fStart, out, fStart, fStart);
+            }
+          }
+
+          if (!anyFailed) {
+            out.set(
+              sabDataF32.subarray(SAB_PERLIN_OUT_FLOAT_OFFSET + inlineEnd, SAB_PERLIN_OUT_FLOAT_OFFSET + count),
+              inlineEnd,
+            );
+          } else {
+            for (let k = 0; k < dispatched; k++) {
+              const wIdx = readyWorkerScratch[k];
+              const base = wIdx * SAB_CTRL_STRIDE;
+              if (Atomics.load(sabCtrl, base) === SAB_STATE_IDLE) {
+                const okStart = Atomics.load(sabCtrl, base + 2);
+                const okEnd = Atomics.load(sabCtrl, base + 3);
+                out.set(
+                  sabDataF32.subarray(SAB_PERLIN_OUT_FLOAT_OFFSET + okStart, SAB_PERLIN_OUT_FLOAT_OFFSET + okEnd),
+                  okStart,
+                );
+              }
+            }
+          }
+          sabSyncDispatches++;
+          return;
+        }
       }
 
-      for (let i = 0; i < count; i++) {
-        out[i] = evalPerlinSample(
-          perms,
-          coordsInt[i * 3],
-          coordsInt[i * 3 + 1],
-          coordsInt[i * 3 + 2],
-          coordsFloat[i * 4],
-          coordsFloat[i * 4 + 1],
-          coordsFloat[i * 4 + 2],
-          coordsFloat[i * 4 + 3],
-        );
+      inlineBackend.perlinEvalGrid(perms, coordsInt, coordsFloat, count, out, 0, 0);
+    },
+
+    perlinAddToVolumeSync(perms, vals, sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, ox, oy, oz, xzS, yS, amp): boolean {
+      if (terminated || !sabReady || !sabCtrl || !sabDataI32 || !sabDataF32 || !sabDataF64) {
+        return false;
       }
+      const ok = dispatchSabVolumeSync(
+        sabCtrl,
+        sabDataI32,
+        sabDataF32,
+        sabDataF64,
+        sabWorkers.length,
+        inlineBackend,
+        false,
+        perms,
+        vals,
+        sX,
+        sY,
+        sZ,
+        mbX,
+        mbY,
+        mbZ,
+        stX,
+        stY,
+        stZ,
+        ox,
+        oy,
+        oz,
+        xzS,
+        yS,
+        amp,
+        0,
+        readyWorkerScratch,
+      );
+      if (ok) {
+        sabSyncDispatches++;
+        sabVolumeDispatches++;
+      }
+      return ok;
+    },
+
+    smearedPerlinAddToVolumeSync(
+      perms,
+      vals,
+      sX,
+      sY,
+      sZ,
+      mbX,
+      mbY,
+      mbZ,
+      stX,
+      stY,
+      stZ,
+      ox,
+      oy,
+      oz,
+      xzS,
+      yS,
+      amp,
+      fudgeYScale,
+    ): boolean {
+      if (terminated || !sabReady || !sabCtrl || !sabDataI32 || !sabDataF32 || !sabDataF64) {
+        return false;
+      }
+      const ok = dispatchSabVolumeSync(
+        sabCtrl,
+        sabDataI32,
+        sabDataF32,
+        sabDataF64,
+        sabWorkers.length,
+        inlineBackend,
+        true,
+        perms,
+        vals,
+        sX,
+        sY,
+        sZ,
+        mbX,
+        mbY,
+        mbZ,
+        stX,
+        stY,
+        stZ,
+        ox,
+        oy,
+        oz,
+        xzS,
+        yS,
+        amp,
+        fudgeYScale,
+        readyWorkerScratch,
+      );
+      if (ok) {
+        sabSyncDispatches++;
+        sabVolumeDispatches++;
+      }
+      return ok;
     },
 
     getStats(): ComputePoolStats {
       return {
         workerCount: asyncWorkers.length + sabWorkers.length,
-        sabReady,
+        sabReady: sabReady && countReadySabWorkers() > 0,
+        sabWorkerCount: sabWorkers.length,
+        sabReadyWorkers: countReadySabWorkers(),
+        wasmBackend: inlineBackend.kind,
         imagesDecoded,
         shadersTranslated,
         sabSyncDispatches,
+        sabVolumeDispatches,
       };
     },
 
@@ -306,7 +557,7 @@ export function createComputePool(options?: { workerCount?: number; enableSab?: 
       asyncWorkers.length = 0;
       if (sabCtrl) {
         for (let i = 0; i < sabWorkers.length; i++) {
-          Atomics.store(sabCtrl, i * SAB_CTRL_STRIDE, -1);
+          Atomics.store(sabCtrl, i * SAB_CTRL_STRIDE, SAB_STATE_SHUTDOWN);
           Atomics.notify(sabCtrl, i * SAB_CTRL_STRIDE, 1);
         }
       }
