@@ -75,9 +75,30 @@ import {
 import {
   getStoredThemePreference,
   parseThemePreference,
+  resolveTheme,
   setStoredThemePreference,
   type ThemePreference,
 } from './theme';
+import {
+  brandMarkSvg,
+  buildPixelAvatarDataUri,
+  icoBookOpen,
+  icoBox,
+  icoCheck,
+  icoCopy,
+  icoCpu,
+  icoGlobe,
+  icoLogOut,
+  icoMoon,
+  icoPlay,
+  icoServer,
+  icoSettings,
+  icoSliders,
+  icoSparkles,
+  icoSun,
+  icoX,
+} from './icons';
+import { showToast } from './toast';
 import {
   createOnboardingWidget,
   getSavedOnboardingStep,
@@ -407,6 +428,11 @@ export function createLauncherView(
       </a>`;
     };
 
+    const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+    const settingsShortcutLabel = isMac ? '⌘,' : 'Ctrl+,';
+    const renderThemeIconHtml = (): string =>
+      resolveTheme(themePref) === 'dark' ? icoSun(15) : icoMoon(15);
+
     root.innerHTML = `
       <div id="ml-entry-view" class="ml-entry-wrap">
         <div id="ml-onboarding-inline" class="ml-onboarding-shell is-hidden"></div>
@@ -414,16 +440,31 @@ export function createLauncherView(
         <div id="ml-entry-classic" class="ml-entry-panel">
           <header class="ml-entry-header">
             <div class="ml-brand-title-row" style="justify-content:space-between;">
-              <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
-              <button
-                id="ml-entry-lang-btn"
-                type="button"
-                class="ml-btn ml-btn-subtle ml-btn-sm"
-                title="Switch language / 言語を切り替え"
-                aria-label="Switch language"
-              >
-                ${langToggleLabel}
-              </button>
+              <div class="ml-brand-title-row">
+                ${brandMarkSvg(22)}
+                <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
+              </div>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button
+                  id="ml-entry-theme-btn"
+                  type="button"
+                  class="ml-btn ml-btn-subtle ml-btn-icon"
+                  title="${L('テーマを切り替え', 'Toggle theme')}"
+                  aria-label="${L('テーマを切り替え', 'Toggle theme')}"
+                >
+                  ${renderThemeIconHtml()}
+                </button>
+                <button
+                  id="ml-entry-lang-btn"
+                  type="button"
+                  class="ml-btn ml-btn-subtle ml-btn-sm"
+                  title="Switch language / 言語を切り替え"
+                  aria-label="Switch language"
+                >
+                  ${icoGlobe(14)}
+                  <span>${langToggleLabel}</span>
+                </button>
+              </div>
             </div>
             <p class="ml-muted" style="margin:0;">
               ${L(
@@ -476,7 +517,11 @@ export function createLauncherView(
                 <div id="ml-entry-user-code" class="ml-device-code"></div>
               </div>
               <button id="ml-entry-copy-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-                ${L('コードをコピー', 'Copy Code')}
+                <span class="ml-ico-swap" id="ml-entry-copy-swap">
+                  ${icoCopy(14).replace('class="ml-ico"', 'class="ml-ico ml-ico-default"')}
+                  ${icoCheck(14).replace('class="ml-ico"', 'class="ml-ico ml-ico-alt"')}
+                </span>
+                <span id="ml-entry-copy-label">${L('コードをコピー', 'Copy Code')}</span>
               </button>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -515,116 +560,181 @@ export function createLauncherView(
       </div>
 
       <div id="ml-main-view" class="ml-main-shell is-hidden">
-        <header class="ml-topbar">
-          <div class="ml-brand-block">
-            <div class="ml-brand-title-row">
-              <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
-              <span class="ml-badge ml-mono">26.4</span>
-              <span id="ml-main-ext-badge" class="ml-badge ml-badge-warning ml-mono is-hidden">${L('拡張機能未導入', 'Ext Missing')}</span>
+        <div class="ml-main-card">
+          <header class="ml-topbar">
+            <div class="ml-brand-block">
+              <div class="ml-brand-title-row">
+                ${brandMarkSvg(22)}
+                <h1 class="ml-page-title">MonaLauncher Web Edition</h1>
+                <span class="ml-badge ml-mono ml-tabular">26.4</span>
+                <span id="ml-main-ext-badge" class="ml-badge ml-badge-warning ml-mono is-hidden">${L('拡張機能未導入', 'Ext Missing')}</span>
+              </div>
             </div>
-          </div>
-          <div class="ml-account-bar">
-            <button
-              id="ml-main-lang-btn"
-              type="button"
-              class="ml-btn ml-btn-subtle ml-btn-sm"
-              title="Switch language / 言語を切り替え"
-              aria-label="Switch language"
-            >
-              ${langToggleLabel}
-            </button>
-            <button id="ml-guide-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
-              ${L('ガイド', 'Guide')}
-            </button>
-            <span id="ml-account-badge" class="ml-badge"></span>
-            <button id="ml-switch-account-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
-              ${L('切替', 'Switch')}
-            </button>
-          </div>
-        </header>
+            <div class="ml-account-bar">
+              <button
+                id="ml-main-theme-btn"
+                type="button"
+                class="ml-btn ml-btn-subtle ml-btn-icon"
+                title="${L('テーマを切り替え', 'Toggle theme')}"
+                aria-label="${L('テーマを切り替え', 'Toggle theme')}"
+              >
+                ${renderThemeIconHtml()}
+              </button>
+              <button
+                id="ml-main-lang-btn"
+                type="button"
+                class="ml-btn ml-btn-subtle ml-btn-sm"
+                title="Switch language / 言語を切り替え"
+                aria-label="Switch language"
+              >
+                ${icoGlobe(14)}
+                <span>${langToggleLabel}</span>
+              </button>
+              <button
+                id="ml-guide-btn"
+                type="button"
+                class="ml-btn ml-btn-subtle ml-btn-sm"
+                title="${L('使い方ガイド', 'Usage Guide')}"
+              >
+                ${icoBookOpen(14)}
+                <span>${L('ガイド', 'Guide')}</span>
+              </button>
+              <span id="ml-account-pill" class="ml-account-pill">
+                <img id="ml-account-avatar" class="ml-account-avatar" width="22" height="22" alt="" />
+                <span id="ml-account-badge"></span>
+                <span class="ml-account-dot" aria-hidden="true"></span>
+              </span>
+              <button
+                id="ml-switch-account-btn"
+                type="button"
+                class="ml-btn ml-btn-subtle ml-btn-sm"
+              >
+                ${icoLogOut(14)}
+                <span id="ml-switch-account-label">${L('切替', 'Switch')}</span>
+              </button>
+            </div>
+          </header>
 
-        <section id="ml-main-ext-gate" class="ml-ext-gate is-hidden" aria-label="Browser Extension Required">
-          <div class="ml-ext-gate-head">
-            <h2 class="ml-ext-gate-title">${L('拡張機能（MonaLauncher Web Helper）が必要です', 'Extension Required (MonaLauncher Web Helper)')}</h2>
-            <span class="ml-badge ml-badge-warning">${L('必須', 'Required')}</span>
-          </div>
-          <div class="ml-ext-gate-actions">
-            ${renderPrimaryExtCtaHtml('')}
-            <button id="ml-main-ext-recheck-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
-              ${L('再確認', 'Recheck')}
-            </button>
-            <button id="ml-main-ext-gate-guide-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
-              ${L('導入手順', 'Setup Guide')}
-            </button>
-          </div>
-        </section>
+          <section id="ml-main-ext-gate" class="ml-ext-gate is-hidden" aria-label="Browser Extension Required">
+            <div class="ml-ext-gate-head">
+              <h2 class="ml-ext-gate-title">${L('拡張機能（MonaLauncher Web Helper）が必要です', 'Extension Required (MonaLauncher Web Helper)')}</h2>
+              <span class="ml-badge ml-badge-warning">${L('必須', 'Required')}</span>
+            </div>
+            <div class="ml-ext-gate-actions">
+              ${renderPrimaryExtCtaHtml('')}
+              <button id="ml-main-ext-recheck-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
+                ${L('再確認', 'Recheck')}
+              </button>
+              <button id="ml-main-ext-gate-guide-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm">
+                ${L('導入手順', 'Setup Guide')}
+              </button>
+            </div>
+          </section>
 
-        <section class="ml-section" aria-labelledby="ml-edition-heading">
-          <h2 id="ml-edition-heading" class="ml-section-title">${L('起動構成', 'Launch Profile')}</h2>
-          <div class="ml-row-list" role="radiogroup" aria-labelledby="ml-edition-heading">
-            <label class="ml-edition-row" data-edition-row="fabric">
-              <input type="radio" name="ml-edition" value="fabric" />
-              <div class="ml-edition-body">
-                <div class="ml-edition-title-line">
-                  <span>Fabric</span>
-                  <span class="ml-badge ml-badge-success">${L('推奨', 'Recommended')}</span>
+          <section class="ml-section" aria-labelledby="ml-edition-heading">
+            <h2 id="ml-edition-heading" class="ml-section-title">${L('起動構成', 'Launch Profile')}</h2>
+            <div class="ml-row-list" role="radiogroup" aria-labelledby="ml-edition-heading">
+              <label class="ml-edition-row" data-edition-row="fabric">
+                <input type="radio" name="ml-edition" value="fabric" />
+                <span class="ml-radio-dot" aria-hidden="true"></span>
+                <div class="ml-edition-body">
+                  <div class="ml-edition-title-line">
+                    ${icoSparkles(14)}
+                    <span>Fabric</span>
+                    <span class="ml-badge ml-badge-success">${L('推奨', 'Recommended')}</span>
+                  </div>
+                  <div class="ml-muted">
+                    ${L('Fabric 0.20.1 · 軽量化 Mod 自動適用', 'Fabric 0.20.1 · Auto optimization mods')}
+                  </div>
                 </div>
-                <div class="ml-muted">
-                  ${L('Fabric 0.20.1 · 軽量化 Mod 自動適用', 'Fabric 0.20.1 · Auto optimization mods')}
-                </div>
-              </div>
-            </label>
+              </label>
 
-            <label class="ml-edition-row" data-edition-row="vanilla">
-              <input type="radio" name="ml-edition" value="vanilla" />
-              <div class="ml-edition-body">
-                <div class="ml-edition-title-line">
-                  <span>Vanilla</span>
+              <label class="ml-edition-row" data-edition-row="vanilla">
+                <input type="radio" name="ml-edition" value="vanilla" />
+                <span class="ml-radio-dot" aria-hidden="true"></span>
+                <div class="ml-edition-body">
+                  <div class="ml-edition-title-line">
+                    ${icoBox(14)}
+                    <span>Vanilla</span>
+                  </div>
+                  <div class="ml-muted">
+                    ${L('公式バニラ（Mod なし）', 'Official Vanilla (No mods)')}
+                  </div>
                 </div>
-                <div class="ml-muted">
-                  ${L('公式バニラ（Mod なし）', 'Official Vanilla (No mods)')}
-                </div>
-              </div>
-            </label>
+              </label>
+            </div>
+          </section>
+
+          <div class="ml-quick-strip">
+            <div class="ml-quick-chips">
+              <button id="ml-chip-graphics" type="button" class="ml-quick-chip" title="${L('パフォーマンス設定を開く', 'Open Performance settings')}">
+                ${icoCpu(13)}
+                <span id="ml-chip-graphics-text">WebGPU</span>
+              </button>
+              <button id="ml-chip-res" type="button" class="ml-quick-chip" title="${L('画面解像度を変更', 'Change resolution')}">
+                ${icoSliders(13)}
+                <span id="ml-chip-res-text">Auto Viewport</span>
+              </button>
+              <button id="ml-chip-server" type="button" class="ml-quick-chip" title="${L('マルチプレイ設定を開く', 'Open Multiplayer settings')}">
+                ${icoServer(13)}
+                <span id="ml-chip-server-text"></span>
+              </button>
+            </div>
+            <span id="ml-cache-pill" class="ml-caption ml-mono ml-tabular"></span>
           </div>
-        </section>
 
-        <div id="ml-mp-demo-line" class="ml-notice ml-notice-warning is-hidden">
-          ${L(
-            'デモモードではマルチプレイを利用できません（Microsoft ログインが必要です）。',
-            'Multiplayer is unavailable in Demo mode (Microsoft sign-in required).',
-          )}
-        </div>
-
-        <div class="ml-play-bar">
-          <div class="ml-play-buttons">
-            <button id="ml-play-btn" type="button" class="ml-btn ml-btn-primary" style="min-height:40px;padding:8px 20px;">
-              ${L('プレイ', 'Play')}
-            </button>
-            <button id="ml-settings-btn" type="button" class="ml-btn ml-btn-secondary" style="min-height:40px;">
-              ${L('設定', 'Settings')}
-            </button>
+          <div id="ml-mp-demo-line" class="ml-notice ml-notice-warning is-hidden">
+            ${L(
+              'デモモードではマルチプレイを利用できません（Microsoft ログインが必要です）。',
+              'Multiplayer is unavailable in Demo mode (Microsoft sign-in required).',
+            )}
           </div>
-          <span id="ml-cache-pill" class="ml-caption ml-mono"></span>
-        </div>
 
-        <section id="ml-progress-section" class="ml-progress-section is-hidden" aria-label="Download Progress">
-          <div class="ml-progress-meta">
-            <span id="ml-progress-file" class="ml-muted ml-mono">${L('待機中...', 'Idle...')}</span>
-            <div style="display:flex;align-items:center;gap:10px;">
-              <span id="ml-progress-numbers" class="ml-caption ml-mono ml-tabular">0%</span>
-              <button id="ml-abort-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm is-hidden">
-                ${L('中止', 'Cancel')}
+          <div class="ml-play-bar">
+            <div class="ml-play-buttons">
+              <button id="ml-play-btn" type="button" class="ml-btn ml-btn-primary ml-play-cta">
+                <span id="ml-play-btn-icon">${icoPlay(15)}</span>
+                <span id="ml-play-btn-label">${L('プレイ', 'Play')}</span>
+              </button>
+              <button id="ml-settings-btn" type="button" class="ml-btn ml-btn-secondary" style="min-height:42px;">
+                ${icoSettings(15)}
+                <span>${L('設定', 'Settings')}</span>
+                <span class="ml-kbd-hint">${settingsShortcutLabel}</span>
               </button>
             </div>
           </div>
 
-          <div class="ml-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="ml-progress-fill" class="ml-progress-fill" style="width:0%"></div>
-          </div>
+          <section id="ml-progress-section" class="ml-progress-section is-hidden" aria-label="Download Progress">
+            <div class="ml-progress-meta">
+              <span id="ml-progress-file" class="ml-muted ml-mono">${L('待機中...', 'Idle...')}</span>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span id="ml-progress-numbers" class="ml-caption ml-mono ml-tabular">0%</span>
+                <button id="ml-abort-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm is-hidden">
+                  ${L('中止', 'Cancel')}
+                </button>
+              </div>
+            </div>
 
-          <div id="ml-launcher-error" class="ml-notice ml-notice-error is-hidden"></div>
-        </section>
+            <div class="ml-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="ml-progress-fill" class="ml-progress-fill" style="width:0%"></div>
+            </div>
+
+            <div id="ml-launcher-error" class="ml-notice ml-notice-error is-hidden"></div>
+          </section>
+        </div>
+
+        <footer class="ml-main-footer">
+          <span class="ml-caption">
+            ${L(
+              '非公式ランチャー（Mojang AB / Microsoft 非提携）',
+              'Unofficial launcher (not affiliated with Mojang AB or Microsoft)',
+            )}
+          </span>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;">
+            <button id="ml-main-eula-btn" type="button" class="ml-link-btn ml-caption">EULA</button>
+            <a href="/privacy.html" target="_blank" rel="noopener noreferrer" class="ml-link-btn ml-caption">${L('プライバシー', 'Privacy')}</a>
+          </div>
+        </footer>
       </div>
 
       <!-- Settings Dialog -->
@@ -633,7 +743,7 @@ export function createLauncherView(
           <header class="ml-dialog-header">
             <h2 id="ml-settings-title" class="ml-dialog-title">${L('設定', 'Settings')}</h2>
             <button id="ml-settings-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('閉じる', 'Close')}">
-              &#10005;
+              ${icoX(16)}
             </button>
           </header>
 
@@ -847,7 +957,7 @@ export function createLauncherView(
           <header class="ml-dialog-header">
             <h2 id="ml-eula-dialog-title" class="ml-dialog-title">Minecraft EULA</h2>
             <button id="ml-eula-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('閉じる', 'Close')}">
-              &#10005;
+              ${icoX(16)}
             </button>
           </header>
 
@@ -884,7 +994,7 @@ export function createLauncherView(
           <header class="ml-dialog-header">
             <h2 id="ml-guide-dialog-title" class="ml-dialog-title">${L('ガイド', 'Guide')}</h2>
             <button id="ml-guide-close-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-icon" aria-label="${L('閉じる', 'Close')}">
-              &#10005;
+              ${icoX(16)}
             </button>
           </header>
           <div id="ml-guide-modal-host" class="ml-dialog-body"></div>
@@ -896,6 +1006,7 @@ export function createLauncherView(
     const entryView = root.querySelector<HTMLElement>('#ml-entry-view')!;
     const inlineOnboardingHost = root.querySelector<HTMLElement>('#ml-onboarding-inline')!;
     const entryClassicPanel = root.querySelector<HTMLElement>('#ml-entry-classic')!;
+    const entryThemeBtn = root.querySelector<HTMLButtonElement>('#ml-entry-theme-btn')!;
     const entryLangBtn = root.querySelector<HTMLButtonElement>('#ml-entry-lang-btn')!;
     const extGateEl = root.querySelector<HTMLElement>('#ml-ext-gate')!;
     const extRecheckBtn = root.querySelector<HTMLButtonElement>('#ml-ext-recheck-btn')!;
@@ -907,6 +1018,8 @@ export function createLauncherView(
     const entryDeviceBox = root.querySelector<HTMLElement>('#ml-entry-device-box')!;
     const entryUserCodeEl = root.querySelector<HTMLElement>('#ml-entry-user-code')!;
     const entryCopyBtn = root.querySelector<HTMLButtonElement>('#ml-entry-copy-btn')!;
+    const entryCopySwap = root.querySelector<HTMLElement>('#ml-entry-copy-swap')!;
+    const entryCopyLabel = root.querySelector<HTMLElement>('#ml-entry-copy-label')!;
     const entryVerifyLink = root.querySelector<HTMLAnchorElement>('#ml-entry-verify-link')!;
     const entryCancelBtn = root.querySelector<HTMLButtonElement>('#ml-entry-cancel-btn')!;
     const entryStatusEl = root.querySelector<HTMLElement>('#ml-entry-status')!;
@@ -916,18 +1029,31 @@ export function createLauncherView(
 
     // Stage 2 elements
     const mainView = root.querySelector<HTMLElement>('#ml-main-view')!;
+    const mainThemeBtn = root.querySelector<HTMLButtonElement>('#ml-main-theme-btn')!;
     const mainLangBtn = root.querySelector<HTMLButtonElement>('#ml-main-lang-btn')!;
     const mainExtBadge = root.querySelector<HTMLElement>('#ml-main-ext-badge')!;
     const mainExtGateEl = root.querySelector<HTMLElement>('#ml-main-ext-gate')!;
     const mainExtRecheckBtn = root.querySelector<HTMLButtonElement>('#ml-main-ext-recheck-btn')!;
     const mainExtGateGuideBtn = root.querySelector<HTMLButtonElement>('#ml-main-ext-gate-guide-btn')!;
     const mainGuideBtn = root.querySelector<HTMLButtonElement>('#ml-guide-btn')!;
+    const mainEulaBtn = root.querySelector<HTMLButtonElement>('#ml-main-eula-btn')!;
+    const accountPillEl = root.querySelector<HTMLElement>('#ml-account-pill')!;
+    const accountAvatarEl = root.querySelector<HTMLImageElement>('#ml-account-avatar')!;
     const accountBadgeEl = root.querySelector<HTMLElement>('#ml-account-badge')!;
     const switchAccountBtn = root.querySelector<HTMLButtonElement>('#ml-switch-account-btn')!;
+    const switchAccountLabel = root.querySelector<HTMLElement>('#ml-switch-account-label')!;
     const editionRows = root.querySelectorAll<HTMLElement>('[data-edition-row]');
     const editionRadios = root.querySelectorAll<HTMLInputElement>('input[name="ml-edition"]');
+    const chipGraphicsBtn = root.querySelector<HTMLButtonElement>('#ml-chip-graphics')!;
+    const chipGraphicsText = root.querySelector<HTMLElement>('#ml-chip-graphics-text')!;
+    const chipResBtn = root.querySelector<HTMLButtonElement>('#ml-chip-res')!;
+    const chipResText = root.querySelector<HTMLElement>('#ml-chip-res-text')!;
+    const chipServerBtn = root.querySelector<HTMLButtonElement>('#ml-chip-server')!;
+    const chipServerText = root.querySelector<HTMLElement>('#ml-chip-server-text')!;
     const mpDemoLine = root.querySelector<HTMLElement>('#ml-mp-demo-line')!;
     const playBtn = root.querySelector<HTMLButtonElement>('#ml-play-btn')!;
+    const playBtnIcon = root.querySelector<HTMLElement>('#ml-play-btn-icon')!;
+    const playBtnLabel = root.querySelector<HTMLElement>('#ml-play-btn-label')!;
     const settingsBtn = root.querySelector<HTMLButtonElement>('#ml-settings-btn')!;
     const cachePillEl = root.querySelector<HTMLElement>('#ml-cache-pill')!;
 
@@ -1074,20 +1200,74 @@ export function createLauncherView(
         entryErrorEl.classList.add('is-hidden');
       }
 
-      // Stage 2 account badge
+      // Stage 2 account badge + pixel avatar
+      let avatarKey = '';
       if (authMode === 'microsoft' && msProfile) {
         accountBadgeEl.textContent = msProfile.username;
-        accountBadgeEl.className = 'ml-badge ml-badge-success';
-        switchAccountBtn.textContent = L('サインアウト', 'Sign Out');
+        accountPillEl.className = 'ml-account-pill is-ms';
+        switchAccountLabel.textContent = L('サインアウト', 'Sign Out');
+        avatarKey = `ms:${msProfile.uuid}`;
+        if (accountAvatarEl.dataset.avatarKey !== avatarKey) {
+          accountAvatarEl.dataset.avatarKey = avatarKey;
+          const fallbackUri = buildPixelAvatarDataUri(msProfile.username);
+          accountAvatarEl.onerror = () => {
+            accountAvatarEl.onerror = null;
+            accountAvatarEl.src = fallbackUri;
+          };
+          accountAvatarEl.src = `https://mc-heads.net/avatar/${encodeURIComponent(msProfile.uuid)}/28`;
+        }
       } else if (authMode === 'offline') {
         accountBadgeEl.textContent = offlineUsername;
-        accountBadgeEl.className = 'ml-badge';
-        switchAccountBtn.textContent = L('切替', 'Switch');
+        accountPillEl.className = 'ml-account-pill';
+        switchAccountLabel.textContent = L('切替', 'Switch');
+        avatarKey = `off:${offlineUsername}`;
+        if (accountAvatarEl.dataset.avatarKey !== avatarKey) {
+          accountAvatarEl.dataset.avatarKey = avatarKey;
+          accountAvatarEl.onerror = null;
+          accountAvatarEl.src = buildPixelAvatarDataUri(offlineUsername);
+        }
       } else {
         accountBadgeEl.textContent = L('デモ', 'Demo');
-        accountBadgeEl.className = 'ml-badge';
-        switchAccountBtn.textContent = L('ログイン', 'Sign In');
+        accountPillEl.className = 'ml-account-pill';
+        switchAccountLabel.textContent = L('ログイン', 'Sign In');
+        avatarKey = 'demo';
+        if (accountAvatarEl.dataset.avatarKey !== avatarKey) {
+          accountAvatarEl.dataset.avatarKey = avatarKey;
+          accountAvatarEl.onerror = null;
+          accountAvatarEl.src = buildPixelAvatarDataUri('DemoPlayer');
+        }
       }
+
+      // Quick config summary chips
+      const gfxLabel =
+        graphicsBackend === 'webgl2'
+          ? 'WebGL2'
+          : isWebGpuSupported()
+            ? 'WebGPU'
+            : 'WebGL2';
+      const scaleVal = getStoredRenderScale();
+      chipGraphicsText.textContent =
+        scaleVal === 'auto' ? gfxLabel : `${gfxLabel} · ${scaleVal}x`;
+      chipResText.textContent =
+        resolution === 'auto'
+          ? 'Auto Viewport'
+          : resolution === '1280x720'
+            ? '1280×720'
+            : '854×480';
+      const trimmedSrv = network.serverAddress.trim();
+      if (trimmedSrv) {
+        chipServerText.textContent = trimmedSrv.length > 24 ? `${trimmedSrv.slice(0, 22)}…` : trimmedSrv;
+        chipServerBtn.classList.add('is-highlight');
+      } else {
+        chipServerText.textContent =
+          network.proxyMode === 'custom'
+            ? L('カスタムプロキシ', 'Custom Proxy')
+            : L('サーバー未指定', 'No Direct Server');
+        chipServerBtn.classList.remove('is-highlight');
+      }
+      chipGraphicsBtn.disabled = isBusy;
+      chipResBtn.disabled = isBusy;
+      chipServerBtn.disabled = isBusy;
 
       switchAccountBtn.disabled = isBusy;
 
@@ -1102,8 +1282,11 @@ export function createLauncherView(
 
       // Buttons & settings inputs
       playBtn.disabled = !extStatus.installed || isBusy;
-      playBtn.textContent = isBusy
-        ? L('起動中...', 'Launching...')
+      playBtnIcon.innerHTML = isBusy
+        ? '<span class="ml-btn-spinner" aria-hidden="true"></span>'
+        : icoPlay(15);
+      playBtnLabel.textContent = isBusy
+        ? L('準備中...', 'Preparing...')
         : L('プレイ', 'Play');
       settingsBtn.disabled = isBusy;
       abortBtn.classList.toggle('is-hidden', !isBusy);
@@ -1295,11 +1478,45 @@ export function createLauncherView(
       onRecheckExtension: handleRecheckExtension,
     });
 
+    const syncThemeButtons = (): void => {
+      const html = renderThemeIconHtml();
+      entryThemeBtn.innerHTML = html;
+      mainThemeBtn.innerHTML = html;
+      themeSelect.value = themePref;
+    };
+
+    const toggleThemeQuick = (): void => {
+      const next: ThemePreference = resolveTheme(themePref) === 'dark' ? 'light' : 'dark';
+      themePref = next;
+      setStoredThemePreference(next);
+      syncThemeButtons();
+      showToast(
+        next === 'dark'
+          ? L('ダークテーマに切り替えました', 'Switched to Dark theme')
+          : L('ライトテーマに切り替えました', 'Switched to Light theme'),
+        1800,
+      );
+    };
+
+    entryThemeBtn.addEventListener('click', toggleThemeQuick);
+    mainThemeBtn.addEventListener('click', toggleThemeQuick);
+
     entryLangBtn.addEventListener('click', () => {
       toggleLocale();
     });
     mainLangBtn.addEventListener('click', () => {
       toggleLocale();
+    });
+
+    mainEulaBtn.addEventListener('click', () => openEulaModal(false));
+    chipGraphicsBtn.addEventListener('click', () => {
+      if (!isBusy) openSettingsModal('performance');
+    });
+    chipResBtn.addEventListener('click', () => {
+      if (!isBusy) openSettingsModal('general');
+    });
+    chipServerBtn.addEventListener('click', () => {
+      if (!isBusy) openSettingsModal('multiplayer');
     });
 
     extRecheckBtn.addEventListener('click', () => handleRecheckExtension(extRecheckBtn));
@@ -1330,10 +1547,13 @@ export function createLauncherView(
     entryCopyBtn.addEventListener('click', () => {
       if (!activeDeviceCode) return;
       void navigator.clipboard?.writeText(activeDeviceCode.userCode).then(() => {
-        entryCopyBtn.textContent = L('コピー済み', 'Copied');
+        entryCopySwap.classList.add('is-swapped');
+        entryCopyLabel.textContent = L('コピー済み', 'Copied');
+        showToast(L('確認コードをコピーしました', 'Verification code copied'));
         window.setTimeout(() => {
-          entryCopyBtn.textContent = L('コードをコピー', 'Copy Code');
-        }, 1500);
+          entryCopySwap.classList.remove('is-swapped');
+          entryCopyLabel.textContent = L('コードをコピー', 'Copy Code');
+        }, 1600);
       });
     });
 
@@ -1412,12 +1632,14 @@ export function createLauncherView(
     themeSelect.addEventListener('change', () => {
       themePref = parseThemePreference(themeSelect.value);
       setStoredThemePreference(themePref);
+      syncThemeButtons();
     });
 
     resolutionSelect.addEventListener('change', () => {
       const val = resolutionSelect.value;
       resolution = val === '854x480' || val === '1280x720' || val === 'auto' ? val : 'auto';
       setStoredResolution(resolution);
+      syncAllUI();
     });
 
     settingsEulaBtn.addEventListener('click', () => {
@@ -1431,6 +1653,7 @@ export function createLauncherView(
         clearCacheBtn.disabled = true;
         try {
           await options.onClearCache();
+          showToast(L('キャッシュを削除しました', 'Cache cleared'));
         } finally {
           clearCacheBtn.disabled = false;
         }
@@ -1440,6 +1663,7 @@ export function createLauncherView(
     graphicsSelect.addEventListener('change', () => {
       graphicsBackend = parseGraphicsBackend(graphicsSelect.value);
       setStoredGraphicsBackend(graphicsBackend);
+      syncAllUI();
     });
 
     workerSelect.addEventListener('change', () => {
@@ -1449,18 +1673,19 @@ export function createLauncherView(
 
     scaleSelect.addEventListener('change', () => {
       setRenderScale(parseRenderScale(scaleSelect.value));
+      syncAllUI();
     });
 
     serverAddrInput.addEventListener('input', () => {
       network.serverAddress = serverAddrInput.value.trim();
       saveNetworkSettings(network);
-      syncCacheAndNotices();
+      syncAllUI();
     });
 
     proxyModeSelect.addEventListener('change', () => {
       network.proxyMode = proxyModeSelect.value === 'custom' ? 'custom' : 'direct';
       saveNetworkSettings(network);
-      syncNetworkUI();
+      syncAllUI();
     });
 
     proxyUrlInput.addEventListener('input', () => {
@@ -1516,6 +1741,17 @@ export function createLauncherView(
     });
 
     const onDocKeydown = (ev: KeyboardEvent): void => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === ',') {
+        if (enteredPlayScreen && !isBusy && !eulaModalOpen && !guideModalOpen) {
+          ev.preventDefault();
+          if (settingsOpen) {
+            closeSettingsModal();
+          } else {
+            openSettingsModal();
+          }
+        }
+        return;
+      }
       if (ev.key !== 'Escape') return;
       if (eulaModalOpen) {
         closeEulaModal();

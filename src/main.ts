@@ -75,6 +75,7 @@ function bootstrapApp(): void {
   };
 
   const gameShell = createGameShell(gameViewEl, {
+    isGameRunning: () => jvmStarted,
     onBackToLauncher: () => {
       if (jvmStarted || mainThreadJvmUsed) {
         allowUnload = true;
@@ -206,13 +207,7 @@ function bootstrapApp(): void {
         onCanvasTransferred: () => gameShell.markCanvasTransferred(),
         callbacks: {
           onStage: (stage, detail) => {
-            if (stage === 'exited') {
-              gameShell.setStatus('exited', detail);
-            } else if (stage === 'running') {
-              gameShell.setStatus('running', detail);
-            } else {
-              gameShell.setStatus('booting', detail);
-            }
+            gameShell.setBootStage(stage, detail);
           },
           onStats: (stats) => {
             gameShell.updateStats(stats);

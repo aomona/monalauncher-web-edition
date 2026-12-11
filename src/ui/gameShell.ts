@@ -1,11 +1,22 @@
 import { L, onLocaleChange } from '../i18n';
+import type { BootStage, LogEntry } from '../launcher/logCapture';
 import type { MineWebRuntimeStats, VfsBridge } from '../natives/contracts';
-import type { LogEntry } from '../launcher/logCapture';
 import { createFileManagerModal } from './fileManager';
+import {
+  brandMarkSvg,
+  icoArrowLeft,
+  icoCheck,
+  icoFolder,
+  icoMaximize,
+  icoMinimize,
+  icoTerminal,
+} from './icons';
 import { getStoredRenderScale, parseRenderScale, setRenderScale } from './renderScale';
+import { showToast } from './toast';
 
 export interface GameShellOptions {
   onBackToLauncher: () => void;
+  isGameRunning?: () => boolean;
 }
 
 export type LogFilter = 'all' | 'info' | 'warn' | 'error';
@@ -15,6 +26,7 @@ export interface GameShellController {
   markCanvasTransferred: () => void;
   setDimensions: (width: number, height: number, fillStage?: boolean) => void;
   setStatus: (state: 'booting' | 'running' | 'error' | 'exited', detail: string) => void;
+  setBootStage: (stage: BootStage, detail: string) => void;
   setWindowTitle: (title: string) => void;
   updateStats: (stats: Partial<MineWebRuntimeStats>) => void;
   setPointerLocked: (locked: boolean) => void;
@@ -51,17 +63,29 @@ export function createGameShell(
         </div>
 
         <div class="mw-hud-actions">
-          <select id="mw-hud-scale-select" class="mw-select mw-hud-select">
+          <select id="mw-hud-scale-select" class="mw-hud-select">
             <option value="auto">Scale: Auto</option>
             <option value="1.5">Scale: 1.5x</option>
             <option value="1">Scale: 1.0x</option>
           </select>
-          <button id="mw-files-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;"></button>
-          <button id="mw-fullscreen-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;"></button>
-          <button id="mw-logs-toggle-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm" style="background:#111111;color:#EDEDED;border-color:#737373;">
-            <span id="mw-logs-label"></span> <span id="mw-logs-badge" class="mw-log-badge is-hidden">0</span>
+          <button id="mw-files-btn" type="button" class="mw-hud-btn">
+            ${icoFolder(14)}
+            <span id="mw-files-label" class="mw-hud-btn-label"></span>
           </button>
-          <button id="mw-back-launcher-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#A1A1A1;"></button>
+          <button id="mw-fullscreen-btn" type="button" class="mw-hud-btn">
+            <span id="mw-fullscreen-ico">${icoMaximize(14)}</span>
+            <span id="mw-fullscreen-label" class="mw-hud-btn-label"></span>
+          </button>
+          <button id="mw-logs-toggle-btn" type="button" class="mw-hud-btn">
+            ${icoTerminal(14)}
+            <span id="mw-logs-label" class="mw-hud-btn-label"></span>
+            <span id="mw-logs-badge" class="mw-log-badge is-hidden">0</span>
+          </button>
+          <span class="mw-hud-divider" aria-hidden="true"></span>
+          <button id="mw-back-launcher-btn" type="button" class="mw-hud-btn mw-hud-btn-subtle">
+            ${icoArrowLeft(14)}
+            <span id="mw-back-label" class="mw-hud-btn-label"></span>
+          </button>
         </div>
       </header>
 
@@ -73,8 +97,39 @@ export function createGameShell(
 
           <div id="mw-boot-overlay" class="mw-boot-overlay">
             <div class="mw-boot-card">
-              <div class="mw-spinner" aria-hidden="true"></div>
-              <div id="mw-boot-overlay-text" class="mw-boot-text"></div>
+              <div class="mw-boot-head">
+                <div class="mw-boot-brand">
+                  <div class="mw-spinner" aria-hidden="true"></div>
+                  ${brandMarkSvg(18)}
+                  <span id="mw-boot-title" class="mw-boot-title">Minecraft 26.4</span>
+                </div>
+                <span id="mw-boot-timer" class="mw-boot-timer">00:00</span>
+              </div>
+              <div class="mw-boot-steps" aria-label="Boot Steps">
+                <div class="mw-boot-step is-active" data-boot-step="0">
+                  <span class="mw-boot-step-dot">1</span>
+                  <span data-boot-step-label="0">Runtime</span>
+                </div>
+                <div class="mw-boot-step" data-boot-step="1">
+                  <span class="mw-boot-step-dot">2</span>
+                  <span data-boot-step-label="1">JVM</span>
+                </div>
+                <div class="mw-boot-step" data-boot-step="2">
+                  <span class="mw-boot-step-dot">3</span>
+                  <span data-boot-step-label="2">Files</span>
+                </div>
+                <div class="mw-boot-step" data-boot-step="3">
+                  <span class="mw-boot-step-dot">4</span>
+                  <span data-boot-step-label="3">Game</span>
+                </div>
+              </div>
+              <div class="mw-boot-progress-track">
+                <div id="mw-boot-progress-fill" class="mw-boot-progress-fill"></div>
+              </div>
+              <div class="mw-boot-foot">
+                <div id="mw-boot-overlay-text" class="mw-boot-text"></div>
+                <button id="mw-boot-logs-btn" type="button" class="mw-boot-logs-link"></button>
+              </div>
             </div>
           </div>
 
@@ -82,7 +137,7 @@ export function createGameShell(
             <div id="mw-drop-card" class="mw-drop-card"></div>
           </div>
 
-          <div id="mw-pointer-prompt" class="mw-pointer-prompt"></div>
+          <div id="mw-pointer-prompt" class="mw-pointer-prompt is-hidden"></div>
           <div id="mw-fs-toast" class="mw-pointer-prompt is-hidden"></div>
         </div>
 
@@ -106,12 +161,23 @@ export function createGameShell(
                 <input id="mw-log-autoscroll" type="checkbox" checked />
                 Auto-scroll
               </label>
-              <button id="mw-log-copy-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#EDEDED;">Copy</button>
-              <button id="mw-log-clear-btn" type="button" class="ml-btn ml-btn-subtle ml-btn-sm" style="color:#EDEDED;">Clear</button>
+              <button id="mw-log-copy-btn" type="button" class="mw-hud-btn mw-hud-btn-subtle">Copy</button>
+              <button id="mw-log-clear-btn" type="button" class="mw-hud-btn mw-hud-btn-subtle">Clear</button>
             </div>
           </div>
           <div id="mw-log-list" class="mw-log-list mw-mono"></div>
         </aside>
+      </div>
+
+      <div id="mw-confirm-overlay" class="mw-confirm-overlay is-hidden" role="dialog" aria-modal="true" aria-labelledby="mw-confirm-title">
+        <div class="mw-confirm-card">
+          <h3 id="mw-confirm-title" class="mw-confirm-title"></h3>
+          <p id="mw-confirm-desc" class="mw-confirm-desc"></p>
+          <div class="mw-confirm-actions">
+            <button id="mw-confirm-cancel" type="button" class="mw-hud-btn"></button>
+            <button id="mw-confirm-leave" type="button" class="ml-btn ml-btn-danger ml-btn-sm"></button>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -134,13 +200,20 @@ export function createGameShell(
 
   const bootOverlay = root.querySelector<HTMLElement>('#mw-boot-overlay')!;
   const bootOverlayText = root.querySelector<HTMLElement>('#mw-boot-overlay-text')!;
+  const bootTimerEl = root.querySelector<HTMLElement>('#mw-boot-timer')!;
+  const bootProgressFill = root.querySelector<HTMLElement>('#mw-boot-progress-fill')!;
+  const bootLogsBtn = root.querySelector<HTMLButtonElement>('#mw-boot-logs-btn')!;
+  const bootStepEls = root.querySelectorAll<HTMLElement>('[data-boot-step]');
   const dropCard = root.querySelector<HTMLElement>('#mw-drop-card')!;
   const pointerPrompt = root.querySelector<HTMLElement>('#mw-pointer-prompt')!;
   const fsToast = root.querySelector<HTMLElement>('#mw-fs-toast')!;
 
   const hudScaleSelect = root.querySelector<HTMLSelectElement>('#mw-hud-scale-select')!;
   const filesBtn = root.querySelector<HTMLButtonElement>('#mw-files-btn')!;
+  const filesLabel = root.querySelector<HTMLElement>('#mw-files-label')!;
   const fullscreenBtn = root.querySelector<HTMLButtonElement>('#mw-fullscreen-btn')!;
+  const fullscreenIco = root.querySelector<HTMLElement>('#mw-fullscreen-ico')!;
+  const fullscreenLabel = root.querySelector<HTMLElement>('#mw-fullscreen-label')!;
   const fileManager = createFileManagerModal(shellEl);
   filesBtn.addEventListener('click', () => {
     fileManager.open();
@@ -149,23 +222,116 @@ export function createGameShell(
   const logsLabel = root.querySelector<HTMLElement>('#mw-logs-label')!;
   const logsBadge = root.querySelector<HTMLElement>('#mw-logs-badge')!;
   const backBtn = root.querySelector<HTMLButtonElement>('#mw-back-launcher-btn')!;
+  const backLabel = root.querySelector<HTMLElement>('#mw-back-label')!;
+
+  const confirmOverlay = root.querySelector<HTMLElement>('#mw-confirm-overlay')!;
+  const confirmTitle = root.querySelector<HTMLElement>('#mw-confirm-title')!;
+  const confirmDesc = root.querySelector<HTMLElement>('#mw-confirm-desc')!;
+  const confirmCancelBtn = root.querySelector<HTMLButtonElement>('#mw-confirm-cancel')!;
+  const confirmLeaveBtn = root.querySelector<HTMLButtonElement>('#mw-confirm-leave')!;
 
   let statusCustom = false;
   let runningFirstFrame = false;
   let fsToastTimer: number | null = null;
+  let pointerPromptTimer: number | null = null;
+  let bootFadeTimer: number | null = null;
+  let bootElapsedTimer: number | null = null;
+  let bootStartedAt = 0;
+  let everLockedPointer = false;
+  let lastPointerLocked = false;
+  let confirmOpen = false;
+
+  const formatElapsed = (ms: number): string => {
+    const secs = Math.max(0, Math.floor(ms / 1000));
+    const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+    const ss = String(secs % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  };
+
+  const startBootTimer = (): void => {
+    if (bootElapsedTimer !== null) return;
+    bootStartedAt = Date.now();
+    bootTimerEl.textContent = '00:00';
+    bootElapsedTimer = window.setInterval(() => {
+      bootTimerEl.textContent = formatElapsed(Date.now() - bootStartedAt);
+    }, 500);
+  };
+
+  const stopBootTimer = (): void => {
+    if (bootElapsedTimer !== null) {
+      window.clearInterval(bootElapsedTimer);
+      bootElapsedTimer = null;
+    }
+  };
+
+  const updateBootStepUI = (activeIndex: number, pct: number): void => {
+    bootProgressFill.style.width = `${Math.max(6, Math.min(100, pct))}%`;
+    for (const el of bootStepEls) {
+      const idx = Number(el.dataset.bootStep);
+      const dot = el.querySelector<HTMLElement>('.mw-boot-step-dot');
+      const done = idx < activeIndex;
+      const active = idx === activeIndex;
+      el.classList.toggle('is-done', done);
+      el.classList.toggle('is-active', active);
+      if (dot) {
+        dot.innerHTML = done ? icoCheck(10) : String(idx + 1);
+      }
+    }
+  };
+
+  const showTransientPointerPrompt = (): void => {
+    pointerPrompt.classList.remove('is-hidden');
+    if (pointerPromptTimer !== null) window.clearTimeout(pointerPromptTimer);
+    pointerPromptTimer = window.setTimeout(() => {
+      pointerPrompt.classList.add('is-hidden');
+      pointerPromptTimer = null;
+    }, 3200);
+  };
+
+  const hidePointerPrompt = (): void => {
+    if (pointerPromptTimer !== null) {
+      window.clearTimeout(pointerPromptTimer);
+      pointerPromptTimer = null;
+    }
+    pointerPrompt.classList.add('is-hidden');
+  };
 
   const applyLocale = (): void => {
     const scaleLabel = L('描画スケール', 'Render Scale');
     hudScaleSelect.title = scaleLabel;
     hudScaleSelect.setAttribute('aria-label', scaleLabel);
-    filesBtn.textContent = L('ファイル', 'Files');
+    filesLabel.textContent = L('ファイル', 'Files');
+    filesBtn.title = L('ファイルマネージャー', 'File Manager');
     const fsActive = Boolean(document.fullscreenElement);
-    fullscreenBtn.textContent = fsActive
-      ? L('全画面解除', 'Exit Fullscreen')
+    fullscreenIco.innerHTML = fsActive ? icoMinimize(14) : icoMaximize(14);
+    fullscreenLabel.textContent = fsActive
+      ? L('全画面解除', 'Exit')
       : L('全画面', 'Fullscreen');
+    fullscreenBtn.title = fsActive
+      ? L('全画面を解除', 'Exit Fullscreen')
+      : L('全画面表示', 'Fullscreen');
     logsLabel.textContent = L('ログ', 'Logs');
-    backBtn.textContent = L('戻る', 'Back');
+    logsToggleBtn.title = L('ログを表示/非表示', 'Toggle Logs');
+    backLabel.textContent = L('戻る', 'Back');
     backBtn.title = L('ランチャーに戻る', 'Back to Launcher');
+    bootLogsBtn.textContent = L('ログを見る', 'View Logs');
+    const stepLabels = [
+      L('ランタイム', 'Runtime'),
+      'JVM',
+      L('ファイル', 'Files'),
+      L('起動', 'Game'),
+    ];
+    for (let i = 0; i < stepLabels.length; i++) {
+      const lbl = root.querySelector<HTMLElement>(`[data-boot-step-label="${i}"]`);
+      if (lbl) lbl.textContent = stepLabels[i];
+    }
+    confirmTitle.textContent = L('ランチャーに戻りますか？', 'Return to Launcher?');
+    confirmDesc.textContent = L(
+      'Minecraft を終了せずに戻ると、保存されていないワールド進行が失われる場合があります。安全に終了するにはゲーム内の「ゲームを終了」ボタンを使用してください。',
+      'Leaving while Minecraft is running may lose unsaved world progress. For a clean exit, use the in-game "Quit Game" button.',
+    );
+    confirmCancelBtn.textContent = L('プレイを続ける', 'Keep Playing');
+    confirmLeaveBtn.textContent = L('強制終了して戻る', 'Force Return');
     if (runningFirstFrame) {
       statusEl.textContent = '';
     } else if (!statusCustom) {
@@ -297,6 +463,10 @@ export function createGameShell(
     setDrawerOpen(!drawerOpen);
   });
 
+  bootLogsBtn.addEventListener('click', () => {
+    setDrawerOpen(true);
+  });
+
   for (const btn of filterBtns) {
     btn.addEventListener('click', () => {
       const f = btn.dataset.filter as LogFilter | undefined;
@@ -316,6 +486,7 @@ export function createGameShell(
       .join('\n');
     void navigator.clipboard?.writeText(text).then(() => {
       logCopyBtn.textContent = 'Copied!';
+      showToast(L('ログをコピーしました', 'Logs copied'));
       window.setTimeout(() => {
         logCopyBtn.textContent = 'Copy';
       }, 1400);
@@ -345,9 +516,13 @@ export function createGameShell(
 
   document.addEventListener('fullscreenchange', () => {
     const active = Boolean(document.fullscreenElement);
-    fullscreenBtn.textContent = active
-      ? L('全画面解除', 'Exit Fullscreen')
+    fullscreenIco.innerHTML = active ? icoMinimize(14) : icoMaximize(14);
+    fullscreenLabel.textContent = active
+      ? L('全画面解除', 'Exit')
       : L('全画面', 'Fullscreen');
+    fullscreenBtn.title = active
+      ? L('全画面を解除', 'Exit Fullscreen')
+      : L('全画面表示', 'Fullscreen');
     const nav = navigator as Navigator & {
       keyboard?: { lock?: (keyCodes?: string[]) => Promise<void>; unlock?: () => void };
     };
@@ -370,14 +545,62 @@ export function createGameShell(
     }
   });
 
+  const openBackConfirm = (): void => {
+    confirmOpen = true;
+    confirmOverlay.classList.remove('is-hidden');
+    confirmCancelBtn.focus();
+  };
+
+  const closeBackConfirm = (): void => {
+    if (!confirmOpen) return;
+    confirmOpen = false;
+    confirmOverlay.classList.add('is-hidden');
+  };
+
   backBtn.addEventListener('click', () => {
+    if (options.isGameRunning?.()) {
+      openBackConfirm();
+      return;
+    }
     options.onBackToLauncher();
   });
 
+  confirmCancelBtn.addEventListener('click', closeBackConfirm);
+  confirmLeaveBtn.addEventListener('click', () => {
+    closeBackConfirm();
+    options.onBackToLauncher();
+  });
+  confirmOverlay.addEventListener('click', (ev) => {
+    if (ev.target === confirmOverlay) {
+      closeBackConfirm();
+    }
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (confirmOpen && ev.key === 'Escape') {
+      ev.preventDefault();
+      closeBackConfirm();
+    }
+  });
+
+  const handlePointerLockState = (locked: boolean): void => {
+    if (locked) {
+      everLockedPointer = true;
+      lastPointerLocked = true;
+      hidePointerPrompt();
+    } else {
+      const wasLocked = lastPointerLocked;
+      lastPointerLocked = false;
+      if (wasLocked && everLockedPointer && runningFirstFrame) {
+        showTransientPointerPrompt();
+      } else {
+        hidePointerPrompt();
+      }
+    }
+  };
+
   // Sync browser pointerlockchange as backup in addition to SDL bridge callback
   document.addEventListener('pointerlockchange', () => {
-    const locked = document.pointerLockElement === canvas;
-    pointerPrompt.classList.toggle('is-hidden', locked);
+    handlePointerLockState(document.pointerLockElement === canvas);
   });
 
   let canvasTransferred = false;
@@ -406,10 +629,63 @@ export function createGameShell(
       statusDot.className = `mw-status-dot is-${state}`;
       statusEl.textContent = detail;
       if (state === 'booting') {
-        bootOverlay.classList.remove('is-hidden');
+        if (bootFadeTimer !== null) {
+          window.clearTimeout(bootFadeTimer);
+          bootFadeTimer = null;
+        }
+        bootOverlay.classList.remove('is-hidden', 'is-fading');
         bootOverlayText.textContent = detail;
+        startBootTimer();
       } else if (state === 'error' || state === 'exited') {
+        stopBootTimer();
         bootOverlay.classList.add('is-hidden');
+        bootOverlay.classList.remove('is-fading');
+      }
+    },
+    setBootStage(stage, detail) {
+      if (stage === 'exited') {
+        stopBootTimer();
+        bootOverlay.classList.add('is-hidden');
+        bootOverlay.classList.remove('is-fading');
+        statusCustom = true;
+        runningFirstFrame = false;
+        statusDot.className = 'mw-status-dot is-exited';
+        statusEl.textContent = detail;
+        return;
+      }
+      if (stage === 'running') {
+        statusCustom = true;
+        statusDot.className = 'mw-status-dot is-running';
+        statusEl.textContent = detail;
+        updateBootStepUI(4, 100);
+        return;
+      }
+      statusCustom = true;
+      runningFirstFrame = false;
+      statusDot.className = 'mw-status-dot is-booting';
+      statusEl.textContent = detail;
+      bootOverlay.classList.remove('is-hidden', 'is-fading');
+      bootOverlayText.textContent = detail;
+      startBootTimer();
+      switch (stage) {
+        case 'loading-runtime':
+          updateBootStepUI(0, 16);
+          break;
+        case 'fetching-shim':
+          updateBootStepUI(0, 30);
+          break;
+        case 'init-jvm':
+          updateBootStepUI(1, 50);
+          break;
+        case 'mounting-vfs':
+          updateBootStepUI(2, 72);
+          break;
+        case 'starting-main':
+          updateBootStepUI(3, 88);
+          break;
+        default:
+          updateBootStepUI(0, 12);
+          break;
       }
     },
     setWindowTitle(title) {
@@ -428,15 +704,23 @@ export function createGameShell(
         statGlErr.classList.toggle('is-gl-err', stats.lastGlError !== 0);
       }
       if (stats.pointerLocked !== undefined) {
-        pointerPrompt.classList.toggle('is-hidden', stats.pointerLocked);
+        handlePointerLockState(stats.pointerLocked);
       }
     },
     setPointerLocked(locked) {
-      pointerPrompt.classList.toggle('is-hidden', locked);
+      handlePointerLockState(locked);
     },
     markFirstFrame() {
       runningFirstFrame = true;
-      bootOverlay.classList.add('is-hidden');
+      stopBootTimer();
+      updateBootStepUI(4, 100);
+      bootOverlay.classList.add('is-fading');
+      if (bootFadeTimer !== null) window.clearTimeout(bootFadeTimer);
+      bootFadeTimer = window.setTimeout(() => {
+        bootOverlay.classList.add('is-hidden');
+        bootOverlay.classList.remove('is-fading');
+        bootFadeTimer = null;
+      }, 240);
       statusDot.className = 'mw-status-dot is-running';
       statusEl.textContent = '';
     },
@@ -513,12 +797,22 @@ export function createGameShell(
 
       statusCustom = false;
       runningFirstFrame = false;
+      everLockedPointer = false;
+      lastPointerLocked = false;
+      closeBackConfirm();
+      stopBootTimer();
+      if (bootFadeTimer !== null) {
+        window.clearTimeout(bootFadeTimer);
+        bootFadeTimer = null;
+      }
+      bootTimerEl.textContent = '00:00';
+      updateBootStepUI(0, 8);
       titleEl.textContent = 'MonaLauncher Web Edition · 26.4';
       statusDot.className = 'mw-status-dot is-booting';
       statusEl.textContent = L('準備中...', 'Starting...');
-      bootOverlay.classList.remove('is-hidden');
+      bootOverlay.classList.remove('is-hidden', 'is-fading');
       bootOverlayText.textContent = L('Minecraft を起動中...', 'Starting Minecraft...');
-      pointerPrompt.classList.remove('is-hidden');
+      hidePointerPrompt();
       fsToast.classList.add('is-hidden');
       if (fsToastTimer !== null) {
         window.clearTimeout(fsToastTimer);
