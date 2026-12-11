@@ -341,31 +341,29 @@ public final class MemoryArena {
         return (int) (addr & OFFSET_MASK);
     }
 
-    private static volatile byte[] LAST_ADDR_SLAB_0;
     private static volatile int LAST_ADDR_INDEX_0 = -1;
-    private static volatile byte[] LAST_ADDR_SLAB_1;
     private static volatile int LAST_ADDR_INDEX_1 = -1;
 
     public static long addressOf(byte[] slab, int offset) {
         if (slab == null) {
             return 0L;
         }
-        int lastIdx0 = LAST_ADDR_INDEX_0;
-        if (lastIdx0 >= 0 && LAST_ADDR_SLAB_0 == slab) {
-            return ((long) (lastIdx0 + 1) << SLAB_SHIFT) + offset;
-        }
-        int lastIdx1 = LAST_ADDR_INDEX_1;
-        if (lastIdx1 >= 0 && LAST_ADDR_SLAB_1 == slab) {
-            return ((long) (lastIdx1 + 1) << SLAB_SHIFT) + offset;
-        }
         int count = SLAB_COUNT;
         byte[][] arr = SLAB_BYTES;
+        int idx0 = LAST_ADDR_INDEX_0;
+        if (idx0 >= 0 && idx0 < arr.length && arr[idx0] == slab) {
+            return ((long) (idx0 + 1) << SLAB_SHIFT) + offset;
+        }
+        int idx1 = LAST_ADDR_INDEX_1;
+        if (idx1 >= 0 && idx1 < arr.length && arr[idx1] == slab) {
+            return ((long) (idx1 + 1) << SLAB_SHIFT) + offset;
+        }
         for (int i = count - 1; i >= 0; i--) {
             if (arr[i] == slab) {
-                LAST_ADDR_SLAB_1 = LAST_ADDR_SLAB_0;
-                LAST_ADDR_INDEX_1 = LAST_ADDR_INDEX_0;
-                LAST_ADDR_SLAB_0 = slab;
-                LAST_ADDR_INDEX_0 = i;
+                if (idx0 != i) {
+                    LAST_ADDR_INDEX_1 = idx0;
+                    LAST_ADDR_INDEX_0 = i;
+                }
                 return ((long) (i + 1) << SLAB_SHIFT) + offset;
             }
         }
