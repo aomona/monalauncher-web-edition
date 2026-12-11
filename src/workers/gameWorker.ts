@@ -21,11 +21,7 @@ import type {
 import { isOpfsKnownReady } from '../storage/opfs';
 import { flushOpfsFilesMount } from '../storage/opfsVfs';
 import { installGlobalComputeKernels } from '../wasm/kernels';
-import {
-  attachLoopbackClientPort,
-  detachLoopbackClientPort,
-  terminateNetWorker,
-} from '../natives/net';
+import { terminateNetWorker } from '../natives/net';
 import { createComputePool, type ComputePool } from './computePool';
 import {
   AUDIO_SAB_SLOTS,
@@ -214,7 +210,6 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
     const gDiag = g as unknown as {
       __mwRenderWorkerActive?: boolean;
       __mwNetWorkerActive?: boolean;
-      __mwLoopbackActive?: boolean;
     };
     const diag: Partial<WorkerDiagnostics> = {
       webGpuErrors: g.__mwWebGpuErrors ?? 0,
@@ -226,11 +221,9 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       shadersTranslatedInPool: poolStats?.shadersTranslated ?? 0,
       renderWorkerActive: Boolean(gDiag.__mwRenderWorkerActive),
       netWorkerActive: Boolean(gDiag.__mwNetWorkerActive),
-      dualJvmActive: Boolean(config.dualJvmEnabled),
-      loopbackActive: Boolean(gDiag.__mwLoopbackActive),
       ...partial,
     };
-    const key = `${diag.webGpuErrors}|${diag.webGpuErrorLogs?.length ?? 0}|${diag.opfsEnabled}|${diag.computeWorkers}|${diag.sabReady}|${diag.imagesDecodedInPool}|${diag.shadersTranslatedInPool}|${diag.renderWorkerActive}|${diag.netWorkerActive}|${diag.dualJvmActive}|${diag.loopbackActive}|${diag.glBatchFlushes ?? ''}|${diag.memFast ?? ''}|${diag.chunkFast ?? ''}|${diag.noiseFast ?? ''}|${diag.fastIntrinsics ?? ''}`;
+    const key = `${diag.webGpuErrors}|${diag.webGpuErrorLogs?.length ?? 0}|${diag.opfsEnabled}|${diag.computeWorkers}|${diag.sabReady}|${diag.imagesDecodedInPool}|${diag.shadersTranslatedInPool}|${diag.renderWorkerActive}|${diag.netWorkerActive}|${diag.glBatchFlushes ?? ''}|${diag.memFast ?? ''}|${diag.chunkFast ?? ''}|${diag.noiseFast ?? ''}|${diag.fastIntrinsics ?? ''}`;
     if (!force && !partial && key === lastDiagKey) return;
     lastDiagKey = key;
     postToMain({ type: 'diagnostics', diag });
@@ -238,10 +231,6 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
 
   try {
     await ensureStorageReady().catch(() => 'IndexedDB' as const);
-
-    if (config.dualJvmEnabled && config.loopbackPort) {
-      attachLoopbackClientPort(config.loopbackPort, config.loopbackServerPort);
-    }
 
     try {
       const enableSab = Boolean(
@@ -384,7 +373,6 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
     }
     await flushOpfsFiles();
     detachConsole();
-    detachLoopbackClientPort();
     terminateNetWorker();
     computePool?.terminate();
   }

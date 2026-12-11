@@ -73,48 +73,7 @@ export interface WorkerLaunchConfig {
   pageOrigin: string;
   devicePixelRatio: number;
   locale?: Locale;
-  dualJvmEnabled?: boolean;
-  loopbackPort?: MessagePort | null;
-  loopbackServerPort?: number;
 }
-
-export interface ServerWorkerJarEntry {
-  name: string;
-  vfsName: string;
-  bytes: Uint8Array;
-}
-
-export interface ServerWorkerLaunchConfig {
-  versionId: string;
-  clientJarBytes: Uint8Array;
-  libraries: ServerWorkerJarEntry[];
-  serverPort: number;
-  worldDir: string;
-  levelName: string;
-  viewDistance: number;
-  simulationDistance: number;
-  loopbackPort: MessagePort;
-  pageOrigin: string;
-  locale?: Locale;
-}
-
-export type MainToServerWorkerMessage =
-  | { type: 'start'; config: ServerWorkerLaunchConfig }
-  | { type: 'stop' };
-
-export type ServerWorkerStatusState =
-  | 'booting'
-  | 'listening'
-  | 'ready'
-  | 'stopping'
-  | 'stopped'
-  | 'error';
-
-export type ServerWorkerToMainMessage =
-  | { type: 'status'; state: ServerWorkerStatusState; detail: string }
-  | { type: 'log'; entry: LogEntry }
-  | { type: 'exited'; exitCode: number }
-  | { type: 'error'; message: string };
 
 export type MainToWorkerMessage =
   | { type: 'launch'; config: WorkerLaunchConfig }

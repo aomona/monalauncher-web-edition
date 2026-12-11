@@ -14,7 +14,6 @@ import {
 } from '../extension/bridge';
 import {
   getDateLocale,
-  getDualJvmLabels,
   getLocale,
   isEnglish,
   L,
@@ -109,13 +108,9 @@ import {
   type OnboardingWidgetController,
 } from './onboarding';
 import {
-  getStoredDualJvmEnabled,
   getStoredExecutionMode,
-  isDualJvmSupported,
   isGameWorkerSupported,
-  parseDualJvmEnabled,
   parseExecutionMode,
-  setStoredDualJvmEnabled,
   setStoredExecutionMode,
   type ExecutionModePreference,
 } from './workerMode';
@@ -127,7 +122,6 @@ export interface LaunchRequest {
   loader: ModLoaderType;
   graphicsBackend: GraphicsBackendPreference;
   executionMode: ExecutionModePreference;
-  dualJvm?: boolean;
   resolution: ResolutionPreset;
   auth: AuthProfile;
   network: NetworkSettings;
@@ -196,7 +190,6 @@ export function createLauncherView(
   const queryLoader = queryParams.get('loader');
   const queryGraphics = queryParams.get('graphics');
   const queryWorker = queryParams.get('worker');
-  const queryDualJvm = queryParams.get('dualjvm');
 
   if (queryLoader !== null) {
     setStoredLoader(parseModLoader(queryLoader));
@@ -207,9 +200,6 @@ export function createLauncherView(
   if (queryWorker !== null) {
     setStoredExecutionMode(parseExecutionMode(queryWorker));
   }
-  if (queryDualJvm !== null) {
-    setStoredDualJvmEnabled(parseDualJvmEnabled(queryDualJvm));
-  }
   if (queryScale !== null) {
     setRenderScale(parseRenderScale(queryScale));
   }
@@ -217,7 +207,6 @@ export function createLauncherView(
   let loader: ModLoaderType = getStoredLoader();
   let graphicsBackend: GraphicsBackendPreference = getStoredGraphicsBackend();
   let executionMode: ExecutionModePreference = getStoredExecutionMode();
-  let dualJvmEnabled: boolean = getStoredDualJvmEnabled();
   let resolution: ResolutionPreset = getStoredResolution();
   let themePref: ThemePreference = getStoredThemePreference();
   let eulaRecord: EulaAcceptance | null = options.eulaRecord ?? getEulaAcceptance();
@@ -863,19 +852,6 @@ export function createLauncherView(
                     </div>
                   </div>
 
-                  <div class="ml-setting-row">
-                    <div>
-                      <div class="ml-setting-label">${getDualJvmLabels().title}</div>
-                      <div id="ml-dual-jvm-hint" class="ml-muted"></div>
-                    </div>
-                    <div class="ml-setting-control">
-                      <select id="ml-dual-jvm-select" class="ml-select">
-                        <option value="off">${getDualJvmLabels().optionOff}</option>
-                        <option value="on">${getDualJvmLabels().optionOn}</option>
-                      </select>
-                    </div>
-                  </div>
-
                   <div class="ml-setting-row is-stacked">
                     <div class="ml-setting-label">${L('Fabric 軽量化 Mod', 'Fabric Optimization Mods')}</div>
                     <div class="ml-kv-list">
@@ -1111,8 +1087,6 @@ export function createLauncherView(
 
     const graphicsSelect = root.querySelector<HTMLSelectElement>('#ml-graphics-select')!;
     const workerSelect = root.querySelector<HTMLSelectElement>('#ml-worker-select')!;
-    const dualJvmSelect = root.querySelector<HTMLSelectElement>('#ml-dual-jvm-select')!;
-    const dualJvmHintEl = root.querySelector<HTMLElement>('#ml-dual-jvm-hint')!;
     const scaleSelect = root.querySelector<HTMLSelectElement>('#ml-scale-select')!;
 
     const serverAddrInput = root.querySelector<HTMLInputElement>('#ml-server-address')!;
@@ -1142,7 +1116,6 @@ export function createLauncherView(
     resolutionSelect.value = resolution;
     graphicsSelect.value = graphicsBackend;
     workerSelect.value = executionMode;
-    dualJvmSelect.value = dualJvmEnabled && isDualJvmSupported() && executionMode !== 'main' ? 'on' : 'off';
     scaleSelect.value = getStoredRenderScale();
     serverAddrInput.value = network.serverAddress;
     proxyModeSelect.value = network.proxyMode;
@@ -1281,27 +1254,9 @@ export function createLauncherView(
           : resolution === '1280x720'
             ? '1280×720'
             : '854×480';
-      const dualJvmLabels = getDualJvmLabels();
-      const dualJvmSupported = isDualJvmSupported();
-      const dualJvmAvailable = dualJvmSupported && executionMode !== 'main';
-      const dualJvmEffective = dualJvmEnabled && dualJvmAvailable && authMode !== 'demo';
-      dualJvmSelect.value = dualJvmEnabled && dualJvmAvailable ? 'on' : 'off';
-      if (!dualJvmSupported) {
-        dualJvmHintEl.textContent = dualJvmLabels.unsupportedHint;
-      } else if (executionMode === 'main') {
-        dualJvmHintEl.textContent = dualJvmLabels.mainThreadHint;
-      } else if (dualJvmEnabled && authMode === 'demo') {
-        dualJvmHintEl.textContent = dualJvmLabels.demoModeHint;
-      } else {
-        dualJvmHintEl.textContent = dualJvmLabels.description;
-      }
-
       const trimmedSrv = network.serverAddress.trim();
       if (trimmedSrv) {
         chipServerText.textContent = trimmedSrv.length > 24 ? `${trimmedSrv.slice(0, 22)}…` : trimmedSrv;
-        chipServerBtn.classList.add('is-highlight');
-      } else if (dualJvmEffective) {
-        chipServerText.textContent = dualJvmLabels.chipActive;
         chipServerBtn.classList.add('is-highlight');
       } else {
         chipServerText.textContent =
@@ -1341,7 +1296,6 @@ export function createLauncherView(
       resolutionSelect.disabled = isBusy;
       graphicsSelect.disabled = isBusy;
       workerSelect.disabled = isBusy;
-      dualJvmSelect.disabled = isBusy || !dualJvmAvailable;
       scaleSelect.disabled = isBusy;
       serverAddrInput.disabled = isBusy;
       proxyModeSelect.disabled = isBusy;
@@ -1467,7 +1421,6 @@ export function createLauncherView(
         loader,
         graphicsBackend,
         executionMode,
-        dualJvm: dualJvmEnabled && isDualJvmSupported() && executionMode !== 'main',
         resolution,
         auth: buildCurrentAuthProfile(),
         network: finalNetwork,
@@ -1718,14 +1671,6 @@ export function createLauncherView(
     workerSelect.addEventListener('change', () => {
       executionMode = parseExecutionMode(workerSelect.value);
       setStoredExecutionMode(executionMode);
-      syncAllUI();
-    });
-
-    dualJvmSelect.addEventListener('change', () => {
-      const next = dualJvmSelect.value === 'on' && isDualJvmSupported() && executionMode !== 'main';
-      dualJvmEnabled = next;
-      setStoredDualJvmEnabled(next);
-      syncAllUI();
     });
 
     scaleSelect.addEventListener('change', () => {
