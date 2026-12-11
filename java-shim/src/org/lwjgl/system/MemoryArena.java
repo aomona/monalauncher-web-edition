@@ -2,10 +2,9 @@ package org.lwjgl.system;
 
 import org.lwjgl.opengl.WebGLBridge;
 
-import java.util.ArrayList;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
-import java.util.List;
-import java.util.TreeMap;
 
 /** Virtual native addresses point into byte arrays shared with the browser bridges. */
 public final class MemoryArena {
@@ -16,12 +15,14 @@ public final class MemoryArena {
     private static final int ALIGNMENT = 16;
     private static final int NUM_BUCKETS = 12;
     private static final int MAX_BUCKET_SIZE = 16 << (NUM_BUCKETS - 1); // 32768 bytes
-    private static final int BUCKET_CAP = 64;
+    private static final int BUCKET_CAP = 128;
+    private static final ByteOrder NATIVE_ORDER = ByteOrder.nativeOrder();
 
-    private static final List<Slab> SLABS = new ArrayList<>();
     private static final long[][] FREE_BUCKETS = new long[NUM_BUCKETS][BUCKET_CAP];
     private static final int[] FREE_BUCKET_LEN = new int[NUM_BUCKETS];
+    private static Slab[] SLABS = new Slab[16];
     private static volatile byte[][] SLAB_BYTES = new byte[16][];
+    private static volatile ByteBuffer[] SLAB_BUFFERS = new ByteBuffer[16];
     private static volatile int SLAB_COUNT = 0;
 
     private MemoryArena() {}
@@ -125,14 +126,154 @@ public final class MemoryArena {
 
     private static final class Slab {
         final byte[] bytes;
-        final TreeMap<Integer, Integer> free = new TreeMap<>();
+        final ByteBuffer baseBuffer;
         final IntIntMap used = new IntIntMap();
+        // Primitive sorted coalesced free extents (zero Integer boxing / TreeMap$Entry allocs).
+        int[] freeOff;
+        int[] freeLen;
+        int freeCount;
         int maxFreeHint;
 
         Slab(int size) {
             bytes = new byte[size];
-            free.put(0, size);
+            baseBuffer = ByteBuffer.wrap(bytes).order(NATIVE_ORDER);
+            freeOff = new int[16];
+            freeLen = new int[16];
+            freeOff[0] = 0;
+            freeLen[0] = size;
+            freeCount = 1;
             maxFreeHint = size;
+        }
+
+        int tryClaim(int allocSize) {
+            if (maxFreeHint < allocSize || freeCount == 0) {
+                return -1;
+            }
+            // Fast path: bump from tail free block in O(1).
+            int last = freeCount - 1;
+            int tailLen = freeLen[last];
+            if (tailLen >= allocSize) {
+                int off = freeOff[last];
+                int rem = tailLen - allocSize;
+                if (rem == 0) {
+                    freeCount = last;
+                } else {
+                    freeOff[last] = off + allocSize;
+                    freeLen[last] = rem;
+                }
+                used.put(off, allocSize);
+                return off;
+            }
+            int largest = tailLen;
+            for (int i = 0; i < last; i++) {
+                int len = freeLen[i];
+                if (len >= allocSize) {
+                    int off = freeOff[i];
+                    int rem = len - allocSize;
+                    if (rem == 0) {
+                        int move = freeCount - i - 1;
+                        if (move > 0) {
+                            System.arraycopy(freeOff, i + 1, freeOff, i, move);
+                            System.arraycopy(freeLen, i + 1, freeLen, i, move);
+                        }
+                        freeCount--;
+                    } else {
+                        freeOff[i] = off + allocSize;
+                        freeLen[i] = rem;
+                    }
+                    used.put(off, allocSize);
+                    return off;
+                }
+                if (len > largest) {
+                    largest = len;
+                }
+            }
+            maxFreeHint = largest;
+            return -1;
+        }
+
+        void recycleExtent(int offset, int size) {
+            int lo = 0;
+            int hi = freeCount;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (freeOff[mid] < offset) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            int idx = lo;
+            boolean mergeLeft = idx > 0 && freeOff[idx - 1] + freeLen[idx - 1] == offset;
+            boolean mergeRight = idx < freeCount && offset + size == freeOff[idx];
+            if (mergeLeft && mergeRight) {
+                int merged = freeLen[idx - 1] + size + freeLen[idx];
+                freeLen[idx - 1] = merged;
+                int move = freeCount - idx - 1;
+                if (move > 0) {
+                    System.arraycopy(freeOff, idx + 1, freeOff, idx, move);
+                    System.arraycopy(freeLen, idx + 1, freeLen, idx, move);
+                }
+                freeCount--;
+                if (merged > maxFreeHint) maxFreeHint = merged;
+            } else if (mergeLeft) {
+                int merged = freeLen[idx - 1] + size;
+                freeLen[idx - 1] = merged;
+                if (merged > maxFreeHint) maxFreeHint = merged;
+            } else if (mergeRight) {
+                int merged = freeLen[idx] + size;
+                freeOff[idx] = offset;
+                freeLen[idx] = merged;
+                if (merged > maxFreeHint) maxFreeHint = merged;
+            } else {
+                if (freeCount == freeOff.length) {
+                    int newCap = freeOff.length << 1;
+                    freeOff = Arrays.copyOf(freeOff, newCap);
+                    freeLen = Arrays.copyOf(freeLen, newCap);
+                }
+                int move = freeCount - idx;
+                if (move > 0) {
+                    System.arraycopy(freeOff, idx, freeOff, idx + 1, move);
+                    System.arraycopy(freeLen, idx, freeLen, idx + 1, move);
+                }
+                freeOff[idx] = offset;
+                freeLen[idx] = size;
+                freeCount++;
+                if (size > maxFreeHint) maxFreeHint = size;
+            }
+        }
+
+        boolean tryGrowNext(int nextOffset, int growth) {
+            int lo = 0;
+            int hi = freeCount - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                int k = freeOff[mid];
+                if (k < nextOffset) {
+                    lo = mid + 1;
+                } else if (k > nextOffset) {
+                    hi = mid - 1;
+                } else {
+                    int avail = freeLen[mid];
+                    if (avail < growth) {
+                        return false;
+                    }
+                    int rem = avail - growth;
+                    if (rem == 0) {
+                        int move = freeCount - mid - 1;
+                        if (move > 0) {
+                            System.arraycopy(freeOff, mid + 1, freeOff, mid, move);
+                            System.arraycopy(freeLen, mid + 1, freeLen, mid, move);
+                        }
+                        freeCount--;
+                    } else {
+                        freeOff[mid] = nextOffset + growth;
+                        freeLen[mid] = rem;
+                    }
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -165,10 +306,11 @@ public final class MemoryArena {
 
     private static Slab findSlab(long addr) {
         long slabId = addr >>> SLAB_SHIFT;
-        if (slabId == 0 || slabId > SLABS.size()) {
+        int count = SLAB_COUNT;
+        if (slabId == 0 || slabId > count) {
             throw new IllegalArgumentException("Invalid arena address: " + addr);
         }
-        return SLABS.get((int) slabId - 1);
+        return SLABS[(int) slabId - 1];
     }
 
     public static byte[] slab(long addr) {
@@ -183,27 +325,45 @@ public final class MemoryArena {
         throw new IllegalArgumentException("Invalid arena address: " + addr);
     }
 
+    static ByteBuffer slabBuffer(long addr) {
+        int idx = (int) (addr >>> SLAB_SHIFT) - 1;
+        ByteBuffer[] arr = SLAB_BUFFERS;
+        if (idx >= 0 && idx < arr.length) {
+            ByteBuffer buf = arr[idx];
+            if (buf != null) {
+                return buf;
+            }
+        }
+        throw new IllegalArgumentException("Invalid arena address: " + addr);
+    }
+
     public static int offset(long addr) {
         return (int) (addr & OFFSET_MASK);
     }
 
-    private static volatile byte[] LAST_ADDR_SLAB;
-    private static volatile int LAST_ADDR_INDEX = -1;
+    private static volatile int LAST_ADDR_INDEX_0 = -1;
+    private static volatile int LAST_ADDR_INDEX_1 = -1;
 
     public static long addressOf(byte[] slab, int offset) {
         if (slab == null) {
             return 0L;
         }
-        int lastIdx = LAST_ADDR_INDEX;
-        if (lastIdx >= 0 && LAST_ADDR_SLAB == slab) {
-            return ((long) (lastIdx + 1) << SLAB_SHIFT) + offset;
-        }
         int count = SLAB_COUNT;
         byte[][] arr = SLAB_BYTES;
+        int idx0 = LAST_ADDR_INDEX_0;
+        if (idx0 >= 0 && idx0 < arr.length && arr[idx0] == slab) {
+            return ((long) (idx0 + 1) << SLAB_SHIFT) + offset;
+        }
+        int idx1 = LAST_ADDR_INDEX_1;
+        if (idx1 >= 0 && idx1 < arr.length && arr[idx1] == slab) {
+            return ((long) (idx1 + 1) << SLAB_SHIFT) + offset;
+        }
         for (int i = count - 1; i >= 0; i--) {
             if (arr[i] == slab) {
-                LAST_ADDR_SLAB = slab;
-                LAST_ADDR_INDEX = i;
+                if (idx0 != i) {
+                    LAST_ADDR_INDEX_1 = idx0;
+                    LAST_ADDR_INDEX_0 = i;
+                }
                 return ((long) (i + 1) << SLAB_SHIFT) + offset;
             }
         }
@@ -226,47 +386,39 @@ public final class MemoryArena {
             }
         }
 
-        for (int i = 0; i < SLABS.size(); i++) {
-            Slab slab = SLABS.get(i);
-            if (slab.maxFreeHint < allocSize) {
-                continue;
+        int count = SLAB_COUNT;
+        for (int i = count - 1; i >= 0; i--) {
+            Slab slab = SLABS[i];
+            int off = slab.tryClaim(allocSize);
+            if (off >= 0) {
+                return address(i + 1, off);
             }
-            int largest = 0;
-            for (var block : slab.free.entrySet()) {
-                int blockSize = block.getValue();
-                if (blockSize >= allocSize) {
-                    return claim(slab, i + 1, block.getKey(), allocSize);
-                }
-                if (blockSize > largest) {
-                    largest = blockSize;
-                }
-            }
-            slab.maxFreeHint = largest;
         }
-        if (SLABS.size() >= (1 << 22) - 1) {
+        if (count >= (1 << 22) - 1) {
             throw new OutOfMemoryError("Arena address space exhausted");
         }
         Slab slab = new Slab(Math.max(MIN_SLAB_SIZE, allocSize));
-        SLABS.add(slab);
-        int slabId = SLABS.size();
-        byte[][] arr = SLAB_BYTES;
-        if (slabId > arr.length) {
-            arr = Arrays.copyOf(arr, Math.max(arr.length * 2, slabId));
+        int slabId = count + 1;
+        if (slabId > SLABS.length) {
+            int newCap = Math.max(SLABS.length * 2, slabId);
+            Slab[] newSlabs = Arrays.copyOf(SLABS, newCap);
+            byte[][] newBytes = Arrays.copyOf(SLAB_BYTES, newCap);
+            ByteBuffer[] newBufs = Arrays.copyOf(SLAB_BUFFERS, newCap);
+            newSlabs[count] = slab;
+            newBytes[count] = slab.bytes;
+            newBufs[count] = slab.baseBuffer;
+            SLABS = newSlabs;
+            SLAB_BYTES = newBytes;
+            SLAB_BUFFERS = newBufs;
+        } else {
+            SLABS[count] = slab;
+            SLAB_BYTES[count] = slab.bytes;
+            SLAB_BUFFERS[count] = slab.baseBuffer;
         }
-        arr[slabId - 1] = slab.bytes;
-        SLAB_BYTES = arr;
         SLAB_COUNT = slabId;
-        notifySlabRegistry(slabId - 1, slab.bytes);
-        return claim(slab, slabId, 0, allocSize);
-    }
-
-    private static long claim(Slab slab, int slabId, int offset, int size) {
-        int available = slab.free.remove(offset);
-        if (available > size) {
-            slab.free.put(offset + size, available - size);
-        }
-        slab.used.put(offset, size);
-        return address(slabId, offset);
+        notifySlabRegistry(count, slab.bytes);
+        int off = slab.tryClaim(allocSize);
+        return address(slabId, off);
     }
 
     public static long calloc(int size) {
@@ -305,14 +457,7 @@ public final class MemoryArena {
     }
 
     private static void recycle(Slab slab, int offset, int size) {
-        var previous = slab.free.lowerEntry(offset);
-        if (previous != null && previous.getKey() + previous.getValue() == offset) {
-            offset = previous.getKey();
-            size += slab.free.remove(offset);
-        }
-        Integer nextSize = slab.free.remove(offset + size);
-        slab.free.put(offset, size + (nextSize == null ? 0 : nextSize));
-        slab.maxFreeHint = Integer.MAX_VALUE;
+        slab.recycleExtent(offset, size);
     }
 
     public static synchronized long realloc(long addr, int size) {
@@ -334,13 +479,8 @@ public final class MemoryArena {
             return addr;
         }
         int next = offset + oldSize;
-        Integer available = slab.free.get(next);
         int growth = newSize - oldSize;
-        if (available != null && available >= growth) {
-            slab.free.remove(next);
-            if (available > growth) {
-                slab.free.put(next + growth, available - growth);
-            }
+        if (slab.tryGrowNext(next, growth)) {
             slab.used.put(offset, newSize);
             return addr;
         }
