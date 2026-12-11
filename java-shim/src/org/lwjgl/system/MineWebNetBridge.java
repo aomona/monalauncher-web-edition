@@ -40,4 +40,14 @@ public final class MineWebNetBridge {
     public static native int socketLocalPort(int chId);
 
     public static native byte[] socketLastError(int chId);
+
+    public static native int serverSocketCreate();
+
+    public static native int serverSocketBind(int chId, byte[] hostUtf8, int port, int backlog);
+
+    public static native int serverSocketAccept(int chId);
+
+    public static native void serverSocketClose(int chId);
+
+    public static native int serverSocketLocalPort(int chId);
 }

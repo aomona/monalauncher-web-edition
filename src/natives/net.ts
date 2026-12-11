@@ -1,6 +1,14 @@
 import { L } from '../i18n';
 import { asLongNumber, decodeUtf8Slice, encodeUtf8Int8, type NativeRegistry } from './contracts';
 import {
+  createLoopbackSab,
+  isLoopbackTargetAddress,
+  LOOPBACK_DEFAULT_PORT,
+  LoopbackEndpoint,
+  type LoopbackPortMessage,
+  type LoopbackWakeSink,
+} from './loopbackNet';
+import {
   NET_RX_RING_HDR_BYTES,
   NET_RX_RING_CAP,
   NET_RX_RING_MASK,
@@ -42,12 +50,15 @@ declare global {
   var __mwCheerpOS: CheerpOSInternals | undefined;
   var __mwNetStats: MineWebNetStats | undefined;
   var __mwNetWorkerActive: boolean | undefined;
+  var __mwLoopbackActive: boolean | undefined;
 }
 
 const OP_READ = 1;
 const OP_WRITE = 4;
 const OP_CONNECT = 8;
+const OP_ACCEPT = 16;
 const WS_WRITE_HIGH_WATERMARK = 2 * 1024 * 1024;
+const EARLY_CONNECT_TIMEOUT_MS = 120_000;
 
 interface SelectorState {
   id: number;
@@ -79,6 +90,31 @@ interface WsChannelState {
   rxHdr: Int32Array | null;
   rxData: Uint8Array | null;
   resolvedHostPort: string;
+  loopback: LoopbackEndpoint | null;
+  loopbackConnId: number;
+  loopbackPort: MessagePort | null;
+}
+
+interface PendingLoopbackAccept {
+  connId: number;
+  clientPort: number;
+  targetPort: number;
+  sab: SharedArrayBuffer;
+}
+
+interface PendingEarlyLoopbackConnect extends PendingLoopbackAccept {
+  timer: number;
+}
+
+interface LoopbackServerState {
+  id: number;
+  host: string;
+  port: number;
+  bound: boolean;
+  closed: boolean;
+  backlog: number;
+  acceptQueue: PendingLoopbackAccept[];
+  selectors: Set<SelectorState>;
 }
 
 let activeNetConfig: MineWebNetConfig = {
@@ -95,6 +131,19 @@ let nextLocalPort = 49152;
 
 const selectors = new Map<number, SelectorState>();
 const channels = new Map<number, WsChannelState>();
+const serverChannels = new Map<number, LoopbackServerState>();
+
+// Dual-JVM in-memory SAB loopback control-plane state
+let loopbackClientPort: MessagePort | null = null;
+let loopbackClientServerPort = LOOPBACK_DEFAULT_PORT;
+let nextLoopbackConnId = 1;
+const loopbackClientByConnId = new Map<number, WsChannelState>();
+
+let loopbackServerPort: MessagePort | null = null;
+let loopbackServerAcceptingEarly = true;
+let loopbackServerListeningCb: ((host: string, port: number) => void) | null = null;
+const loopbackServerByConnId = new Map<number, WsChannelState>();
+const pendingEarlyConnects: PendingEarlyLoopbackConnect[] = [];
 
 function allocLocalPort(): number {
   const port = nextLocalPort++;
@@ -161,6 +210,33 @@ export function patchCheerpOSSource(source: string): {
 
   // Dedicated Worker lacks `window`; CheerpOS builds HTTP URLs via `window.location.protocol`.
   code = code.replace('window.location.protocol', 'globalThis.location.protocol');
+
+  // Allow serverWorker to scope relative paths (eula.txt, server.properties) to its working dir
+  // without altering default CheerpOS behavior when self.__mwCheerpOSCwd is unset.
+  const cwdAnchorRe = /\/\/ TODO: Support cwd\r?\n([ \t]*)newParts\.unshift\("files"\);/;
+  if (cwdAnchorRe.test(code)) {
+    code = code.replace(
+      cwdAnchorRe,
+      '// Support optional per-worker cwd override (self.__mwCheerpOSCwd)\n' +
+        '$1var _mwCwd = self.__mwCheerpOSCwd;\n' +
+        '$1if (_mwCwd) {\n' +
+        '$1  var _cwdParts = _mwCwd.split("/").filter(Boolean);\n' +
+        '$1  for (var _ci = _cwdParts.length - 1; _ci >= 0; _ci--) newParts.unshift(_cwdParts[_ci]);\n' +
+        '$1} else {\n' +
+        '$1  newParts.unshift("files");\n' +
+        '$1}',
+    );
+  }
+
+  // Allow serverWorker to feed graceful console commands (e.g. "stop\n") to DedicatedServer stdin
+  // when self.__mwConsoleIn is registered; no-op when unset (gameWorker / Main Thread).
+  const conReadRe = /function conReadAsync\(fileData, fileOffset, buf, off, len, flags, cb\)\r?\n\{\r?\n\tif\(!fileData\.inCallback\)\r?\n\t\treturn;/;
+  if (conReadRe.test(code)) {
+    code = code.replace(
+      conReadRe,
+      'function conReadAsync(fileData, fileOffset, buf, off, len, flags, cb)\n{\n\tif(!fileData.inCallback){\n\t\tif(typeof self.__mwConsoleIn==="function")return self.__mwConsoleIn(buf,off,len,cb);\n\t\treturn;\n\t}',
+    );
+  }
 
   return { code, patchedDns, patchedInternalWake: false };
 }
@@ -308,6 +384,9 @@ export async function fetchJavaHttp(
 
 function canWriteNow(ch: WsChannelState): boolean {
   if (ch.state !== 'open' || ch.txShutdown) return false;
+  if (ch.loopback) {
+    return ch.loopback.canWrite();
+  }
   if (ch.worker) {
     return ch.rxHdr ? Atomics.load(ch.rxHdr, NET_IDX_TX_PAUSED) === 0 : true;
   }
@@ -319,6 +398,9 @@ function canWriteNow(ch: WsChannelState): boolean {
 }
 
 function hasRxData(ch: WsChannelState): boolean {
+  if (ch.loopback) {
+    return ch.loopback.rxAvailable() > 0;
+  }
   if (ch.rxHdr) {
     if (Atomics.load(ch.rxHdr, NET_IDX_WRITE) !== Atomics.load(ch.rxHdr, NET_IDX_READ)) {
       return true;
@@ -330,12 +412,14 @@ function hasRxData(ch: WsChannelState): boolean {
 function computeReadyOps(ch: WsChannelState, interestOps: number): number {
   if (interestOps === 0) return 0;
   let ready = 0;
-  const isTerminal = ch.state === 'closed' || ch.state === 'error';
+  const lbClosed = ch.loopback ? ch.loopback.isClosed() : false;
+  const lbRxEof = ch.loopback ? ch.loopback.isRxEof() : false;
+  const isTerminal = ch.state === 'closed' || ch.state === 'error' || lbClosed;
 
   if ((interestOps & OP_CONNECT) !== 0 && (ch.state === 'open' || isTerminal)) {
     ready |= OP_CONNECT;
   }
-  if ((interestOps & OP_READ) !== 0 && (hasRxData(ch) || ch.rxShutdown || isTerminal)) {
+  if ((interestOps & OP_READ) !== 0 && (hasRxData(ch) || ch.rxShutdown || lbRxEof || isTerminal)) {
     ready |= OP_READ;
   }
   if (
@@ -347,11 +431,23 @@ function computeReadyOps(ch: WsChannelState, interestOps: number): number {
   return ready;
 }
 
+function computeServerReadyOps(srv: LoopbackServerState, interestOps: number): number {
+  if ((interestOps & OP_ACCEPT) === 0) return 0;
+  if (srv.acceptQueue.length > 0 || srv.closed) {
+    return OP_ACCEPT;
+  }
+  return 0;
+}
+
 function hasAnyReady(sel: SelectorState): boolean {
   for (const [chId, ops] of sel.interests.entries()) {
     if (ops === 0) continue;
     const ch = channels.get(chId);
     if (ch && computeReadyOps(ch, ops) !== 0) {
+      return true;
+    }
+    const srv = serverChannels.get(chId);
+    if (srv && computeServerReadyOps(srv, ops) !== 0) {
       return true;
     }
   }
@@ -366,6 +462,37 @@ function notifyChannelSelectors(ch: WsChannelState): void {
       const wake = sel.waiter;
       sel.waiter = null;
       wake();
+    }
+  }
+}
+
+function notifyServerSelectors(srv: LoopbackServerState): void {
+  for (const sel of srv.selectors) {
+    if (sel.closed || !sel.waiter) continue;
+    const interest = sel.interests.get(srv.id) ?? 0;
+    if (computeServerReadyOps(srv, interest) !== 0) {
+      const wake = sel.waiter;
+      sel.waiter = null;
+      wake();
+    }
+  }
+}
+
+function armLoopbackWaitersForSelector(sel: SelectorState): void {
+  for (const [chId, ops] of sel.interests.entries()) {
+    if (ops === 0) continue;
+    const ch = channels.get(chId);
+    if (!ch || !ch.loopback || ch.state !== 'open') continue;
+    if ((ops & OP_READ) !== 0) {
+      ch.loopback.armReadWait(() => {
+        wakeChannelReaders(ch);
+        notifyChannelSelectors(ch);
+      });
+    }
+    if ((ops & OP_WRITE) !== 0 && !ch.loopback.canWrite()) {
+      ch.loopback.armWriteWait(() => {
+        notifyChannelSelectors(ch);
+      });
     }
   }
 }
@@ -387,6 +514,21 @@ function flushConnectWaiters(ch: WsChannelState, res: number): void {
 }
 
 function readFromChannel(ch: WsChannelState, dst: Int8Array, off: number, len: number): number {
+  if (ch.loopback) {
+    const n = ch.loopback.read(dst, off, len);
+    if (n > 0) {
+      getOrCreateStats().bytesReceived += n;
+      return n;
+    }
+    if (n < 0) {
+      if (ch.loopback.isClosed() && ch.state === 'open') {
+        ch.state = 'closed';
+      }
+      return -1;
+    }
+    return 0;
+  }
+
   if (ch.rxHdr && ch.rxData) {
     const hdr = ch.rxHdr;
     const ring = ch.rxData;
@@ -761,6 +903,282 @@ function ensureNetWorker(): Worker | null {
  * NOTE: Async Promise-returning methods (selectorWait, socketWaitConnect, socketReadBlocking)
  * MUST NOT be marked with `__mwSyncDirect = 1`.
  */
+function setLoopbackActive(active: boolean): void {
+  (globalThis as unknown as { __mwLoopbackActive?: boolean }).__mwLoopbackActive = active;
+}
+
+function findBoundServerForPort(port: number): LoopbackServerState | null {
+  for (const srv of serverChannels.values()) {
+    if (!srv.closed && srv.bound && srv.port === port) {
+      return srv;
+    }
+  }
+  return null;
+}
+
+function createPortWakeSink(port: MessagePort | null): LoopbackWakeSink | null {
+  if (!port) return null;
+  return {
+    sendWake(connId: number, kind: 'rx' | 'tx' | 'close') {
+      try {
+        port.postMessage({ type: 'lbWake', connId, kind } satisfies LoopbackPortMessage);
+      } catch {
+        // Ignore wake errors during shutdown
+      }
+    },
+  };
+}
+
+/**
+ * Attach the client-side Dual-JVM loopback MessagePort inside gameWorker.
+ * While attached, connections to mineweb.local:<port>, 127.0.0.1:<port>, or localhost:<port>
+ * bypass WebSockets completely and stream directly through a full-duplex SharedArrayBuffer ring.
+ */
+export function attachLoopbackClientPort(
+  port: MessagePort,
+  serverPort = LOOPBACK_DEFAULT_PORT,
+): void {
+  detachLoopbackClientPort();
+  loopbackClientPort = port;
+  loopbackClientServerPort = serverPort;
+  setLoopbackActive(true);
+
+  port.onmessage = (ev: MessageEvent<LoopbackPortMessage>) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    const ch = loopbackClientByConnId.get(msg.connId);
+    if (!ch) return;
+    const stats = getOrCreateStats();
+
+    switch (msg.type) {
+      case 'lbAccepted': {
+        if (ch.state !== 'connecting') return;
+        ch.state = 'open';
+        stats.connectionsOpened++;
+        if (!ch.activeCounted) {
+          ch.activeCounted = true;
+          stats.activeSockets++;
+        }
+        ch.loopback?.armReadWait(() => {
+          wakeChannelReaders(ch);
+          notifyChannelSelectors(ch);
+        });
+        flushConnectWaiters(ch, 1);
+        notifyChannelSelectors(ch);
+        break;
+      }
+      case 'lbRefused': {
+        if (ch.state === 'closed') return;
+        const wasConnecting = ch.state === 'connecting';
+        ch.state = 'error';
+        ch.lastError = msg.error || 'Local Dual-JVM server refused connection';
+        stats.connectionsFailed++;
+        stats.lastError = ch.lastError;
+        ch.loopback?.close();
+        ch.loopback?.dispose();
+        ch.loopback = null;
+        loopbackClientByConnId.delete(msg.connId);
+        activeNetConfig.onLog?.('warn', `[Dual-JVM Loopback] ${ch.lastError}`);
+        if (wasConnecting) {
+          flushConnectWaiters(ch, -1);
+        }
+        wakeChannelReaders(ch);
+        notifyChannelSelectors(ch);
+        break;
+      }
+      case 'lbWake': {
+        ch.loopback?.handleExternalWake(msg.kind);
+        wakeChannelReaders(ch);
+        notifyChannelSelectors(ch);
+        break;
+      }
+    }
+  };
+  port.start();
+}
+
+export function isLoopbackClientAttached(): boolean {
+  return loopbackClientPort !== null;
+}
+
+export function detachLoopbackClientPort(): void {
+  if (loopbackClientPort) {
+    loopbackClientPort.onmessage = null;
+    try {
+      loopbackClientPort.close();
+    } catch {
+      // Ignore close failure
+    }
+    loopbackClientPort = null;
+  }
+  for (const [connId, ch] of loopbackClientByConnId) {
+    const wasConnecting = ch.state === 'connecting';
+    ch.loopback?.close();
+    ch.loopback?.dispose();
+    ch.loopback = null;
+    if (ch.state !== 'closed') {
+      ch.state = wasConnecting ? 'error' : 'closed';
+      ch.lastError = 'Local Dual-JVM server disconnected';
+      if (ch.activeCounted) {
+        ch.activeCounted = false;
+        getOrCreateStats().activeSockets = Math.max(0, getOrCreateStats().activeSockets - 1);
+      }
+      if (wasConnecting) flushConnectWaiters(ch, -1);
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+    }
+    loopbackClientByConnId.delete(connId);
+  }
+  setLoopbackActive(false);
+}
+
+/**
+ * Attach the server-side Dual-JVM loopback MessagePort inside serverWorker.
+ * Incoming `lbConnect` handshakes are routed straight into the bound MineWebServerSocketChannel's
+ * accept queue (or buffered cleanly while DedicatedServer is still finishing startup).
+ */
+export function attachLoopbackServerPort(
+  port: MessagePort,
+  options?: { onListening?: (host: string, port: number) => void },
+): void {
+  detachLoopbackServerPort('Replacing loopback server port');
+  loopbackServerPort = port;
+  loopbackServerAcceptingEarly = true;
+  loopbackServerListeningCb = options?.onListening ?? null;
+  setLoopbackActive(true);
+
+  port.onmessage = (ev: MessageEvent<LoopbackPortMessage>) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'lbConnect') {
+      const srv = findBoundServerForPort(msg.targetPort);
+      if (srv) {
+        if (srv.acceptQueue.length >= Math.max(16, srv.backlog)) {
+          port.postMessage({
+            type: 'lbRefused',
+            connId: msg.connId,
+            error: `Local server backlog full on port ${msg.targetPort}`,
+          } satisfies LoopbackPortMessage);
+          return;
+        }
+        srv.acceptQueue.push({
+          connId: msg.connId,
+          clientPort: msg.clientPort,
+          targetPort: msg.targetPort,
+          sab: msg.sab,
+        });
+        port.postMessage({ type: 'lbAccepted', connId: msg.connId } satisfies LoopbackPortMessage);
+        notifyServerSelectors(srv);
+        return;
+      }
+
+      if (loopbackServerAcceptingEarly) {
+        // Server JVM is still booting; hold handshake cleanly until DedicatedServer binds port
+        const pendingItem: PendingEarlyLoopbackConnect = {
+          connId: msg.connId,
+          clientPort: msg.clientPort,
+          targetPort: msg.targetPort,
+          sab: msg.sab,
+          timer: globalThis.setTimeout(() => {
+            const idx = pendingEarlyConnects.indexOf(pendingItem);
+            if (idx !== -1) {
+              pendingEarlyConnects.splice(idx, 1);
+              try {
+                port.postMessage({
+                  type: 'lbRefused',
+                  connId: pendingItem.connId,
+                  error: `Timed out waiting for local server to bind port ${pendingItem.targetPort}`,
+                } satisfies LoopbackPortMessage);
+              } catch {
+                // Ignore post failure on shutdown
+              }
+            }
+          }, EARLY_CONNECT_TIMEOUT_MS) as unknown as number,
+        };
+        pendingEarlyConnects.push(pendingItem);
+        activeNetConfig.onLog?.(
+          'info',
+          `[Dual-JVM Loopback] Queued client connect (connId=${msg.connId}) while server initializes port ${msg.targetPort}`,
+        );
+        return;
+      }
+
+      port.postMessage({
+        type: 'lbRefused',
+        connId: msg.connId,
+        error: `No local Dual-JVM server listening on port ${msg.targetPort}`,
+      } satisfies LoopbackPortMessage);
+      return;
+    }
+
+    if (msg.type === 'lbWake') {
+      const ch = loopbackServerByConnId.get(msg.connId);
+      if (ch) {
+        ch.loopback?.handleExternalWake(msg.kind);
+        wakeChannelReaders(ch);
+        notifyChannelSelectors(ch);
+      }
+    }
+  };
+  port.start();
+}
+
+export function detachLoopbackServerPort(reason = 'Local Dual-JVM server stopped'): void {
+  loopbackServerAcceptingEarly = false;
+  loopbackServerListeningCb = null;
+  while (pendingEarlyConnects.length > 0) {
+    const item = pendingEarlyConnects.shift()!;
+    globalThis.clearTimeout(item.timer);
+    try {
+      loopbackServerPort?.postMessage({
+        type: 'lbRefused',
+        connId: item.connId,
+        error: reason,
+      } satisfies LoopbackPortMessage);
+    } catch {
+      // Ignore post error
+    }
+  }
+  for (const srv of serverChannels.values()) {
+    srv.closed = true;
+    while (srv.acceptQueue.length > 0) {
+      const queued = srv.acceptQueue.shift()!;
+      try {
+        loopbackServerPort?.postMessage({
+          type: 'lbRefused',
+          connId: queued.connId,
+          error: reason,
+        } satisfies LoopbackPortMessage);
+      } catch {
+        // Ignore post error
+      }
+    }
+    notifyServerSelectors(srv);
+  }
+  for (const [connId, ch] of loopbackServerByConnId) {
+    ch.loopback?.close();
+    ch.loopback?.dispose();
+    ch.loopback = null;
+    if (ch.state !== 'closed') {
+      ch.state = 'closed';
+      wakeChannelReaders(ch);
+      notifyChannelSelectors(ch);
+    }
+    loopbackServerByConnId.delete(connId);
+  }
+  if (loopbackServerPort) {
+    loopbackServerPort.onmessage = null;
+    try {
+      loopbackServerPort.close();
+    } catch {
+      // Ignore close failure
+    }
+    loopbackServerPort = null;
+  }
+  setLoopbackActive(false);
+}
+
 export function createNetNatives(): NativeRegistry {
   const stats = getOrCreateStats();
   let txScratch = new Uint8Array(65536);
@@ -785,6 +1203,7 @@ export function createNetNatives(): NativeRegistry {
       sel.closed = true;
       for (const chId of sel.interests.keys()) {
         channels.get(chId)?.selectors.delete(sel);
+        serverChannels.get(chId)?.selectors.delete(sel);
       }
       sel.interests.clear();
       if (sel.waiter) {
@@ -803,11 +1222,13 @@ export function createNetNatives(): NativeRegistry {
     ): void {
       const sel = selectors.get(selectorId);
       const ch = channels.get(chId);
+      const srv = ch ? undefined : serverChannels.get(chId);
       if (!sel || sel.closed) return;
 
       if (interestOps === 0) {
         sel.interests.delete(chId);
         ch?.selectors.delete(sel);
+        srv?.selectors.delete(sel);
         return;
       }
 
@@ -815,6 +1236,13 @@ export function createNetNatives(): NativeRegistry {
       if (ch) {
         ch.selectors.add(sel);
         if (sel.waiter && computeReadyOps(ch, interestOps) !== 0) {
+          const wake = sel.waiter;
+          sel.waiter = null;
+          wake();
+        }
+      } else if (srv) {
+        srv.selectors.add(sel);
+        if (sel.waiter && computeServerReadyOps(srv, interestOps) !== 0) {
           const wake = sel.waiter;
           sel.waiter = null;
           wake();
@@ -850,12 +1278,23 @@ export function createNetNatives(): NativeRegistry {
         if (count >= cap) break;
         if (ops === 0) continue;
         const ch = channels.get(chId);
-        if (!ch) continue;
-        const ready = computeReadyOps(ch, ops);
-        if (ready !== 0) {
-          chIdsOut[count] = chId | 0;
-          readyOpsOut[count] = ready | 0;
-          count++;
+        if (ch) {
+          const ready = computeReadyOps(ch, ops);
+          if (ready !== 0) {
+            chIdsOut[count] = chId | 0;
+            readyOpsOut[count] = ready | 0;
+            count++;
+          }
+          continue;
+        }
+        const srv = serverChannels.get(chId);
+        if (srv) {
+          const ready = computeServerReadyOps(srv, ops);
+          if (ready !== 0) {
+            chIdsOut[count] = chId | 0;
+            readyOpsOut[count] = ready | 0;
+            count++;
+          }
         }
       }
       return count;
@@ -912,6 +1351,8 @@ export function createNetNatives(): NativeRegistry {
         const onWake = (): void => finish(1);
         sel.waiter = onWake;
 
+        armLoopbackWaitersForSelector(sel);
+
         if (sel.woken) {
           sel.woken = false;
           finish(1);
@@ -951,6 +1392,9 @@ export function createNetNatives(): NativeRegistry {
         rxHdr: null,
         rxData: null,
         resolvedHostPort: '',
+        loopback: null,
+        loopbackConnId: 0,
+        loopbackPort: null,
       });
       return id;
     },
@@ -971,6 +1415,47 @@ export function createNetNatives(): NativeRegistry {
           ? (window as unknown as { __mwCheerpOS?: CheerpOSInternals }).__mwCheerpOS
           : undefined);
       const resolvedHost = cheerpOs?.localDnsResolver?.reverseLookup(rawHost) || rawHost;
+
+      // Dual-JVM zero-copy SharedArrayBuffer loopback interception
+      if (loopbackClientPort && isLoopbackTargetAddress(resolvedHost, port, loopbackClientServerPort)) {
+        const connId = nextLoopbackConnId++;
+        let sab: SharedArrayBuffer;
+        try {
+          sab = createLoopbackSab(connId, ch.localPort, port);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ch.state = 'error';
+          ch.lastError = msg;
+          stats.connectionsFailed++;
+          stats.lastError = msg;
+          activeNetConfig.onLog?.('error', `[Dual-JVM Loopback] ${msg}`);
+          notifyChannelSelectors(ch);
+          return -1;
+        }
+        const wakeSink = createPortWakeSink(loopbackClientPort);
+        const ep = new LoopbackEndpoint(sab, 'client', { wakeSink });
+        ch.loopback = ep;
+        ch.loopbackConnId = connId;
+        ch.loopbackPort = loopbackClientPort;
+        ch.state = 'connecting';
+        ch.lastError = null;
+        ch.resolvedHostPort = `${resolvedHost}:${port}`;
+        stats.lastTarget = `loopback://${resolvedHost}:${port}`;
+        loopbackClientByConnId.set(connId, ch);
+        activeNetConfig.onLog?.(
+          'info',
+          `[Dual-JVM Loopback] Connecting ${resolvedHost}:${port} over zero-copy SAB ring (connId=${connId})`,
+        );
+        loopbackClientPort.postMessage({
+          type: 'lbConnect',
+          connId,
+          clientPort: ch.localPort,
+          targetPort: port,
+          sab,
+        } satisfies LoopbackPortMessage);
+        return 0;
+      }
+
       const wsInfo = buildWebSocketCandidates(resolvedHost, port);
 
       if ('error' in wsInfo) {
@@ -1179,6 +1664,12 @@ export function createNetNatives(): NativeRegistry {
         if (res !== 0) {
           return res;
         }
+        if (ch.loopback) {
+          ch.loopback.armReadWait(() => {
+            wakeChannelReaders(ch);
+            notifyChannelSelectors(ch);
+          });
+        }
         await new Promise<void>((resolve) => {
           ch.readWaiters.push(resolve);
         });
@@ -1197,6 +1688,22 @@ export function createNetNatives(): NativeRegistry {
         return -1;
       }
       if (len <= 0) return 0;
+
+      if (ch.loopback) {
+        const written = ch.loopback.write(src, off, len);
+        if (written > 0) {
+          stats.bytesSent += written;
+          return written;
+        }
+        if (written === 0) {
+          ch.loopback.armWriteWait(() => notifyChannelSelectors(ch));
+          return 0;
+        }
+        if (ch.loopback.isClosed()) {
+          ch.state = 'closed';
+        }
+        return -1;
+      }
 
       if (ch.worker) {
         if (ch.rxHdr && Atomics.load(ch.rxHdr, NET_IDX_TX_PAUSED) !== 0) {
@@ -1235,8 +1742,14 @@ export function createNetNatives(): NativeRegistry {
     Java_org_lwjgl_system_MineWebNetBridge_socketShutdown(_lib: unknown, chId: number, how: number): void {
       const ch = channels.get(chId);
       if (!ch) return;
-      if (how === 0 || how === 2) ch.rxShutdown = true;
-      if (how === 1 || how === 2) ch.txShutdown = true;
+      if (how === 0 || how === 2) {
+        ch.rxShutdown = true;
+        ch.loopback?.shutdownInput();
+      }
+      if (how === 1 || how === 2) {
+        ch.txShutdown = true;
+        ch.loopback?.shutdownOutput();
+      }
       if (ch.worker) {
         ch.worker.postMessage({ type: 'shutdown', chId, how } satisfies NetWorkerReq);
       }
@@ -1262,6 +1775,19 @@ export function createNetNatives(): NativeRegistry {
       if (ch.activeCounted) {
         ch.activeCounted = false;
         stats.activeSockets = Math.max(0, stats.activeSockets - 1);
+      }
+      if (ch.loopback) {
+        const lbRole = ch.loopback.role;
+        const connId = ch.loopbackConnId;
+        ch.loopback.close();
+        ch.loopback.dispose();
+        ch.loopback = null;
+        ch.loopbackPort = null;
+        if (lbRole === 'client') {
+          loopbackClientByConnId.delete(connId);
+        } else {
+          loopbackServerByConnId.delete(connId);
+        }
       }
       if (ch.worker) {
         ch.worker.postMessage({ type: 'close', chId } satisfies NetWorkerReq);
@@ -1299,6 +1825,166 @@ export function createNetNatives(): NativeRegistry {
     Java_org_lwjgl_system_MineWebNetBridge_socketLastError(_lib: unknown, chId: number): Int8Array | null {
       const msg = channels.get(chId)?.lastError;
       return msg ? encodeUtf8Int8(msg) : null;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_serverSocketCreate(_lib: unknown): number {
+      const id = nextChannelId++;
+      serverChannels.set(id, {
+        id,
+        host: '127.0.0.1',
+        port: 0,
+        bound: false,
+        closed: false,
+        backlog: 50,
+        acceptQueue: [],
+        selectors: new Set(),
+      });
+      return id;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_serverSocketBind(
+      _lib: unknown,
+      chId: number,
+      hostUtf8: Int8Array | null,
+      port: number,
+      backlog: number,
+    ): number {
+      const srv = serverChannels.get(chId);
+      if (!srv || srv.closed || srv.bound) return -1;
+      const host = decodeUtf8Slice(hostUtf8).trim() || '127.0.0.1';
+      const boundPort = port > 0 ? port : LOOPBACK_DEFAULT_PORT;
+      if (findBoundServerForPort(boundPort) !== null) {
+        return -1;
+      }
+      srv.host = host;
+      srv.port = boundPort;
+      srv.backlog = Math.max(1, backlog || 50);
+      srv.bound = true;
+
+      activeNetConfig.onLog?.(
+        'info',
+        `[Dual-JVM Loopback] ServerSocketChannel listening on ${srv.host}:${srv.port} (SAB loopback)`,
+      );
+
+      // Deliver any client connections queued while the server JVM was booting (FIFO order)
+      const remainingEarly: PendingEarlyLoopbackConnect[] = [];
+      for (const item of pendingEarlyConnects) {
+        if (item.targetPort === boundPort) {
+          globalThis.clearTimeout(item.timer);
+          srv.acceptQueue.push({
+            connId: item.connId,
+            clientPort: item.clientPort,
+            targetPort: item.targetPort,
+            sab: item.sab,
+          });
+          try {
+            loopbackServerPort?.postMessage({
+              type: 'lbAccepted',
+              connId: item.connId,
+            } satisfies LoopbackPortMessage);
+          } catch {
+            // Ignore post failure on shutdown
+          }
+        } else {
+          remainingEarly.push(item);
+        }
+      }
+      pendingEarlyConnects.length = 0;
+      for (const rem of remainingEarly) {
+        pendingEarlyConnects.push(rem);
+      }
+
+      if (srv.acceptQueue.length > 0) {
+        notifyServerSelectors(srv);
+      }
+      loopbackServerListeningCb?.(srv.host, srv.port);
+      return boundPort;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_serverSocketAccept(_lib: unknown, chId: number): number {
+      const srv = serverChannels.get(chId);
+      if (!srv || srv.closed) return -1;
+      if (srv.acceptQueue.length === 0) return 0;
+
+      const item = srv.acceptQueue.shift()!;
+      const wakeSink = createPortWakeSink(loopbackServerPort);
+      let ep: LoopbackEndpoint;
+      try {
+        ep = new LoopbackEndpoint(item.sab, 'server', { wakeSink });
+      } catch {
+        return 0;
+      }
+
+      const childId = nextChannelId++;
+      const childCh: WsChannelState = {
+        id: childId,
+        state: 'open',
+        ws: null,
+        chunks: [],
+        chunksHead: 0,
+        queuedBytes: 0,
+        rxShutdown: false,
+        txShutdown: false,
+        localPort: srv.port,
+        lastError: null,
+        connectWaiters: [],
+        readWaiters: [],
+        selectors: new Set(),
+        backpressureTimer: null,
+        activeCounted: true,
+        worker: null,
+        rxSab: null,
+        rxHdr: null,
+        rxData: null,
+        resolvedHostPort: `127.0.0.1:${item.clientPort}`,
+        loopback: ep,
+        loopbackConnId: item.connId,
+        loopbackPort: loopbackServerPort,
+      };
+      channels.set(childId, childCh);
+      loopbackServerByConnId.set(item.connId, childCh);
+      stats.connectionsOpened++;
+      stats.activeSockets++;
+      stats.lastTarget = `loopback-accept://127.0.0.1:${item.clientPort}`;
+      ep.armReadWait(() => {
+        wakeChannelReaders(childCh);
+        notifyChannelSelectors(childCh);
+      });
+      activeNetConfig.onLog?.(
+        'info',
+        `[Dual-JVM Loopback] Accepted client connection (connId=${item.connId}, childChId=${childId})`,
+      );
+      return childId;
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_serverSocketClose(_lib: unknown, chId: number): void {
+      const srv = serverChannels.get(chId);
+      if (!srv) return;
+      srv.closed = true;
+      srv.bound = false;
+      while (srv.acceptQueue.length > 0) {
+        const queued = srv.acceptQueue.shift()!;
+        try {
+          loopbackServerPort?.postMessage({
+            type: 'lbRefused',
+            connId: queued.connId,
+            error: 'Local Dual-JVM server socket closed',
+          } satisfies LoopbackPortMessage);
+        } catch {
+          // Ignore post error
+        }
+      }
+      notifyServerSelectors(srv);
+      for (const sel of srv.selectors) {
+        sel.interests.delete(chId);
+      }
+      srv.selectors.clear();
+      serverChannels.delete(chId);
+    },
+
+    Java_org_lwjgl_system_MineWebNetBridge_serverSocketLocalPort(_lib: unknown, chId: number): number {
+      const srv = serverChannels.get(chId);
+      return srv && srv.bound ? srv.port : -1;
     },
 
     Java_sun_nio_ch_UnixDispatcher_init(_lib: unknown): void {},

@@ -113,3 +113,43 @@ export function onLocaleChange(listener: LocaleListener): () => void {
 export function L(ja: string, en: string): string {
   return currentLocale === 'en' ? en : ja;
 }
+
+export interface DualJvmLabels {
+  title: string;
+  description: string;
+  unsupportedHint: string;
+  mainThreadHint: string;
+  demoModeHint: string;
+  optionOff: string;
+  optionOn: string;
+  chipActive: string;
+}
+
+/** Localized JA/EN strings for the opt-in Dual-JVM Local Server mode. */
+export function getDualJvmLabels(): DualJvmLabels {
+  return {
+    title: L(
+      'Dual-JVM ローカルサーバー (Beta / 8GB+ RAM)',
+      'Dual-JVM Local Server (Beta / 8GB+ RAM)',
+    ),
+    description: L(
+      'クライアントと別スレッドで専用サーバー JVM を起動し、ゼロコピー SAB ループバックで接続します（既定: OFF）。',
+      'Runs a separate headless Dedicated Server JVM over zero-copy SAB loopback (default: OFF).',
+    ),
+    unsupportedHint: L(
+      '未対応: Cross-Origin Isolation (SharedArrayBuffer) と Dedicated Worker が必要です。',
+      'Unavailable: requires Cross-Origin Isolation (SharedArrayBuffer) and Dedicated Worker.',
+    ),
+    mainThreadHint: L(
+      '実行スレッドを Auto または Dedicated Worker に変更すると有効化できます。',
+      'Switch Execution Thread to Auto or Dedicated Worker to enable.',
+    ),
+    demoModeHint: L(
+      'デモモードでは Single-JVM で起動します（Offline または Microsoft アカウントで有効）。',
+      'Demo mode launches in Single-JVM (switch to Offline or Microsoft account to connect).',
+    ),
+    optionOff: L('OFF (Single-JVM / 既定)', 'OFF (Single-JVM / Default)'),
+    optionOn: L('ON (Dual-JVM Beta)', 'ON (Dual-JVM Beta)'),
+    chipActive: L('Dual-JVM ローカル', 'Dual-JVM Local'),
+  };
+}
