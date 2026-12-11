@@ -706,8 +706,8 @@ export function createLauncherView(
 
           <section id="ml-progress-section" class="ml-progress-section is-hidden" aria-label="Download Progress">
             <div class="ml-progress-meta">
-              <span id="ml-progress-file" class="ml-muted ml-mono">${L('待機中...', 'Idle...')}</span>
-              <div style="display:flex;align-items:center;gap:10px;">
+              <span id="ml-progress-file" class="ml-muted ml-mono ml-progress-file">${L('待機中...', 'Idle...')}</span>
+              <div class="ml-progress-right">
                 <span id="ml-progress-numbers" class="ml-caption ml-mono ml-tabular">0%</span>
                 <button id="ml-abort-btn" type="button" class="ml-btn ml-btn-danger ml-btn-sm is-hidden">
                   ${L('中止', 'Cancel')}
@@ -1440,7 +1440,9 @@ export function createLauncherView(
 
       progressFillEl.style.width = `${pct}%`;
       progressTrackEl.setAttribute('aria-valuenow', String(pct));
-      progressFileEl.textContent = progress.message || progress.currentFile;
+      const label = progress.message || progress.currentFile;
+      progressFileEl.textContent = label;
+      progressFileEl.title = label;
 
       const bytesPart =
         progress.totalBytes > 0
