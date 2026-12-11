@@ -42,6 +42,10 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         this.transientMemory = new WebGpuTransientMemory(device);
     }
 
+    void flushTransientUploads() {
+        transientMemory.flushPendingUploads();
+    }
+
     void flushActivePass() {
         if (activePass != null) {
             activePass.finish();
@@ -64,6 +68,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     @Override
     public void submit() {
         flushActivePass();
+        transientMemory.flushPendingUploads();
         WebGpuBridge.submitEncoder();
         drainCompletedReadbacks();
         transientMemory.reset();
@@ -211,6 +216,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         int aw = activePassArea != null ? activePassArea.width() : 0;
         int ah = activePassArea != null ? activePassArea.height() : 0;
 
+        transientMemory.flushPendingUploads();
         WebGpuBridge.beginRenderPassFast(
             colorCount,
             passColorViewIds,
@@ -274,6 +280,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     @Override
     public void writeToBuffer(GpuBufferSlice destination, ByteBuffer data) {
         flushActivePass();
+        transientMemory.flushPendingUploads();
         if (destination == null || data == null) return;
         int len = data.remaining();
         if (len <= 0) return;
@@ -292,6 +299,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     @Override
     public void copyToBuffer(GpuBufferSlice source, GpuBufferSlice target) {
         flushActivePass();
+        transientMemory.flushPendingUploads();
         if (source == null || target == null) return;
         WebGpuBuffer s = (WebGpuBuffer) source.buffer();
         WebGpuBuffer d = (WebGpuBuffer) target.buffer();
@@ -344,6 +352,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         int arrayLayer
     ) {
         flushActivePass();
+        transientMemory.flushPendingUploads();
         if (source == null || !(destination instanceof WebGpuTexture tex)) return;
         WebGpuBuffer buf = (WebGpuBuffer) source.buffer();
         int bpp = tex.getFormat().blockSize();
@@ -376,6 +385,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
         int height
     ) {
         flushActivePass();
+        transientMemory.flushPendingUploads();
         if (!(source instanceof WebGpuTexture tex) || !(destination instanceof WebGpuBuffer buf)) {
             return;
         }
@@ -406,6 +416,7 @@ public final class WebGpuCommandEncoder implements CommandEncoderBackend {
     @Override
     public GpuFence createFence() {
         flushActivePass();
+        transientMemory.flushPendingUploads();
         WebGpuBridge.submitEncoder();
         drainCompletedReadbacks();
         return new WebGpuFence();

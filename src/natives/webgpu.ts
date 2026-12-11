@@ -25,10 +25,1318 @@ const OP_SET_VIEWPORT = 11;
 const OP_DRAW_INDIRECT = 12;
 const OP_DRAW_INDEXED_INDIRECT = 13;
 const OP_PUSH_CONSTANTS = 14;
+export const OP_MULTI_DRAW_INDEXED = 15;
+export const OP_MULTI_DRAW = 16;
 const PUSH_CONST_BINDING = 30;
 const PUSH_CONST_RING_SIZE = 262144;
 const PUSH_CONST_SLICE_SIZE = 256;
 const MAX_UNIFORM_SLOTS = 32;
+const BG_MRU_SIZE = 4;
+const MAX_BIND_GROUPS_PER_PIPE = 128;
+
+// SharedArrayBuffer zero-copy command & staging ring layout shared between webgpuProxy.ts and renderWorker.ts
+export const WEBGPU_SAB_HDR_BYTES = 64;
+export const WEBGPU_SAB_CMD_WORDS = 262144; // 1 MiB Int32 command ring
+export const WEBGPU_SAB_CMD_BYTES = WEBGPU_SAB_CMD_WORDS * 4;
+export const WEBGPU_SAB_DATA_OFFSET = WEBGPU_SAB_HDR_BYTES + WEBGPU_SAB_CMD_BYTES;
+export const WEBGPU_SAB_DATA_BYTES = 8 * 1024 * 1024; // 8 MiB payload staging ring
+export const WEBGPU_SAB_TOTAL_BYTES = WEBGPU_SAB_DATA_OFFSET + WEBGPU_SAB_DATA_BYTES;
+export const WEBGPU_SAB_MAX_INLINE_DATA = 4 * 1024 * 1024;
+
+export const SAB_HDR_CMD_WRITE = 0;
+export const SAB_HDR_CMD_READ = 1;
+export const SAB_HDR_DATA_WRITE = 2;
+export const SAB_HDR_DATA_READ = 3;
+export const SAB_HDR_WAKE_PENDING = 4;
+export const SAB_HDR_PRODUCER_WAITING = 5;
+export const SAB_HDR_CLOSED = 6;
+
+export const SAB_OP_WRAP = 0;
+export const SAB_OP_CREATE_BUFFER = 1;
+export const SAB_OP_CREATE_BUFFER_BYTES = 2;
+export const SAB_OP_WRITE_BUFFER = 3;
+export const SAB_OP_COPY_BUFFER_TO_BUFFER = 4;
+export const SAB_OP_DESTROY_BUFFER = 5;
+export const SAB_OP_CREATE_TEXTURE = 6;
+export const SAB_OP_DESTROY_TEXTURE = 7;
+export const SAB_OP_CREATE_TEXTURE_VIEW = 8;
+export const SAB_OP_DESTROY_TEXTURE_VIEW = 9;
+export const SAB_OP_CREATE_SAMPLER = 10;
+export const SAB_OP_DESTROY_SAMPLER = 11;
+export const SAB_OP_WRITE_TEXTURE = 12;
+export const SAB_OP_COPY_BUFFER_TO_TEXTURE = 13;
+export const SAB_OP_COPY_TEXTURE_TO_BUFFER = 14;
+export const SAB_OP_COPY_TEXTURE_TO_TEXTURE = 15;
+export const SAB_OP_DESTROY_PIPELINE = 16;
+export const SAB_OP_CLEAR_COLOR_TEXTURE = 17;
+export const SAB_OP_CLEAR_DEPTH_TEXTURE = 18;
+export const SAB_OP_CLEAR_STENCIL_TEXTURE = 19;
+export const SAB_OP_CLEAR_COLOR_AND_DEPTH = 20;
+export const SAB_OP_BEGIN_RENDER_PASS = 21;
+export const SAB_OP_FLUSH_RENDER_PASS_COMMANDS = 22;
+export const SAB_OP_END_RENDER_PASS = 23;
+export const SAB_OP_SUBMIT_ENCODER = 24;
+export const SAB_OP_CONFIGURE_SURFACE = 25;
+export const SAB_OP_BLIT_SURFACE_FROM_TEXTURE = 26;
+export const SAB_OP_CREATE_QUERY_POOL = 27;
+export const SAB_OP_DESTROY_QUERY_POOL = 28;
+export const SAB_OP_WRITE_TIMESTAMP = 29;
+export const SAB_OP_BARRIER = 30;
+
+const sabF64Scratch = new Float64Array(1);
+const sabI32Scratch = new Int32Array(sabF64Scratch.buffer);
+
+function writeSabF64(cmdI32: Int32Array, pos: number, value: number): void {
+  sabF64Scratch[0] = value;
+  cmdI32[pos] = sabI32Scratch[0];
+  cmdI32[pos + 1] = sabI32Scratch[1];
+}
+
+function readSabF64(cmdI32: Int32Array, pos: number): number {
+  sabI32Scratch[0] = cmdI32[pos];
+  sabI32Scratch[1] = cmdI32[pos + 1];
+  return sabF64Scratch[0];
+}
+
+export interface WebGpuSabRingConfig {
+  cmdWords?: number;
+  dataBytes?: number;
+}
+
+/**
+ * Lock-free Single-Producer / Single-Consumer binary command & payload staging ring buffer
+ * over SharedArrayBuffer for zero-copy gameWorker -> renderWorker WebGPU streaming.
+ */
+export class WebGpuSabWriter {
+  readonly sab: SharedArrayBuffer;
+  readonly hdr: Int32Array;
+  readonly cmdI32: Int32Array;
+  readonly cmdF32: Float32Array;
+  readonly dataU8: Uint8Array;
+  readonly dataI32: Int32Array;
+  readonly cmdWords: number;
+  readonly dataBytes: number;
+  readonly maxInlineData: number;
+
+  private readonly postWake: () => void;
+  private readonly utf8Enc = new TextEncoder();
+  private cmdWrite = 0;
+  private dataWrite = 0;
+  private producedSeq = 0;
+  private unnotifiedCmds = 0;
+  private unnotifiedData = 0;
+
+  constructor(sab: SharedArrayBuffer, postWake: () => void, config?: WebGpuSabRingConfig) {
+    this.sab = sab;
+    this.postWake = postWake;
+    this.cmdWords = config?.cmdWords ?? WEBGPU_SAB_CMD_WORDS;
+    const cmdBytes = this.cmdWords * 4;
+    const dataOffset = WEBGPU_SAB_HDR_BYTES + cmdBytes;
+    this.dataBytes = config?.dataBytes ?? WEBGPU_SAB_DATA_BYTES;
+    this.maxInlineData = Math.min(WEBGPU_SAB_MAX_INLINE_DATA, this.dataBytes >>> 1);
+    this.hdr = new Int32Array(sab, 0, WEBGPU_SAB_HDR_BYTES >>> 2);
+    this.cmdI32 = new Int32Array(sab, WEBGPU_SAB_HDR_BYTES, this.cmdWords);
+    this.cmdF32 = new Float32Array(sab, WEBGPU_SAB_HDR_BYTES, this.cmdWords);
+    this.dataU8 = new Uint8Array(sab, dataOffset, this.dataBytes);
+    this.dataI32 = new Int32Array(sab, dataOffset, this.dataBytes >>> 2);
+  }
+
+  getProducedSeq(): number {
+    return this.producedSeq;
+  }
+
+  isClosed(): boolean {
+    return Atomics.load(this.hdr, SAB_HDR_CLOSED) !== 0;
+  }
+
+  markClosed(): void {
+    Atomics.store(this.hdr, SAB_HDR_CLOSED, 1);
+    Atomics.notify(this.hdr, SAB_HDR_PRODUCER_WAITING);
+  }
+
+  notifyConsumer(): void {
+    this.unnotifiedCmds = 0;
+    this.unnotifiedData = 0;
+    if (Atomics.compareExchange(this.hdr, SAB_HDR_WAKE_PENDING, 0, 1) === 0) {
+      this.postWake();
+    }
+  }
+
+  private waitForSpace(check: () => boolean): boolean {
+    if (check()) return true;
+    while (!check()) {
+      if (Atomics.load(this.hdr, SAB_HDR_CLOSED) !== 0) return false;
+      this.notifyConsumer();
+      Atomics.store(this.hdr, SAB_HDR_PRODUCER_WAITING, 1);
+      if (check()) {
+        Atomics.store(this.hdr, SAB_HDR_PRODUCER_WAITING, 0);
+        return true;
+      }
+      if (Atomics.load(this.hdr, SAB_HDR_CLOSED) !== 0) {
+        Atomics.store(this.hdr, SAB_HDR_PRODUCER_WAITING, 0);
+        return false;
+      }
+      Atomics.wait(this.hdr, SAB_HDR_PRODUCER_WAITING, 1, 2);
+      Atomics.store(this.hdr, SAB_HDR_PRODUCER_WAITING, 0);
+    }
+    return true;
+  }
+
+  reserveData(byteLen: number): { off: number; end: number } | null {
+    if (byteLen <= 0) return { off: -1, end: -1 };
+    const aligned = (byteLen + 7) & ~7;
+    if (aligned > this.maxInlineData || aligned >= this.dataBytes - 8) return null;
+    let outOff = -1;
+    let outEnd = -1;
+    const cap = this.dataBytes;
+    const ok = this.waitForSpace(() => {
+      const w = this.dataWrite;
+      const r = Atomics.load(this.hdr, SAB_HDR_DATA_READ);
+      if (w >= r) {
+        if (r === 0) {
+          if (w + aligned < cap) {
+            outOff = w;
+            outEnd = w + aligned;
+            return true;
+          }
+          return false;
+        }
+        if (w + aligned < cap) {
+          outOff = w;
+          outEnd = w + aligned;
+          return true;
+        }
+        if (w + aligned === cap) {
+          outOff = w;
+          outEnd = 0;
+          return true;
+        }
+        if (aligned < r) {
+          outOff = 0;
+          outEnd = aligned;
+          return true;
+        }
+        return false;
+      } else {
+        if (w + aligned < r) {
+          outOff = w;
+          outEnd = w + aligned;
+          return true;
+        }
+        return false;
+      }
+    });
+    if (!ok) return null;
+    this.dataWrite = outEnd;
+    return { off: outOff, end: outEnd };
+  }
+
+  private reserveCmd(words: number): { pos: number; nextWrite: number; wrapAt: number } | null {
+    const cap = this.cmdWords;
+    if (words <= 0 || words >= cap - 1) return null;
+    let pos = -1;
+    let nextWrite = -1;
+    let wrapAt = -1;
+    const ok = this.waitForSpace(() => {
+      const w = this.cmdWrite;
+      const r = Atomics.load(this.hdr, SAB_HDR_CMD_READ);
+      if (w >= r) {
+        if (r === 0) {
+          if (w + words < cap) {
+            pos = w;
+            nextWrite = w + words;
+            wrapAt = -1;
+            return true;
+          }
+          return false;
+        }
+        if (w + words < cap) {
+          pos = w;
+          nextWrite = w + words;
+          wrapAt = -1;
+          return true;
+        }
+        if (w + words === cap) {
+          pos = w;
+          nextWrite = 0;
+          wrapAt = -1;
+          return true;
+        }
+        if (words < r) {
+          pos = 0;
+          nextWrite = words;
+          wrapAt = w;
+          return true;
+        }
+        return false;
+      } else {
+        if (w + words < r) {
+          pos = w;
+          nextWrite = w + words;
+          wrapAt = -1;
+          return true;
+        }
+        return false;
+      }
+    });
+    if (!ok) return null;
+    return { pos, nextWrite, wrapAt };
+  }
+
+  private commitCmd(nextWrite: number, wrapAt: number, dataBytes: number, wakeNow = false): void {
+    if (wrapAt >= 0) {
+      this.cmdI32[wrapAt] = SAB_OP_WRAP;
+    }
+    this.cmdWrite = nextWrite;
+    this.producedSeq++;
+    Atomics.store(this.hdr, SAB_HDR_DATA_WRITE, this.dataWrite);
+    Atomics.store(this.hdr, SAB_HDR_CMD_WRITE, nextWrite);
+    this.unnotifiedCmds++;
+    this.unnotifiedData += dataBytes;
+    if (wakeNow || this.unnotifiedCmds >= 64 || this.unnotifiedData >= 256 * 1024) {
+      this.notifyConsumer();
+    }
+  }
+
+  writeCreateBuffer(id: number, usage: number, size: number): boolean {
+    const slot = this.reserveCmd(5);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CREATE_BUFFER;
+    this.cmdI32[p + 1] = id;
+    this.cmdI32[p + 2] = usage;
+    writeSabF64(this.cmdI32, p + 3, size);
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeCreateBufferBytes(id: number, usage: number, src: Uint8Array): boolean {
+    const byteLen = src.byteLength;
+    const prevDataWrite = this.dataWrite;
+    const dataSlot = this.reserveData(byteLen);
+    if (!dataSlot) return false;
+    if (byteLen > 0) this.dataU8.set(src, dataSlot.off);
+    const slot = this.reserveCmd(6);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CREATE_BUFFER_BYTES;
+    this.cmdI32[p + 1] = id;
+    this.cmdI32[p + 2] = usage;
+    this.cmdI32[p + 3] = dataSlot.off;
+    this.cmdI32[p + 4] = byteLen;
+    this.cmdI32[p + 5] = dataSlot.end;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, byteLen);
+    return true;
+  }
+
+  writeBuffer(bufId: number, dstOffset: number, src: Uint8Array): boolean {
+    const byteLen = src.byteLength;
+    if (byteLen <= 0) return true;
+    const prevDataWrite = this.dataWrite;
+    const dataSlot = this.reserveData(byteLen);
+    if (!dataSlot) return false;
+    this.dataU8.set(src, dataSlot.off);
+    const slot = this.reserveCmd(7);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_WRITE_BUFFER;
+    this.cmdI32[p + 1] = bufId;
+    writeSabF64(this.cmdI32, p + 2, dstOffset);
+    this.cmdI32[p + 4] = dataSlot.off;
+    this.cmdI32[p + 5] = byteLen;
+    this.cmdI32[p + 6] = dataSlot.end;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, byteLen);
+    return true;
+  }
+
+  writeCopyBufferToBuffer(srcId: number, srcOff: number, dstId: number, dstOff: number, size: number): boolean {
+    const slot = this.reserveCmd(9);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_COPY_BUFFER_TO_BUFFER;
+    this.cmdI32[p + 1] = srcId;
+    this.cmdI32[p + 2] = dstId;
+    writeSabF64(this.cmdI32, p + 3, srcOff);
+    writeSabF64(this.cmdI32, p + 5, dstOff);
+    writeSabF64(this.cmdI32, p + 7, size);
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeSimple1(op: number, arg0: number, wakeNow = false): boolean {
+    const slot = this.reserveCmd(2);
+    if (!slot) return false;
+    this.cmdI32[slot.pos] = op;
+    this.cmdI32[slot.pos + 1] = arg0;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0, wakeNow);
+    return true;
+  }
+
+  writeSimple0(op: number, wakeNow = false): boolean {
+    const slot = this.reserveCmd(1);
+    if (!slot) return false;
+    this.cmdI32[slot.pos] = op;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0, wakeNow);
+    return true;
+  }
+
+  /**
+   * Insert a synchronization barrier in the command ring before posting an out-of-band
+   * postMessage (e.g. compilePipeline, oversized upload, or present). The consumer will not
+   * execute any SAB ops written after this barrier until the matching postMessage consumes it.
+   */
+  writeBarrier(): boolean {
+    const slot = this.reserveCmd(1);
+    if (!slot) return false;
+    this.cmdI32[slot.pos] = SAB_OP_BARRIER;
+    if (slot.wrapAt >= 0) {
+      this.cmdI32[slot.wrapAt] = SAB_OP_WRAP;
+    }
+    this.cmdWrite = slot.nextWrite;
+    Atomics.store(this.hdr, SAB_HDR_DATA_WRITE, this.dataWrite);
+    Atomics.store(this.hdr, SAB_HDR_CMD_WRITE, slot.nextWrite);
+    this.unnotifiedCmds = 0;
+    this.unnotifiedData = 0;
+    return true;
+  }
+
+  writeSimple2(op: number, arg0: number, arg1: number, wakeNow = false): boolean {
+    const slot = this.reserveCmd(3);
+    if (!slot) return false;
+    this.cmdI32[slot.pos] = op;
+    this.cmdI32[slot.pos + 1] = arg0;
+    this.cmdI32[slot.pos + 2] = arg1;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0, wakeNow);
+    return true;
+  }
+
+  writeCreateTexture(
+    id: number,
+    label: string | null,
+    usage: number,
+    formatOrd: number,
+    width: number,
+    height: number,
+    depthOrLayers: number,
+    mipLevels: number,
+  ): boolean {
+    let labelOff = -1;
+    let labelLen = 0;
+    let labelEnd = -1;
+    const prevDataWrite = this.dataWrite;
+    if (label && label.length > 0) {
+      const encoded = this.utf8Enc.encode(label);
+      const dataSlot = this.reserveData(encoded.byteLength);
+      if (!dataSlot) return false;
+      this.dataU8.set(encoded, dataSlot.off);
+      labelOff = dataSlot.off;
+      labelLen = encoded.byteLength;
+      labelEnd = dataSlot.end;
+    }
+    const slot = this.reserveCmd(11);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CREATE_TEXTURE;
+    this.cmdI32[p + 1] = id;
+    this.cmdI32[p + 2] = usage;
+    this.cmdI32[p + 3] = formatOrd;
+    this.cmdI32[p + 4] = width;
+    this.cmdI32[p + 5] = height;
+    this.cmdI32[p + 6] = depthOrLayers;
+    this.cmdI32[p + 7] = mipLevels;
+    this.cmdI32[p + 8] = labelOff;
+    this.cmdI32[p + 9] = labelLen;
+    this.cmdI32[p + 10] = labelEnd;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, labelLen);
+    return true;
+  }
+
+  writeCreateTextureView(id: number, texId: number, baseMipLevel: number, mipLevels: number): boolean {
+    const slot = this.reserveCmd(5);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CREATE_TEXTURE_VIEW;
+    this.cmdI32[p + 1] = id;
+    this.cmdI32[p + 2] = texId;
+    this.cmdI32[p + 3] = baseMipLevel;
+    this.cmdI32[p + 4] = mipLevels;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeCreateSampler(
+    id: number,
+    addrU: number,
+    addrV: number,
+    minFilter: number,
+    magFilter: number,
+    maxAnisotropy: number,
+    maxLod: number,
+  ): boolean {
+    const slot = this.reserveCmd(9);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CREATE_SAMPLER;
+    this.cmdI32[p + 1] = id;
+    this.cmdI32[p + 2] = addrU;
+    this.cmdI32[p + 3] = addrV;
+    this.cmdI32[p + 4] = minFilter;
+    this.cmdI32[p + 5] = magFilter;
+    this.cmdI32[p + 6] = maxAnisotropy;
+    writeSabF64(this.cmdI32, p + 7, maxLod);
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeTexture(
+    texId: number,
+    mipLevel: number,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    srcStride: number,
+    formatOrd: number,
+    src: Uint8Array,
+  ): boolean {
+    const byteLen = src.byteLength;
+    const prevDataWrite = this.dataWrite;
+    const dataSlot = this.reserveData(byteLen);
+    if (!dataSlot) return false;
+    if (byteLen > 0) this.dataU8.set(src, dataSlot.off);
+    const slot = this.reserveCmd(13);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_WRITE_TEXTURE;
+    this.cmdI32[p + 1] = texId;
+    this.cmdI32[p + 2] = mipLevel;
+    this.cmdI32[p + 3] = x;
+    this.cmdI32[p + 4] = y;
+    this.cmdI32[p + 5] = z;
+    this.cmdI32[p + 6] = w;
+    this.cmdI32[p + 7] = h;
+    this.cmdI32[p + 8] = srcStride;
+    this.cmdI32[p + 9] = formatOrd;
+    this.cmdI32[p + 10] = dataSlot.off;
+    this.cmdI32[p + 11] = byteLen;
+    this.cmdI32[p + 12] = dataSlot.end;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, byteLen);
+    return true;
+  }
+
+  writeCopyBufferToTexture(
+    bufId: number,
+    offset: number,
+    bufStride: number,
+    bufHeight: number,
+    texId: number,
+    mipLevel: number,
+    x: number,
+    y: number,
+    z: number,
+    width: number,
+    height: number,
+    depth: number,
+  ): boolean {
+    const slot = this.reserveCmd(14);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_COPY_BUFFER_TO_TEXTURE;
+    this.cmdI32[p + 1] = bufId;
+    writeSabF64(this.cmdI32, p + 2, offset);
+    this.cmdI32[p + 4] = bufStride;
+    this.cmdI32[p + 5] = bufHeight;
+    this.cmdI32[p + 6] = texId;
+    this.cmdI32[p + 7] = mipLevel;
+    this.cmdI32[p + 8] = x;
+    this.cmdI32[p + 9] = y;
+    this.cmdI32[p + 10] = z;
+    this.cmdI32[p + 11] = width;
+    this.cmdI32[p + 12] = height;
+    this.cmdI32[p + 13] = depth;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeCopyTextureToBuffer(
+    texId: number,
+    mipLevel: number,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    d: number,
+    dstBufId: number,
+    dstOffset: number,
+    callbackId: number,
+  ): boolean {
+    const slot = this.reserveCmd(13);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_COPY_TEXTURE_TO_BUFFER;
+    this.cmdI32[p + 1] = texId;
+    this.cmdI32[p + 2] = mipLevel;
+    this.cmdI32[p + 3] = x;
+    this.cmdI32[p + 4] = y;
+    this.cmdI32[p + 5] = z;
+    this.cmdI32[p + 6] = w;
+    this.cmdI32[p + 7] = h;
+    this.cmdI32[p + 8] = d;
+    this.cmdI32[p + 9] = dstBufId;
+    writeSabF64(this.cmdI32, p + 10, dstOffset);
+    this.cmdI32[p + 12] = callbackId;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeCopyTextureToTexture(
+    srcTexId: number,
+    srcMip: number,
+    srcX: number,
+    srcY: number,
+    dstTexId: number,
+    dstMip: number,
+    dstX: number,
+    dstY: number,
+    w: number,
+    h: number,
+  ): boolean {
+    const slot = this.reserveCmd(11);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_COPY_TEXTURE_TO_TEXTURE;
+    this.cmdI32[p + 1] = srcTexId;
+    this.cmdI32[p + 2] = srcMip;
+    this.cmdI32[p + 3] = srcX;
+    this.cmdI32[p + 4] = srcY;
+    this.cmdI32[p + 5] = dstTexId;
+    this.cmdI32[p + 6] = dstMip;
+    this.cmdI32[p + 7] = dstX;
+    this.cmdI32[p + 8] = dstY;
+    this.cmdI32[p + 9] = w;
+    this.cmdI32[p + 10] = h;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeClearColorTexture(texId: number, r: number, g: number, b: number, a: number): boolean {
+    const slot = this.reserveCmd(6);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CLEAR_COLOR_TEXTURE;
+    this.cmdI32[p + 1] = texId;
+    this.cmdF32[p + 2] = r;
+    this.cmdF32[p + 3] = g;
+    this.cmdF32[p + 4] = b;
+    this.cmdF32[p + 5] = a;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeClearDepthTexture(texId: number, depth: number): boolean {
+    const slot = this.reserveCmd(4);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CLEAR_DEPTH_TEXTURE;
+    this.cmdI32[p + 1] = texId;
+    writeSabF64(this.cmdI32, p + 2, depth);
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeClearColorAndDepth(
+    colorTexId: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    depthTexId: number,
+    depth: number,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    mipLevel: number,
+  ): boolean {
+    const slot = this.reserveCmd(14);
+    if (!slot) return false;
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_CLEAR_COLOR_AND_DEPTH;
+    this.cmdI32[p + 1] = colorTexId;
+    this.cmdF32[p + 2] = r;
+    this.cmdF32[p + 3] = g;
+    this.cmdF32[p + 4] = b;
+    this.cmdF32[p + 5] = a;
+    this.cmdI32[p + 6] = depthTexId;
+    writeSabF64(this.cmdI32, p + 7, depth);
+    this.cmdI32[p + 9] = x;
+    this.cmdI32[p + 10] = y;
+    this.cmdI32[p + 11] = w;
+    this.cmdI32[p + 12] = h;
+    this.cmdI32[p + 13] = mipLevel;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, 0);
+    return true;
+  }
+
+  writeBeginRenderPass(
+    label: string | null,
+    colorCount: number,
+    colorViewIds: Int32Array,
+    hasColorClear: Int32Array,
+    colorClears: Float32Array,
+    depthViewId: number,
+    hasDepthClear: number,
+    depthClear: number,
+    hasStencilClear: number,
+    stencilClear: number,
+    areaX: number,
+    areaY: number,
+    areaW: number,
+    areaH: number,
+  ): boolean {
+    const cCount = Math.max(0, colorCount | 0);
+    const cmdNeed = 15 + cCount * 6;
+    if (cmdNeed >= this.cmdWords - 1) return false;
+    let labelOff = -1;
+    let labelLen = 0;
+    let labelEnd = -1;
+    const prevDataWrite = this.dataWrite;
+    if (label && label.length > 0) {
+      const encoded = this.utf8Enc.encode(label);
+      const dataSlot = this.reserveData(encoded.byteLength);
+      if (!dataSlot) return false;
+      this.dataU8.set(encoded, dataSlot.off);
+      labelOff = dataSlot.off;
+      labelLen = encoded.byteLength;
+      labelEnd = dataSlot.end;
+    }
+    const slot = this.reserveCmd(cmdNeed);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_BEGIN_RENDER_PASS;
+    this.cmdI32[p + 1] = cCount;
+    this.cmdI32[p + 2] = depthViewId;
+    this.cmdI32[p + 3] = hasDepthClear;
+    writeSabF64(this.cmdI32, p + 4, depthClear);
+    this.cmdI32[p + 6] = hasStencilClear;
+    this.cmdI32[p + 7] = stencilClear;
+    this.cmdI32[p + 8] = areaX;
+    this.cmdI32[p + 9] = areaY;
+    this.cmdI32[p + 10] = areaW;
+    this.cmdI32[p + 11] = areaH;
+    this.cmdI32[p + 12] = labelOff;
+    this.cmdI32[p + 13] = labelLen;
+    this.cmdI32[p + 14] = labelEnd;
+    let cur = p + 15;
+    for (let i = 0; i < cCount; i++) {
+      this.cmdI32[cur++] = colorViewIds ? colorViewIds[i] : 0;
+      this.cmdI32[cur++] = hasColorClear ? hasColorClear[i] : 0;
+      const cBase = i * 4;
+      this.cmdF32[cur++] = colorClears ? colorClears[cBase] : 0;
+      this.cmdF32[cur++] = colorClears ? colorClears[cBase + 1] : 0;
+      this.cmdF32[cur++] = colorClears ? colorClears[cBase + 2] : 0;
+      this.cmdF32[cur++] = colorClears ? colorClears[cBase + 3] : 0;
+    }
+    this.commitCmd(slot.nextWrite, slot.wrapAt, labelLen);
+    return true;
+  }
+
+  writeFlushRenderPassCommands(cmdBuf: Int32Array, count: number): boolean {
+    if (count <= 0) return true;
+    const byteLen = count * 4;
+    const prevDataWrite = this.dataWrite;
+    const dataSlot = this.reserveData(byteLen);
+    if (!dataSlot) return false;
+    this.dataI32.set(count === cmdBuf.length ? cmdBuf : cmdBuf.subarray(0, count), dataSlot.off >>> 2);
+    const slot = this.reserveCmd(4);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_FLUSH_RENDER_PASS_COMMANDS;
+    this.cmdI32[p + 1] = dataSlot.off;
+    this.cmdI32[p + 2] = count;
+    this.cmdI32[p + 3] = dataSlot.end;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, byteLen);
+    return true;
+  }
+
+  /**
+   * Reserve `intCount` Int32 words in the data ring and let `fill(dataI32, wordBase)` populate
+   * packed RenderPass commands directly with zero intermediate allocation.
+   */
+  writeFlushRenderPassCommandsDirect(intCount: number, fill: (dst: Int32Array, wordBase: number) => void): boolean {
+    if (intCount <= 0) return true;
+    const byteLen = intCount * 4;
+    const prevDataWrite = this.dataWrite;
+    const dataSlot = this.reserveData(byteLen);
+    if (!dataSlot) return false;
+    fill(this.dataI32, dataSlot.off >>> 2);
+    const slot = this.reserveCmd(4);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
+    const p = slot.pos;
+    this.cmdI32[p] = SAB_OP_FLUSH_RENDER_PASS_COMMANDS;
+    this.cmdI32[p + 1] = dataSlot.off;
+    this.cmdI32[p + 2] = intCount;
+    this.cmdI32[p + 3] = dataSlot.end;
+    this.commitCmd(slot.nextWrite, slot.wrapAt, byteLen);
+    return true;
+  }
+}
+
+/**
+ * Consumer side of the SharedArrayBuffer zero-copy binary command & staging ring.
+ */
+export class WebGpuSabReader {
+  readonly hdr: Int32Array;
+  readonly cmdI32: Int32Array;
+  readonly cmdF32: Float32Array;
+  readonly dataU8: Uint8Array;
+  readonly dataI8: Int8Array;
+  readonly dataI32: Int32Array;
+  readonly cmdWords: number;
+  readonly dataBytes: number;
+
+  private readonly utf8Dec = new TextDecoder('utf-8');
+  private cmdRead = 0;
+  private consumedSeq = 0;
+  private gpuAcceptsSharedView: boolean;
+  private copyScratchU8 = new Uint8Array(64 * 1024);
+  private copyScratchI8 = new Int8Array(this.copyScratchU8.buffer);
+  private passColorIds = new Int32Array(8);
+  private passHasClear = new Int32Array(8);
+  private passClears = new Float32Array(32);
+
+  constructor(sab: SharedArrayBuffer, gpuAcceptsSharedView = true, config?: WebGpuSabRingConfig) {
+    this.cmdWords = config?.cmdWords ?? WEBGPU_SAB_CMD_WORDS;
+    const cmdBytes = this.cmdWords * 4;
+    const dataOffset = WEBGPU_SAB_HDR_BYTES + cmdBytes;
+    this.dataBytes = config?.dataBytes ?? WEBGPU_SAB_DATA_BYTES;
+    this.hdr = new Int32Array(sab, 0, WEBGPU_SAB_HDR_BYTES >>> 2);
+    this.cmdI32 = new Int32Array(sab, WEBGPU_SAB_HDR_BYTES, this.cmdWords);
+    this.cmdF32 = new Float32Array(sab, WEBGPU_SAB_HDR_BYTES, this.cmdWords);
+    this.dataU8 = new Uint8Array(sab, dataOffset, this.dataBytes);
+    this.dataI8 = new Int8Array(sab, dataOffset, this.dataBytes);
+    this.dataI32 = new Int32Array(sab, dataOffset, this.dataBytes >>> 2);
+    this.gpuAcceptsSharedView = gpuAcceptsSharedView;
+  }
+
+  getConsumedSeq(): number {
+    return this.consumedSeq;
+  }
+
+  private getDataPayload(dataOff: number, byteLen: number): { arr: Int8Array; offset: number } {
+    if (byteLen <= 0 || dataOff < 0) {
+      return { arr: this.dataI8, offset: 0 };
+    }
+    if (this.gpuAcceptsSharedView) {
+      return { arr: this.dataI8, offset: dataOff };
+    }
+    if (this.copyScratchU8.byteLength < byteLen) {
+      this.copyScratchU8 = new Uint8Array(Math.max(byteLen, this.copyScratchU8.byteLength * 2));
+      this.copyScratchI8 = new Int8Array(this.copyScratchU8.buffer);
+    }
+    this.copyScratchU8.set(this.dataU8.subarray(dataOff, dataOff + byteLen), 0);
+    return { arr: this.copyScratchI8, offset: 0 };
+  }
+
+  private decodeLabel(dataOff: number, byteLen: number): string | null {
+    if (byteLen <= 0 || dataOff < 0) return null;
+    if (this.copyScratchU8.byteLength < byteLen) {
+      this.copyScratchU8 = new Uint8Array(Math.max(byteLen, this.copyScratchU8.byteLength * 2));
+      this.copyScratchI8 = new Int8Array(this.copyScratchU8.buffer);
+    }
+    // TextDecoder.decode rejects SharedArrayBuffer views on some engines; copy small label bytes first.
+    this.copyScratchU8.set(this.dataU8.subarray(dataOff, dataOff + byteLen), 0);
+    return this.utf8Dec.decode(this.copyScratchU8.subarray(0, byteLen));
+  }
+
+  private advance(nextR: number, dataEnd: number): void {
+    this.cmdRead = nextR >= this.cmdWords ? 0 : nextR;
+    if (dataEnd >= 0) {
+      Atomics.store(this.hdr, SAB_HDR_DATA_READ, dataEnd);
+    }
+    Atomics.store(this.hdr, SAB_HDR_CMD_READ, this.cmdRead);
+    if (Atomics.load(this.hdr, SAB_HDR_PRODUCER_WAITING) !== 0) {
+      Atomics.store(this.hdr, SAB_HDR_PRODUCER_WAITING, 0);
+      Atomics.notify(this.hdr, SAB_HDR_PRODUCER_WAITING, 1);
+    }
+  }
+
+  /**
+   * Drain commands from the SAB ring.
+   * - When `consumeBarrier` is false (normal `sabDrain`), stops BEFORE any `SAB_OP_BARRIER`
+   *   and returns `{ executed, stoppedAtBarrier: true }` so ops after the barrier wait for their
+   *   matching out-of-band `postMessage`.
+   * - When `consumeBarrier` is true (called before handling a barrier-paired `postMessage`),
+   *   drains up to the next `SAB_OP_BARRIER`, consumes it, and returns immediately.
+   */
+  drain(core: WebGpuCoreHandle, consumeBarrier = false): { executed: number; stoppedAtBarrier: boolean } {
+    const n = core.natives;
+    let executed = 0;
+    let w = Atomics.load(this.hdr, SAB_HDR_CMD_WRITE);
+    while (true) {
+      let r = this.cmdRead;
+      if (r === w) {
+        w = Atomics.load(this.hdr, SAB_HDR_CMD_WRITE);
+        if (r === w) break;
+      }
+      const op = this.cmdI32[r];
+      if (op === SAB_OP_WRAP) {
+        this.advance(0, -1);
+        continue;
+      }
+      if (op === SAB_OP_BARRIER) {
+        if (consumeBarrier) {
+          this.advance(r + 1, -1);
+          return { executed, stoppedAtBarrier: false };
+        }
+        return { executed, stoppedAtBarrier: true };
+      }
+
+      switch (op) {
+        case SAB_OP_CREATE_BUFFER: {
+          const id = this.cmdI32[r + 1];
+          const usage = this.cmdI32[r + 2];
+          const size = readSabF64(this.cmdI32, r + 3);
+          core.setForcedNextId(id);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_createBuffer(null, usage, size);
+          this.consumedSeq++;
+          this.advance(r + 5, -1);
+          break;
+        }
+        case SAB_OP_CREATE_BUFFER_BYTES: {
+          const id = this.cmdI32[r + 1];
+          const usage = this.cmdI32[r + 2];
+          const dataOff = this.cmdI32[r + 3];
+          const byteLen = this.cmdI32[r + 4];
+          const dataEnd = this.cmdI32[r + 5];
+          const payload = this.getDataPayload(dataOff, byteLen);
+          core.setForcedNextId(id);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_createBufferFromBytes(
+            null,
+            usage,
+            payload.arr,
+            payload.offset,
+            byteLen,
+          );
+          this.consumedSeq++;
+          this.advance(r + 6, dataEnd);
+          break;
+        }
+        case SAB_OP_WRITE_BUFFER: {
+          const bufId = this.cmdI32[r + 1];
+          const dstOffset = readSabF64(this.cmdI32, r + 2);
+          const dataOff = this.cmdI32[r + 4];
+          const byteLen = this.cmdI32[r + 5];
+          const dataEnd = this.cmdI32[r + 6];
+          const payload = this.getDataPayload(dataOff, byteLen);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_writeBufferBytes(
+            null,
+            bufId,
+            dstOffset,
+            payload.arr,
+            payload.offset,
+            byteLen,
+          );
+          this.consumedSeq++;
+          this.advance(r + 7, dataEnd);
+          break;
+        }
+        case SAB_OP_COPY_BUFFER_TO_BUFFER: {
+          const srcId = this.cmdI32[r + 1];
+          const dstId = this.cmdI32[r + 2];
+          const srcOff = readSabF64(this.cmdI32, r + 3);
+          const dstOff = readSabF64(this.cmdI32, r + 5);
+          const size = readSabF64(this.cmdI32, r + 7);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_copyBufferToBuffer(null, srcId, srcOff, dstId, dstOff, size);
+          this.consumedSeq++;
+          this.advance(r + 9, -1);
+          break;
+        }
+        case SAB_OP_DESTROY_BUFFER: {
+          const bufId = this.cmdI32[r + 1];
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_destroyBuffer(null, bufId);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_CREATE_TEXTURE: {
+          const id = this.cmdI32[r + 1];
+          const usage = this.cmdI32[r + 2];
+          const formatOrd = this.cmdI32[r + 3];
+          const width = this.cmdI32[r + 4];
+          const height = this.cmdI32[r + 5];
+          const depthOrLayers = this.cmdI32[r + 6];
+          const mipLevels = this.cmdI32[r + 7];
+          const labelOff = this.cmdI32[r + 8];
+          const labelLen = this.cmdI32[r + 9];
+          const labelEnd = this.cmdI32[r + 10];
+          const label = this.decodeLabel(labelOff, labelLen);
+          core.setForcedNextId(id);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_createTexture(
+            null,
+            label,
+            usage,
+            formatOrd,
+            width,
+            height,
+            depthOrLayers,
+            mipLevels,
+          );
+          this.consumedSeq++;
+          this.advance(r + 11, labelEnd);
+          break;
+        }
+        case SAB_OP_DESTROY_TEXTURE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_destroyTexture(null, this.cmdI32[r + 1]);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_CREATE_TEXTURE_VIEW: {
+          const id = this.cmdI32[r + 1];
+          const texId = this.cmdI32[r + 2];
+          const baseMipLevel = this.cmdI32[r + 3];
+          const mipLevels = this.cmdI32[r + 4];
+          core.setForcedNextId(id);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_createTextureView(null, texId, baseMipLevel, mipLevels);
+          this.consumedSeq++;
+          this.advance(r + 5, -1);
+          break;
+        }
+        case SAB_OP_DESTROY_TEXTURE_VIEW: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_destroyTextureView(null, this.cmdI32[r + 1]);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_CREATE_SAMPLER: {
+          const id = this.cmdI32[r + 1];
+          const addrU = this.cmdI32[r + 2];
+          const addrV = this.cmdI32[r + 3];
+          const minFilter = this.cmdI32[r + 4];
+          const magFilter = this.cmdI32[r + 5];
+          const maxAnisotropy = this.cmdI32[r + 6];
+          const maxLod = readSabF64(this.cmdI32, r + 7);
+          core.setForcedNextId(id);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_createSampler(
+            null,
+            addrU,
+            addrV,
+            minFilter,
+            magFilter,
+            maxAnisotropy,
+            maxLod,
+          );
+          this.consumedSeq++;
+          this.advance(r + 9, -1);
+          break;
+        }
+        case SAB_OP_DESTROY_SAMPLER: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_destroySampler(null, this.cmdI32[r + 1]);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_WRITE_TEXTURE: {
+          const texId = this.cmdI32[r + 1];
+          const mipLevel = this.cmdI32[r + 2];
+          const x = this.cmdI32[r + 3];
+          const y = this.cmdI32[r + 4];
+          const z = this.cmdI32[r + 5];
+          const tw = this.cmdI32[r + 6];
+          const th = this.cmdI32[r + 7];
+          const srcStride = this.cmdI32[r + 8];
+          const formatOrd = this.cmdI32[r + 9];
+          const dataOff = this.cmdI32[r + 10];
+          const byteLen = this.cmdI32[r + 11];
+          const dataEnd = this.cmdI32[r + 12];
+          const payload = this.getDataPayload(dataOff, byteLen);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_writeTextureBytes(
+            null,
+            texId,
+            mipLevel,
+            x,
+            y,
+            z,
+            tw,
+            th,
+            srcStride,
+            formatOrd,
+            payload.arr,
+            payload.offset,
+            byteLen,
+          );
+          this.consumedSeq++;
+          this.advance(r + 13, dataEnd);
+          break;
+        }
+        case SAB_OP_COPY_BUFFER_TO_TEXTURE: {
+          const bufId = this.cmdI32[r + 1];
+          const offset = readSabF64(this.cmdI32, r + 2);
+          const bufStride = this.cmdI32[r + 4];
+          const bufHeight = this.cmdI32[r + 5];
+          const texId = this.cmdI32[r + 6];
+          const mipLevel = this.cmdI32[r + 7];
+          const x = this.cmdI32[r + 8];
+          const y = this.cmdI32[r + 9];
+          const z = this.cmdI32[r + 10];
+          const width = this.cmdI32[r + 11];
+          const height = this.cmdI32[r + 12];
+          const depth = this.cmdI32[r + 13];
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_copyBufferToTexture(
+            null,
+            bufId,
+            offset,
+            bufStride,
+            bufHeight,
+            texId,
+            mipLevel,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+          );
+          this.consumedSeq++;
+          this.advance(r + 14, -1);
+          break;
+        }
+        case SAB_OP_COPY_TEXTURE_TO_BUFFER: {
+          const texId = this.cmdI32[r + 1];
+          const mipLevel = this.cmdI32[r + 2];
+          const x = this.cmdI32[r + 3];
+          const y = this.cmdI32[r + 4];
+          const z = this.cmdI32[r + 5];
+          const tw = this.cmdI32[r + 6];
+          const th = this.cmdI32[r + 7];
+          const td = this.cmdI32[r + 8];
+          const dstBufId = this.cmdI32[r + 9];
+          const dstOffset = readSabF64(this.cmdI32, r + 10);
+          const callbackId = this.cmdI32[r + 12];
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_copyTextureToBuffer(
+            null,
+            texId,
+            mipLevel,
+            x,
+            y,
+            z,
+            tw,
+            th,
+            td,
+            dstBufId,
+            dstOffset,
+            callbackId,
+          );
+          this.consumedSeq++;
+          this.advance(r + 13, -1);
+          break;
+        }
+        case SAB_OP_COPY_TEXTURE_TO_TEXTURE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_copyTextureToTexture(
+            null,
+            this.cmdI32[r + 1],
+            this.cmdI32[r + 2],
+            this.cmdI32[r + 3],
+            this.cmdI32[r + 4],
+            this.cmdI32[r + 5],
+            this.cmdI32[r + 6],
+            this.cmdI32[r + 7],
+            this.cmdI32[r + 8],
+            this.cmdI32[r + 9],
+            this.cmdI32[r + 10],
+          );
+          this.consumedSeq++;
+          this.advance(r + 11, -1);
+          break;
+        }
+        case SAB_OP_DESTROY_PIPELINE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_destroyPipeline(null, this.cmdI32[r + 1]);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_CLEAR_COLOR_TEXTURE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_clearColorTexture(
+            null,
+            this.cmdI32[r + 1],
+            this.cmdF32[r + 2],
+            this.cmdF32[r + 3],
+            this.cmdF32[r + 4],
+            this.cmdF32[r + 5],
+          );
+          this.consumedSeq++;
+          this.advance(r + 6, -1);
+          break;
+        }
+        case SAB_OP_CLEAR_DEPTH_TEXTURE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_clearDepthTexture(null, this.cmdI32[r + 1], readSabF64(this.cmdI32, r + 2));
+          this.consumedSeq++;
+          this.advance(r + 4, -1);
+          break;
+        }
+        case SAB_OP_CLEAR_STENCIL_TEXTURE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_clearStencilTexture(null, this.cmdI32[r + 1], this.cmdI32[r + 2]);
+          this.consumedSeq++;
+          this.advance(r + 3, -1);
+          break;
+        }
+        case SAB_OP_CLEAR_COLOR_AND_DEPTH: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_clearColorAndDepth(
+            null,
+            this.cmdI32[r + 1],
+            this.cmdF32[r + 2],
+            this.cmdF32[r + 3],
+            this.cmdF32[r + 4],
+            this.cmdF32[r + 5],
+            this.cmdI32[r + 6],
+            readSabF64(this.cmdI32, r + 7),
+            this.cmdI32[r + 9],
+            this.cmdI32[r + 10],
+            this.cmdI32[r + 11],
+            this.cmdI32[r + 12],
+            this.cmdI32[r + 13],
+          );
+          this.consumedSeq++;
+          this.advance(r + 14, -1);
+          break;
+        }
+        case SAB_OP_BEGIN_RENDER_PASS: {
+          const colorCount = this.cmdI32[r + 1];
+          const depthViewId = this.cmdI32[r + 2];
+          const hasDepthClear = this.cmdI32[r + 3];
+          const depthClear = readSabF64(this.cmdI32, r + 4);
+          const hasStencilClear = this.cmdI32[r + 6];
+          const stencilClear = this.cmdI32[r + 7];
+          const areaX = this.cmdI32[r + 8];
+          const areaY = this.cmdI32[r + 9];
+          const areaW = this.cmdI32[r + 10];
+          const areaH = this.cmdI32[r + 11];
+          const labelOff = this.cmdI32[r + 12];
+          const labelLen = this.cmdI32[r + 13];
+          const labelEnd = this.cmdI32[r + 14];
+          if (colorCount > this.passColorIds.length) {
+            this.passColorIds = new Int32Array(colorCount);
+            this.passHasClear = new Int32Array(colorCount);
+            this.passClears = new Float32Array(colorCount * 4);
+          }
+          let cur = r + 15;
+          for (let i = 0; i < colorCount; i++) {
+            this.passColorIds[i] = this.cmdI32[cur++];
+            this.passHasClear[i] = this.cmdI32[cur++];
+            const cBase = i * 4;
+            this.passClears[cBase] = this.cmdF32[cur++];
+            this.passClears[cBase + 1] = this.cmdF32[cur++];
+            this.passClears[cBase + 2] = this.cmdF32[cur++];
+            this.passClears[cBase + 3] = this.cmdF32[cur++];
+          }
+          const label = this.decodeLabel(labelOff, labelLen);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_beginRenderPass(
+            null,
+            label,
+            colorCount,
+            this.passColorIds,
+            this.passHasClear,
+            this.passClears,
+            depthViewId,
+            hasDepthClear,
+            depthClear,
+            hasStencilClear,
+            stencilClear,
+            areaX,
+            areaY,
+            areaW,
+            areaH,
+          );
+          this.consumedSeq++;
+          this.advance(cur, labelEnd);
+          break;
+        }
+        case SAB_OP_FLUSH_RENDER_PASS_COMMANDS: {
+          const dataOff = this.cmdI32[r + 1];
+          const count = this.cmdI32[r + 2];
+          const dataEnd = this.cmdI32[r + 3];
+          core.flushRenderPassCommandsRange(this.dataI32, dataOff >>> 2, count);
+          this.consumedSeq++;
+          this.advance(r + 4, dataEnd);
+          break;
+        }
+        case SAB_OP_END_RENDER_PASS: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_endRenderPass(null);
+          this.consumedSeq++;
+          this.advance(r + 1, -1);
+          break;
+        }
+        case SAB_OP_SUBMIT_ENCODER: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_submitEncoder(null);
+          this.consumedSeq++;
+          this.advance(r + 1, -1);
+          break;
+        }
+        case SAB_OP_CONFIGURE_SURFACE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_configureSurface(null, this.cmdI32[r + 1], this.cmdI32[r + 2]);
+          this.consumedSeq++;
+          this.advance(r + 3, -1);
+          break;
+        }
+        case SAB_OP_BLIT_SURFACE_FROM_TEXTURE: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_blitSurfaceFromTexture(null, this.cmdI32[r + 1]);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_CREATE_QUERY_POOL: {
+          core.setForcedNextId(this.cmdI32[r + 1]);
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_createQueryPool(null, this.cmdI32[r + 2]);
+          this.consumedSeq++;
+          this.advance(r + 3, -1);
+          break;
+        }
+        case SAB_OP_DESTROY_QUERY_POOL: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_destroyQueryPool(null, this.cmdI32[r + 1]);
+          this.consumedSeq++;
+          this.advance(r + 2, -1);
+          break;
+        }
+        case SAB_OP_WRITE_TIMESTAMP: {
+          n.Java_org_lwjgl_webgpu_WebGpuBridge_writeTimestamp(null, this.cmdI32[r + 1], this.cmdI32[r + 2]);
+          this.consumedSeq++;
+          this.advance(r + 3, -1);
+          break;
+        }
+        default: {
+          // Corrupted/unknown opcode: abort drain safely to avoid infinite loop.
+          return { executed, stoppedAtBarrier: false };
+        }
+      }
+      executed++;
+    }
+    return { executed, stoppedAtBarrier: false };
+  }
+}
 
 // GpuBuffer usage constants (from com.mojang.renderpearl.api.buffers.GpuBuffer)
 const USAGE_MAP_READ = 1;
@@ -258,6 +1566,19 @@ interface SpecializedPipelineRec {
   invalid?: boolean;
 }
 
+interface BindGroupCacheEntry {
+  pipe: PipelineRec;
+  key: string;
+  bg: GPUBindGroup;
+  specPipe: SpecializedPipelineRec;
+  ids: Int32Array;
+  extra: Int32Array;
+  refBufIds: number[];
+  refViewIds: number[];
+  refSamplerIds: number[];
+  invalidated: boolean;
+}
+
 interface PipelineRec {
   id: number;
   name: string;
@@ -282,20 +1603,18 @@ interface PipelineRec {
   stencilRef: number;
   cullMode: GPUCullMode;
   topology: number;
+  rawColorCount: number;
   colorTargets: (Omit<GPUColorTargetState, 'format'> | null)[];
   specialized: Map<string, SpecializedPipelineRec>;
-  bindGroups: Map<string, GPUBindGroup>;
-  bindGroupsEpoch: number;
+  warmingKeys: Set<string>;
+  bindGroups: Map<string, BindGroupCacheEntry>;
   hasTextureUniforms: boolean;
   hasPushConstants: boolean;
   lastSpecPassSig?: string;
   lastSpec?: SpecializedPipelineRec;
-  lastBg?: GPUBindGroup;
-  lastBgBgl?: GPUBindGroupLayout;
-  lastBgPassSig?: string;
-  lastBgEpoch?: number;
-  lastBgIds?: Int32Array;
-  lastBgExtra?: Int32Array;
+  mruEntry: (BindGroupCacheEntry | null)[];
+  mruSpec: (SpecializedPipelineRec | null)[];
+  mruHash: Int32Array;
 }
 
 function getArenaMemorySlice(memAddr: Long, byteLength: number): Uint8Array {
@@ -309,6 +1628,18 @@ function getArenaMemorySlice(memAddr: Long, byteLength: number): Uint8Array {
     throw new Error(`Invalid MemoryArena address in WebGPU bridge: ${big.toString()}`);
   }
   return new Uint8Array(slab.buffer, slab.byteOffset + offset, byteLength);
+}
+
+function getArenaInt32OrDataView(
+  memAddr: Long,
+  intCount: number,
+): { i32: Int32Array | null; dv: DataView | null } {
+  if (intCount <= 0) return { i32: null, dv: null };
+  const slice = getArenaMemorySlice(memAddr, intCount * 4);
+  if ((slice.byteOffset & 3) === 0) {
+    return { i32: new Int32Array(slice.buffer, slice.byteOffset, intCount), dv: null };
+  }
+  return { i32: null, dv: new DataView(slice.buffer, slice.byteOffset, slice.byteLength) };
 }
 
 function expandRgbBytes(src: Uint8Array, spec: FormatSpec, width: number, height: number, srcStride: number): { bytes: Uint8Array; bytesPerRow: number } {
@@ -576,12 +1907,15 @@ export interface WebGpuCoreOptions {
   isWorldLoading?: () => boolean;
   isVisible?: () => boolean;
   onPresentComplete?: (frameTris: number) => void;
+  /** True when running inside renderWorker.ts so worldLoading sleep is handled once in webgpuProxy.ts. */
+  hostedInRenderWorker?: boolean;
 }
 
 export interface WebGpuCoreHandle {
   natives: NativeRegistry;
   setForcedNextId: (id: number | null) => void;
   flushSubmit: () => void;
+  flushRenderPassCommandsRange: (cmdBuf: Int32Array, start: number, count: number) => void;
 }
 
 /**
@@ -666,14 +2000,82 @@ export function createWebGpuCore(
   let activePassColorFormats: (GPUTextureFormat | null)[] = [];
   let activePassDepthFormat: GPUTextureFormat | null = null;
   let activePassFormatSig = '';
-  let resourceDestroyEpoch = 0;
   let dynamicOffsetScratch = new Uint32Array(16);
+  const curBindIds = new Int32Array(MAX_UNIFORM_SLOTS);
+  const curBindExtra = new Int32Array(MAX_UNIFORM_SLOTS);
+  const bufBgRefs = new Map<number, Set<BindGroupCacheEntry>>();
+  const viewBgRefs = new Map<number, Set<BindGroupCacheEntry>>();
+  const samplerBgRefs = new Map<number, Set<BindGroupCacheEntry>>();
+  const observedPassFormats = new Map<
+    string,
+    { colorFormats: (GPUTextureFormat | null)[]; depthFormat: GPUTextureFormat | null }
+  >();
   const blitBgCache = new WeakMap<GPUTextureView, GPUBindGroup>();
   let activePassWidth = 1;
   let activePassHeight = 1;
   let activePassArea = { x: 0, y: 0, w: 1, h: 1 };
   const activeUsedBufferRanges = new Map<number, [number, number]>();
   const activeUsedTextures = new Set<number>();
+
+  const addBgRef = (depMap: Map<number, Set<BindGroupCacheEntry>>, resId: number, entry: BindGroupCacheEntry): void => {
+    let set = depMap.get(resId);
+    if (!set) {
+      set = new Set();
+      depMap.set(resId, set);
+    }
+    set.add(entry);
+  };
+
+  const detachBindGroupEntry = (entry: BindGroupCacheEntry): void => {
+    if (entry.invalidated) return;
+    entry.invalidated = true;
+    const pipe = entry.pipe;
+    pipe.bindGroups.delete(entry.key);
+    for (let m = 0; m < BG_MRU_SIZE; m++) {
+      if (pipe.mruEntry[m] === entry) {
+        pipe.mruEntry[m] = null;
+        pipe.mruSpec[m] = null;
+        pipe.mruHash[m] = 0;
+      }
+    }
+    for (let i = 0; i < entry.refBufIds.length; i++) {
+      const id = entry.refBufIds[i];
+      const set = bufBgRefs.get(id);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) bufBgRefs.delete(id);
+      }
+    }
+    for (let i = 0; i < entry.refViewIds.length; i++) {
+      const id = entry.refViewIds[i];
+      const set = viewBgRefs.get(id);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) viewBgRefs.delete(id);
+      }
+    }
+    for (let i = 0; i < entry.refSamplerIds.length; i++) {
+      const id = entry.refSamplerIds[i];
+      const set = samplerBgRefs.get(id);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) samplerBgRefs.delete(id);
+      }
+    }
+  };
+
+  const invalidateResourceDeps = (depMap: Map<number, Set<BindGroupCacheEntry>>, resId: number): void => {
+    const set = depMap.get(resId);
+    if (!set) return;
+    depMap.delete(resId);
+    for (const entry of set) {
+      detachBindGroupEntry(entry);
+    }
+    if (activePass) {
+      passUniformDirty = true;
+      if (depMap === viewBgRefs) passTexUniformDirty = true;
+    }
+  };
 
   const markBufferUsed = (bufId: number, start: number, end: number): void => {
     const s = Math.max(0, start);
@@ -728,6 +2130,11 @@ export function createWebGpuCore(
 
   // RenderPass cached state (flat typed arrays eliminate per-bind object allocations)
   let currentPipeline: PipelineRec | null = null;
+  let passSpecPipe: SpecializedPipelineRec | null = null;
+  let passUniformDirty = true;
+  let passTexUniformDirty = true;
+  let passQuadIndexOverride = false;
+  let passScissorActive = false;
   const boundBufId = new Int32Array(MAX_UNIFORM_SLOTS);
   const boundBufOff = new Float64Array(MAX_UNIFORM_SLOTS);
   const boundBufSize = new Float64Array(MAX_UNIFORM_SLOTS);
@@ -805,6 +2212,7 @@ export function createWebGpuCore(
     if (activePass) {
       activePass.end();
       activePass = null;
+      passSpecPipe = null;
     }
     if (activeEncoder) {
       for (const qp of queryPools.values()) {
@@ -1240,7 +2648,10 @@ struct _ClearParams {
     const width = TBO_WIDTH;
     const height = Math.max(1, Math.ceil(texels / TBO_WIDTH));
     if (!rec.tboTex || rec.tboFormatOrd !== formatOrd || rec.tboTex.height < height) {
-      if (rec.tboTex) pendingDestroyTextures.push(rec.tboTex);
+      if (rec.tboTex) {
+        invalidateResourceDeps(bufBgRefs, rec.id);
+        pendingDestroyTextures.push(rec.tboTex);
+      }
       rec.tboTex = dev().createTexture({
         label: `MineWeb TBO #${rec.id}`,
         size: [width, height, 1],
@@ -1276,41 +2687,29 @@ struct _ClearParams {
     return rec.tboView!;
   }
 
-  function getOrCreateSpecializedPipeline(pipe: PipelineRec): SpecializedPipelineRec {
+  interface SpecializedPipelinePlan {
+    key: string;
+    bgl: GPUBindGroupLayout;
+    desc: GPURenderPipelineDescriptor;
+    uboSlots: number[];
+    unfiltMask: number;
+    nonFiltSamplerMask: number;
+    cubeMask: number;
+    intTexMask: number;
+    uintTexMask: number;
+    stripIndexFormat?: GPUIndexFormat;
+  }
+
+  function buildSpecializedPipelinePlan(
+    pipe: PipelineRec,
+    colorFormats: (GPUTextureFormat | null)[],
+    depthFormat: GPUTextureFormat | null,
+    passSig: string,
+    unfiltMask: number,
+    stripFmt: GPUIndexFormat | undefined,
+  ): SpecializedPipelinePlan {
     const d = dev();
-    if (hasFloat32Filterable === null) {
-      hasFloat32Filterable = d.features.has('float32-filterable');
-    }
-    const isStripTopo = pipe.topology === TOPO_TRIANGLE_STRIP || pipe.topology === TOPO_DEBUG_LINE_STRIP;
-    const stripFmt: GPUIndexFormat | undefined = isStripTopo ? (currentIndexBufId > 0 ? currentIndexFormat : 'uint32') : undefined;
-    if (!pipe.hasTextureUniforms && !isStripTopo && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
-      return pipe.lastSpec;
-    }
-    let unfiltMask = 0;
-    if (pipe.hasTextureUniforms) {
-      for (const u of pipe.uniforms) {
-        if (u.type === UNI_COMBINED_IMAGE_SAMPLER) {
-          const vid = u.slot < MAX_UNIFORM_SLOTS ? boundTexViewId[u.slot] : 0;
-          const viewRec = vid ? textureViews.get(vid) : undefined;
-          const spec = viewRec ? GPU_FORMAT_TABLE[viewRec.formatOrd] : undefined;
-          if (spec && (spec.isDepth || (!hasFloat32Filterable && spec.unfilterableFloat))) {
-            unfiltMask |= 1 << u.slot;
-          }
-        }
-      }
-    }
-    if (unfiltMask === 0 && !isStripTopo && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
-      return pipe.lastSpec;
-    }
-    const key = stripFmt ? `${activePassFormatSig}|${unfiltMask}|${stripFmt}` : `${activePassFormatSig}|${unfiltMask}`;
-    const existing = pipe.specialized.get(key);
-    if (existing) {
-      if (unfiltMask === 0 && !isStripTopo) {
-        pipe.lastSpecPassSig = activePassFormatSig;
-        pipe.lastSpec = existing;
-      }
-      return existing;
-    }
+    const key = stripFmt ? `${passSig}|${unfiltMask}|${stripFmt}` : `${passSig}|${unfiltMask}`;
 
     const entries: GPUBindGroupLayoutEntry[] = [];
     const uboSlots: number[] = [];
@@ -1409,7 +2808,7 @@ struct _ClearParams {
     else if (pipe.topology === TOPO_POINTS) gpuTopo = 'point-list';
     else if (pipe.topology === TOPO_TRIANGLE_STRIP) gpuTopo = 'triangle-strip';
 
-    const targets: (GPUColorTargetState | null)[] = activePassColorFormats.map((fmt, idx) => {
+    const targets: (GPUColorTargetState | null)[] = colorFormats.map((fmt, idx) => {
       if (fmt === null) return null;
       const cfg = pipe.colorTargets[idx] ?? pipe.colorTargets[0];
       if (!cfg) return { format: fmt };
@@ -1435,12 +2834,12 @@ struct _ClearParams {
       },
     };
 
-    if (activePassDepthFormat) {
+    if (depthFormat) {
       const hasBias = pipe.depthBiasConst !== 0 || pipe.depthBiasScale !== 0;
-      const isStencilOnly = activePassDepthFormat === 'stencil8';
-      const hasStencilFmt = isStencilOnly || activePassDepthFormat === 'depth24plus-stencil8' || activePassDepthFormat === 'depth32float-stencil8';
+      const isStencilOnly = depthFormat === 'stencil8';
+      const hasStencilFmt = isStencilOnly || depthFormat === 'depth24plus-stencil8' || depthFormat === 'depth32float-stencil8';
       desc.depthStencil = {
-        format: activePassDepthFormat,
+        format: depthFormat,
         ...(isStencilOnly ? {} : {
           depthWriteEnabled: pipe.depthWrite,
           depthCompare: pipe.depthCompare,
@@ -1467,15 +2866,10 @@ struct _ClearParams {
       };
     }
 
-    const dScope = d as GPUDevice & {
-      pushErrorScope?: (filter: string) => void;
-      popErrorScope?: () => Promise<{ message: string } | null>;
-    };
-    dScope.pushErrorScope?.('validation');
-    const pipeline = d.createRenderPipeline(desc);
-    const specPipe: SpecializedPipelineRec = {
+    return {
+      key,
       bgl,
-      pipeline,
+      desc,
       uboSlots,
       unfiltMask,
       nonFiltSamplerMask,
@@ -1483,6 +2877,160 @@ struct _ClearParams {
       intTexMask,
       uintTexMask,
       stripIndexFormat: stripFmt,
+    };
+  }
+
+  function prewarmPipelineSpecAsync(
+    pipe: PipelineRec,
+    colorFormats: (GPUTextureFormat | null)[],
+    depthFormat: GPUTextureFormat | null,
+  ): void {
+    const d = dev() as GPUDevice & {
+      createRenderPipelineAsync?: (desc: GPURenderPipelineDescriptor) => Promise<GPURenderPipeline>;
+    };
+    if (typeof d.createRenderPipelineAsync !== 'function') return;
+    if (pipe.invalid || pipe.vertEntry?.invalid || pipe.fragEntry?.invalid) return;
+
+    const isStripTopo = pipe.topology === TOPO_TRIANGLE_STRIP || pipe.topology === TOPO_DEBUG_LINE_STRIP;
+    const stripFmt: GPUIndexFormat | undefined = isStripTopo ? 'uint32' : undefined;
+    const passSig = `${colorFormats.join(',')}|${depthFormat ?? 'none'}`;
+    const key = stripFmt ? `${passSig}|0|${stripFmt}` : `${passSig}|0`;
+    if (pipe.specialized.has(key) || pipe.warmingKeys.has(key)) return;
+
+    pipe.warmingKeys.add(key);
+    let plan: SpecializedPipelinePlan;
+    try {
+      plan = buildSpecializedPipelinePlan(pipe, colorFormats, depthFormat, passSig, 0, stripFmt);
+    } catch {
+      pipe.warmingKeys.delete(key);
+      return;
+    }
+
+    void d
+      .createRenderPipelineAsync(plan.desc)
+      .then((pipeline) => {
+        pipe.warmingKeys.delete(key);
+        if (!pipelines.has(pipe.id) || pipe.specialized.has(key)) return;
+        const specPipe: SpecializedPipelineRec = {
+          bgl: plan.bgl,
+          pipeline,
+          uboSlots: plan.uboSlots,
+          unfiltMask: plan.unfiltMask,
+          nonFiltSamplerMask: plan.nonFiltSamplerMask,
+          cubeMask: plan.cubeMask,
+          intTexMask: plan.intTexMask,
+          uintTexMask: plan.uintTexMask,
+          stripIndexFormat: plan.stripIndexFormat,
+        };
+        pipe.specialized.set(key, specPipe);
+      })
+      .catch(() => {
+        // Speculative pass format may not match this pipeline; sync fallback handles the actual pass format.
+        pipe.warmingKeys.delete(key);
+      });
+  }
+
+  function prewarmStandardSpecializations(pipe: PipelineRec): void {
+    const d = dev() as GPUDevice & {
+      createRenderPipelineAsync?: (desc: GPURenderPipelineDescriptor) => Promise<GPURenderPipeline>;
+    };
+    if (typeof d.createRenderPipelineAsync !== 'function') return;
+
+    let scheduled = 0;
+    const maxWarms = 3;
+    const tryWarm = (colorFormats: (GPUTextureFormat | null)[], depthFormat: GPUTextureFormat | null): void => {
+      if (scheduled >= maxWarms) return;
+      prewarmPipelineSpecAsync(pipe, colorFormats, depthFormat);
+      scheduled++;
+    };
+
+    // Pre-warm against already-observed pass formats matching this pipeline's attachment count first.
+    for (const obs of observedPassFormats.values()) {
+      if (obs.colorFormats.length !== pipe.rawColorCount) continue;
+      if (pipe.stencilEnabled && obs.depthFormat !== 'depth24plus-stencil8' && obs.depthFormat !== 'depth32float-stencil8') {
+        continue;
+      }
+      tryWarm(obs.colorFormats, obs.depthFormat);
+    }
+
+    if (pipe.rawColorCount === 0) {
+      tryWarm([], 'depth32float');
+    } else if (pipe.rawColorCount === 1) {
+      if (pipe.stencilEnabled) {
+        const stencilDepthFmt: GPUTextureFormat = d.features.has('depth32float-stencil8')
+          ? 'depth32float-stencil8'
+          : 'depth24plus-stencil8';
+        tryWarm(['rgba8unorm'], stencilDepthFmt);
+      } else if (!pipe.depthWrite && pipe.depthCompare === 'always') {
+        tryWarm(['rgba8unorm'], null);
+        tryWarm(['rgba8unorm'], 'depth32float');
+      } else {
+        tryWarm(['rgba8unorm'], 'depth32float');
+      }
+    }
+  }
+
+  function getOrCreateSpecializedPipeline(pipe: PipelineRec): SpecializedPipelineRec {
+    const d = dev();
+    if (hasFloat32Filterable === null) {
+      hasFloat32Filterable = d.features.has('float32-filterable');
+    }
+    const isStripTopo = pipe.topology === TOPO_TRIANGLE_STRIP || pipe.topology === TOPO_DEBUG_LINE_STRIP;
+    const stripFmt: GPUIndexFormat | undefined = isStripTopo ? (currentIndexBufId > 0 ? currentIndexFormat : 'uint32') : undefined;
+    if (!pipe.hasTextureUniforms && !isStripTopo && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
+      return pipe.lastSpec;
+    }
+    let unfiltMask = 0;
+    if (pipe.hasTextureUniforms) {
+      for (const u of pipe.uniforms) {
+        if (u.type === UNI_COMBINED_IMAGE_SAMPLER) {
+          const vid = u.slot < MAX_UNIFORM_SLOTS ? boundTexViewId[u.slot] : 0;
+          const viewRec = vid ? textureViews.get(vid) : undefined;
+          const spec = viewRec ? GPU_FORMAT_TABLE[viewRec.formatOrd] : undefined;
+          if (spec && (spec.isDepth || (!hasFloat32Filterable && spec.unfilterableFloat))) {
+            unfiltMask |= 1 << u.slot;
+          }
+        }
+      }
+    }
+    if (unfiltMask === 0 && !isStripTopo && pipe.lastSpecPassSig === activePassFormatSig && pipe.lastSpec) {
+      return pipe.lastSpec;
+    }
+    const key = stripFmt ? `${activePassFormatSig}|${unfiltMask}|${stripFmt}` : `${activePassFormatSig}|${unfiltMask}`;
+    const existing = pipe.specialized.get(key);
+    if (existing) {
+      if (unfiltMask === 0 && !isStripTopo) {
+        pipe.lastSpecPassSig = activePassFormatSig;
+        pipe.lastSpec = existing;
+      }
+      return existing;
+    }
+
+    const plan = buildSpecializedPipelinePlan(
+      pipe,
+      activePassColorFormats,
+      activePassDepthFormat,
+      activePassFormatSig,
+      unfiltMask,
+      stripFmt,
+    );
+
+    const dScope = d as GPUDevice & {
+      pushErrorScope?: (filter: string) => void;
+      popErrorScope?: () => Promise<{ message: string } | null>;
+    };
+    dScope.pushErrorScope?.('validation');
+    const pipeline = d.createRenderPipeline(plan.desc);
+    const specPipe: SpecializedPipelineRec = {
+      bgl: plan.bgl,
+      pipeline,
+      uboSlots: plan.uboSlots,
+      unfiltMask: plan.unfiltMask,
+      nonFiltSamplerMask: plan.nonFiltSamplerMask,
+      cubeMask: plan.cubeMask,
+      intTexMask: plan.intTexMask,
+      uintTexMask: plan.uintTexMask,
+      stripIndexFormat: plan.stripIndexFormat,
     };
     void dScope.popErrorScope?.().then((err: { message: string } | null) => {
       if (err) {
@@ -1513,33 +3061,43 @@ struct _ClearParams {
     return dummy.view;
   }
 
+  function insertPipeMru(
+    pipe: PipelineRec,
+    entry: BindGroupCacheEntry,
+    specPipe: SpecializedPipelineRec,
+    sigHash: number,
+  ): void {
+    const mruEntry = pipe.mruEntry;
+    const mruSpec = pipe.mruSpec;
+    const mruHash = pipe.mruHash;
+    for (let m = BG_MRU_SIZE - 1; m > 0; m--) {
+      mruEntry[m] = mruEntry[m - 1];
+      mruSpec[m] = mruSpec[m - 1];
+      mruHash[m] = mruHash[m - 1];
+    }
+    mruEntry[0] = entry;
+    mruSpec[0] = specPipe;
+    mruHash[0] = sigHash;
+  }
+
   function bindCurrentUniformGroup(pipe: PipelineRec, specPipe: SpecializedPipelineRec): void {
     if (!activePass || (pipe.uniforms.length === 0 && !pipe.hasPushConstants)) return;
 
     const uLen = pipe.uniforms.length;
     let dynCount = 0;
-    let cacheMatch =
-      pipe.lastBg !== undefined &&
-      pipe.lastBgEpoch === resourceDestroyEpoch &&
-      pipe.lastBgPassSig === activePassFormatSig &&
-      pipe.lastBgBgl === specPipe.bgl &&
-      pipe.lastBgIds !== undefined &&
-      pipe.lastBgExtra !== undefined;
-    const cachedIds = pipe.lastBgIds;
-    const cachedExtra = pipe.lastBgExtra;
+    let sigHash = 0x811c9dc5 | 0;
 
     for (let i = 0; i < uLen; i++) {
       const u = pipe.uniforms[i];
       const slot = u.slot;
+      let idVal = 0;
+      let extraVal = 0;
       if (u.type === UNI_UNIFORM_BUFFER) {
         const rawBufId = slot < MAX_UNIFORM_SLOTS ? boundBufId[slot] : 0;
         const bufRec = rawBufId > 0 ? buffers.get(rawBufId) : undefined;
-        const bufId = bufRec ? bufRec.id : 0;
+        idVal = bufRec ? bufRec.id : 0;
         const reqSize = slot < MAX_UNIFORM_SLOTS ? boundBufSize[slot] : 0;
-        const bindSize = computeUboBindSize(reqSize, bufRec);
-        if (cacheMatch && (cachedIds![i] !== bufId || cachedExtra![i] !== bindSize)) {
-          cacheMatch = false;
-        }
+        extraVal = computeUboBindSize(reqSize, bufRec);
         if (dynCount >= dynamicOffsetScratch.length) {
           const grown = new Uint32Array(dynamicOffsetScratch.length * 2);
           grown.set(dynamicOffsetScratch);
@@ -1547,25 +3105,23 @@ struct _ClearParams {
         }
         const rawOff = slot < MAX_UNIFORM_SLOTS ? boundBufOff[slot] : 0;
         dynamicOffsetScratch[dynCount++] = bufRec
-          ? Math.min((rawOff & ~255) >>> 0, Math.max(0, (bufRec.size - bindSize) & ~255))
+          ? Math.min((rawOff & ~255) >>> 0, Math.max(0, (bufRec.size - extraVal) & ~255))
           : 0;
       } else if (u.type === UNI_TEXEL_BUFFER) {
         const rawBufId = slot < MAX_UNIFORM_SLOTS ? boundBufId[slot] : 0;
         const bufRec = rawBufId > 0 ? buffers.get(rawBufId) : undefined;
-        const bufId = bufRec ? bufRec.id : 0;
+        idVal = bufRec ? bufRec.id : 0;
         const fmtOrd = u.formatOrd >= 0 ? u.formatOrd : 25;
         if (bufRec) ensureTboView(bufRec, fmtOrd);
-        const rev = bufRec ? bufRec.tboRevision : 0;
-        if (cacheMatch && (cachedIds![i] !== bufId || cachedExtra![i] !== rev)) {
-          cacheMatch = false;
-        }
+        extraVal = bufRec ? bufRec.tboRevision : 0;
       } else {
-        const viewId = slot < MAX_UNIFORM_SLOTS ? boundTexViewId[slot] : 0;
-        const sampId = slot < MAX_UNIFORM_SLOTS ? boundTexSampId[slot] : 0;
-        if (cacheMatch && (cachedIds![i] !== viewId || cachedExtra![i] !== sampId)) {
-          cacheMatch = false;
-        }
+        idVal = slot < MAX_UNIFORM_SLOTS ? boundTexViewId[slot] : 0;
+        extraVal = u.type === UNI_INPUT_ATTACHMENT ? 0 : (slot < MAX_UNIFORM_SLOTS ? boundTexSampId[slot] : 0);
       }
+      curBindIds[i] = idVal;
+      curBindExtra[i] = extraVal;
+      sigHash = Math.imul(sigHash ^ idVal, 16777619) | 0;
+      sigHash = Math.imul(sigHash ^ extraVal, 16777619) | 0;
     }
 
     if (pipe.hasPushConstants) {
@@ -1577,60 +3133,70 @@ struct _ClearParams {
       dynamicOffsetScratch[dynCount++] = currentPushConstOffset;
     }
 
-    if (cacheMatch) {
-      activePass.setBindGroup(0, pipe.lastBg!, dynamicOffsetScratch, 0, dynCount);
-      return;
-    }
-
-    if (pipe.bindGroupsEpoch !== resourceDestroyEpoch) {
-      pipe.bindGroups.clear();
-      pipe.bindGroupsEpoch = resourceDestroyEpoch;
-    }
-
-    const dummy = ensureDummyResources();
-    const ids = pipe.lastBgIds ?? new Int32Array(uLen);
-    const extra = pipe.lastBgExtra ?? new Int32Array(uLen);
-    pipe.lastBgIds = ids;
-    pipe.lastBgExtra = extra;
-
-    let bgKey = `${activePassFormatSig}|UF${specPipe.unfiltMask}|NF${specPipe.nonFiltSamplerMask}`;
-    for (let i = 0; i < uLen; i++) {
-      const u = pipe.uniforms[i];
-      const slot = u.slot;
-      if (u.type === UNI_UNIFORM_BUFFER) {
-        const rawBufId = slot < MAX_UNIFORM_SLOTS ? boundBufId[slot] : 0;
-        const bufRec = rawBufId > 0 ? buffers.get(rawBufId) : undefined;
-        const bufId = bufRec ? bufRec.id : 0;
-        const bindSize = computeUboBindSize(slot < MAX_UNIFORM_SLOTS ? boundBufSize[slot] : 0, bufRec);
-        ids[i] = bufId;
-        extra[i] = bindSize;
-        bgKey += `|U${slot}:${bufId}:${bindSize}`;
-      } else if (u.type === UNI_TEXEL_BUFFER) {
-        const rawBufId = slot < MAX_UNIFORM_SLOTS ? boundBufId[slot] : 0;
-        const bufRec = rawBufId > 0 ? buffers.get(rawBufId) : undefined;
-        const bufId = bufRec ? bufRec.id : 0;
-        const rev = bufRec ? bufRec.tboRevision : 0;
-        ids[i] = bufId;
-        extra[i] = rev;
-        bgKey += `|TBO${slot}:${bufId}:${rev}`;
-      } else {
-        const viewId = slot < MAX_UNIFORM_SLOTS ? boundTexViewId[slot] : 0;
-        const sampId = slot < MAX_UNIFORM_SLOTS ? boundTexSampId[slot] : 0;
-        ids[i] = viewId;
-        extra[i] = sampId;
-        bgKey += `|T${slot}:${viewId}:${sampId}`;
+    // 4-entry inline numeric MRU cache (zero string allocation on hits)
+    const mruEntry = pipe.mruEntry;
+    const mruSpec = pipe.mruSpec;
+    const mruHash = pipe.mruHash;
+    for (let m = 0; m < BG_MRU_SIZE; m++) {
+      const cand = mruEntry[m];
+      if (cand === null || mruSpec[m] !== specPipe || mruHash[m] !== sigHash) continue;
+      let match = true;
+      const cIds = cand.ids;
+      const cExtra = cand.extra;
+      for (let i = 0; i < uLen; i++) {
+        if (cIds[i] !== curBindIds[i] || cExtra[i] !== curBindExtra[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        if (m > 0) {
+          for (let k = m; k > 0; k--) {
+            mruEntry[k] = mruEntry[k - 1];
+            mruSpec[k] = mruSpec[k - 1];
+            mruHash[k] = mruHash[k - 1];
+          }
+          mruEntry[0] = cand;
+          mruSpec[0] = specPipe;
+          mruHash[0] = sigHash;
+        }
+        activePass.setBindGroup(0, cand.bg, dynamicOffsetScratch, 0, dynCount);
+        return;
       }
     }
 
-    let bg = pipe.bindGroups.get(bgKey);
-    if (!bg) {
+    // Map fallback
+    let bgKey = `${activePassFormatSig}|UF${specPipe.unfiltMask}|NF${specPipe.nonFiltSamplerMask}|S${specPipe.stripIndexFormat ?? ''}`;
+    for (let i = 0; i < uLen; i++) {
+      const u = pipe.uniforms[i];
+      if (u.type === UNI_UNIFORM_BUFFER) {
+        bgKey += `|U${u.slot}:${curBindIds[i]}:${curBindExtra[i]}`;
+      } else if (u.type === UNI_TEXEL_BUFFER) {
+        bgKey += `|TBO${u.slot}:${curBindIds[i]}:${curBindExtra[i]}`;
+      } else {
+        bgKey += `|T${u.slot}:${curBindIds[i]}:${curBindExtra[i]}`;
+      }
+    }
+
+    let entry = pipe.bindGroups.get(bgKey);
+    if (entry && entry.specPipe !== specPipe) {
+      entry = undefined;
+    }
+    if (!entry) {
+      const dummy = ensureDummyResources();
       const entries: GPUBindGroupEntry[] = [];
-      for (const u of pipe.uniforms) {
+      const refBufIds: number[] = [];
+      const refViewIds: number[] = [];
+      const refSamplerIds: number[] = [];
+
+      for (let i = 0; i < uLen; i++) {
+        const u = pipe.uniforms[i];
         const slot = u.slot;
         if (u.type === UNI_UNIFORM_BUFFER) {
-          const rawBufId = slot < MAX_UNIFORM_SLOTS ? boundBufId[slot] : 0;
-          const bufRec = rawBufId > 0 ? buffers.get(rawBufId) : undefined;
-          const size = computeUboBindSize(slot < MAX_UNIFORM_SLOTS ? boundBufSize[slot] : 0, bufRec);
+          const bufId = curBindIds[i];
+          const bufRec = bufId > 0 ? buffers.get(bufId) : undefined;
+          const size = curBindExtra[i];
+          if (bufRec) refBufIds.push(bufRec.id);
           entries.push({
             binding: slot * 2,
             resource: {
@@ -1640,30 +3206,30 @@ struct _ClearParams {
             },
           });
         } else if (u.type === UNI_TEXEL_BUFFER) {
-          const rawBufId = slot < MAX_UNIFORM_SLOTS ? boundBufId[slot] : 0;
-          const bufRec = rawBufId > 0 ? buffers.get(rawBufId) : undefined;
+          const bufId = curBindIds[i];
+          const bufRec = bufId > 0 ? buffers.get(bufId) : undefined;
           const fmtOrd = u.formatOrd >= 0 ? u.formatOrd : 25;
+          if (bufRec) refBufIds.push(bufRec.id);
           const tView = bufRec ? ensureTboView(bufRec, fmtOrd) : resolveFallbackTexView(specPipe, slot);
           entries.push({ binding: slot * 2, resource: tView });
         } else if (u.type === UNI_INPUT_ATTACHMENT) {
-          const vid = slot < MAX_UNIFORM_SLOTS ? boundTexViewId[slot] : 0;
+          const vid = curBindIds[i];
           const viewRec = vid ? textureViews.get(vid) : undefined;
+          if (viewRec) refViewIds.push(viewRec.id);
           entries.push({ binding: slot * 2, resource: viewRec ? viewRec.gpuView : resolveFallbackTexView(specPipe, slot) });
         } else {
-          const vid = slot < MAX_UNIFORM_SLOTS ? boundTexViewId[slot] : 0;
-          const sid = slot < MAX_UNIFORM_SLOTS ? boundTexSampId[slot] : 0;
+          const vid = curBindIds[i];
+          const sid = curBindExtra[i];
           const viewRec = vid ? textureViews.get(vid) : undefined;
           const sampRec = sid ? samplers.get(sid) : undefined;
           const bit = 1 << slot;
           const wantsCube = Boolean(specPipe.cubeMask & bit);
           const dimMatches = viewRec ? (wantsCube ? viewRec.dimension === 'cube' : viewRec.dimension === '2d') : false;
           const slotNeedsNonFiltering = Boolean(specPipe.nonFiltSamplerMask & bit);
-          const gpuSamp =
-            slotNeedsNonFiltering && sampRec?.isFiltering
-              ? dummy.sampler
-              : sampRec
-                ? sampRec.gpuSampler
-                : dummy.sampler;
+          const useRealSampler = Boolean(sampRec && !(slotNeedsNonFiltering && sampRec.isFiltering));
+          if (viewRec && dimMatches) refViewIds.push(viewRec.id);
+          if (useRealSampler && sampRec) refSamplerIds.push(sampRec.id);
+          const gpuSamp = useRealSampler && sampRec ? sampRec.gpuSampler : dummy.sampler;
           entries.push({
             binding: slot * 2,
             resource: viewRec && dimMatches ? viewRec.gpuView : resolveFallbackTexView(specPipe, slot),
@@ -1681,16 +3247,442 @@ struct _ClearParams {
           },
         });
       }
-      if (pipe.bindGroups.size > 128) pipe.bindGroups.clear();
-      bg = dev().createBindGroup({ label: `BG:${pipe.name}`, layout: specPipe.bgl, entries });
-      pipe.bindGroups.set(bgKey, bg);
+      if (pipe.bindGroups.size >= MAX_BIND_GROUPS_PER_PIPE) {
+        const oldest = pipe.bindGroups.values().next().value;
+        if (oldest) detachBindGroupEntry(oldest);
+      }
+      const bg = dev().createBindGroup({ label: `BG:${pipe.name}`, layout: specPipe.bgl, entries });
+      const idsCopy = new Int32Array(uLen);
+      const extraCopy = new Int32Array(uLen);
+      for (let i = 0; i < uLen; i++) {
+        idsCopy[i] = curBindIds[i];
+        extraCopy[i] = curBindExtra[i];
+      }
+      entry = {
+        pipe,
+        key: bgKey,
+        bg,
+        specPipe,
+        ids: idsCopy,
+        extra: extraCopy,
+        refBufIds,
+        refViewIds,
+        refSamplerIds,
+        invalidated: false,
+      };
+      pipe.bindGroups.set(bgKey, entry);
+      for (let i = 0; i < refBufIds.length; i++) addBgRef(bufBgRefs, refBufIds[i], entry);
+      for (let i = 0; i < refViewIds.length; i++) addBgRef(viewBgRefs, refViewIds[i], entry);
+      for (let i = 0; i < refSamplerIds.length; i++) addBgRef(samplerBgRefs, refSamplerIds[i], entry);
     }
 
-    pipe.lastBg = bg;
-    pipe.lastBgBgl = specPipe.bgl;
-    pipe.lastBgPassSig = activePassFormatSig;
-    pipe.lastBgEpoch = resourceDestroyEpoch;
-    activePass.setBindGroup(0, bg, dynamicOffsetScratch, 0, dynCount);
+    insertPipeMru(pipe, entry, specPipe, sigHash);
+    activePass.setBindGroup(0, entry.bg, dynamicOffsetScratch, 0, dynCount);
+  }
+
+  function ensurePassBound(pass: GPURenderPassEncoder): boolean {
+    if (
+      !currentPipeline ||
+      currentPipeline.invalid ||
+      currentPipeline.vertEntry?.invalid ||
+      currentPipeline.fragEntry?.invalid
+    ) {
+      return false;
+    }
+    const isStripTopo =
+      currentPipeline.topology === TOPO_TRIANGLE_STRIP ||
+      currentPipeline.topology === TOPO_DEBUG_LINE_STRIP;
+    const curIdxFmt = currentIndexBufId > 0 ? currentIndexFormat : 'uint32';
+    const stripMismatch =
+      isStripTopo &&
+      passSpecPipe !== null &&
+      passSpecPipe.stripIndexFormat !== curIdxFmt;
+    if (!passSpecPipe || stripMismatch || (passTexUniformDirty && currentPipeline.hasTextureUniforms)) {
+      const nextSpec = getOrCreateSpecializedPipeline(currentPipeline);
+      passTexUniformDirty = false;
+      if (nextSpec.invalid) {
+        return false;
+      }
+      if (nextSpec !== passSpecPipe) {
+        passSpecPipe = nextSpec;
+        pass.setPipeline(passSpecPipe.pipeline);
+        if (currentPipeline.stencilEnabled) {
+          pass.setStencilReference(currentPipeline.stencilRef);
+        }
+        passUniformDirty = true;
+      }
+    }
+    if (passSpecPipe?.invalid) {
+      return false;
+    }
+    if (passUniformDirty && passSpecPipe) {
+      bindCurrentUniformGroup(currentPipeline, passSpecPipe);
+      passUniformDirty = false;
+    }
+    return true;
+  }
+
+  function restoreRealIndexBuffer(pass: GPURenderPassEncoder): void {
+    if (passQuadIndexOverride) {
+      const ib = buffers.get(currentIndexBufId);
+      if (ib) pass.setIndexBuffer(ib.gpuBuffer, currentIndexFormat);
+      passQuadIndexOverride = false;
+    }
+  }
+
+  /**
+   * GPURenderBundle evaluation note (Minecraft 26.4 RenderPearl):
+   * Intentionally NOT implemented. WebGPU GPURenderBundle bakes dynamic UBO offsets at record time
+   * and forbids setViewport/setScissorRect/setStencilReference. RenderPearl allocates camera/transform
+   * UBO slices from WebGpuTransientMemory at frame-varying offsets, emulates push constants via a
+   * dynamic ring UBO offset, changes visible chunk lists on frustum motion, and issues scissor/viewport
+   * ops mid-pass — yielding near-zero bundle reuse while risking stale offsets or destroyed-resource
+   * validation failures. Packed OP_MULTI_DRAW[_INDEXED] + 4-entry numeric MRU bind group cache +
+   * SAB zero-copy ring eliminate CPU pass-encoding overhead with exact RenderPearl semantics.
+   */
+  function flushRenderPassCommandsRange(cmdBuf: Int32Array, start: number, count: number): void {
+    if (!activePass || !cmdBuf || count <= 0) return;
+    const pass = activePass;
+    let idx = start;
+    const end = start + count;
+
+    while (idx < end) {
+      const op = cmdBuf[idx++];
+      switch (op) {
+        case OP_SET_PIPELINE: {
+          const pipeId = cmdBuf[idx++];
+          if (currentPipeline?.id === pipeId && passSpecPipe !== null) break;
+          currentPipeline = pipelines.get(pipeId) ?? null;
+          passSpecPipe = null;
+          passUniformDirty = true;
+          passTexUniformDirty = true;
+          break;
+        }
+        case OP_SET_UNIFORM_BUF: {
+          const slot = cmdBuf[idx++];
+          const bufId = cmdBuf[idx++];
+          const offLo = cmdBuf[idx++] >>> 0;
+          const offHi = cmdBuf[idx++];
+          const lenLo = cmdBuf[idx++] >>> 0;
+          const lenHi = cmdBuf[idx++];
+          const off = offLo + offHi * 4294967296;
+          const len = lenLo + lenHi * 4294967296;
+          if (bufId > 0) {
+            const alignedOff = off & ~255;
+            const bRec = buffers.get(bufId);
+            const span = len > 0 ? Math.max(256, len) : (bRec ? bRec.size - alignedOff : 65536);
+            markBufferUsed(bufId, alignedOff, alignedOff + span);
+          }
+          if (slot >= 0 && slot < MAX_UNIFORM_SLOTS) {
+            if (boundBufId[slot] !== bufId || boundBufOff[slot] !== off || boundBufSize[slot] !== len) {
+              boundBufId[slot] = bufId;
+              boundBufOff[slot] = off;
+              boundBufSize[slot] = len;
+              passUniformDirty = true;
+            }
+          }
+          break;
+        }
+        case OP_SET_UNIFORM_TEX: {
+          const slot = cmdBuf[idx++];
+          const viewId = cmdBuf[idx++];
+          const samplerId = cmdBuf[idx++];
+          const viewRec = viewId ? textureViews.get(viewId) : undefined;
+          if (viewRec) activeUsedTextures.add(viewRec.texId);
+          if (slot >= 0 && slot < MAX_UNIFORM_SLOTS) {
+            if (boundTexViewId[slot] !== viewId || boundTexSampId[slot] !== samplerId) {
+              if (boundTexViewId[slot] !== viewId) passTexUniformDirty = true;
+              boundTexViewId[slot] = viewId;
+              boundTexSampId[slot] = samplerId;
+              passUniformDirty = true;
+            }
+          }
+          break;
+        }
+        case OP_SET_UNIFORM_NULL: {
+          const slot = cmdBuf[idx++];
+          if (slot >= 0 && slot < MAX_UNIFORM_SLOTS) {
+            if (boundBufId[slot] !== 0 || boundTexViewId[slot] !== 0 || boundTexSampId[slot] !== 0) {
+              if (boundTexViewId[slot] !== 0) passTexUniformDirty = true;
+              boundBufId[slot] = 0;
+              boundBufOff[slot] = 0;
+              boundBufSize[slot] = 0;
+              boundTexViewId[slot] = 0;
+              boundTexSampId[slot] = 0;
+              passUniformDirty = true;
+            }
+          }
+          break;
+        }
+        case OP_SET_VERTEX_BUF: {
+          const slot = cmdBuf[idx++];
+          const bufId = cmdBuf[idx++];
+          const offLo = cmdBuf[idx++] >>> 0;
+          const offHi = cmdBuf[idx++];
+          const lenLo = cmdBuf[idx++] >>> 0;
+          const lenHi = cmdBuf[idx++];
+          const bRec = buffers.get(bufId);
+          if (bRec) {
+            const rawOff = offLo + offHi * 4294967296;
+            const offset = rawOff & ~3;
+            const rawSize = lenLo + lenHi * 4294967296;
+            if (offset >= 0 && offset < bRec.size) {
+              const clampedSize = rawSize > 0 ? Math.min(rawSize, bRec.size - offset) : undefined;
+              markBufferUsed(bufId, offset, offset + (clampedSize ?? (bRec.size - offset)));
+              pass.setVertexBuffer(slot, bRec.gpuBuffer, offset, clampedSize);
+            }
+          }
+          break;
+        }
+        case OP_SET_INDEX_BUF: {
+          const bufId = cmdBuf[idx++];
+          const idxTypeOrd = cmdBuf[idx++];
+          const format: GPUIndexFormat = idxTypeOrd === 0 ? 'uint16' : 'uint32';
+          if (currentIndexBufId === bufId && currentIndexFormat === format && !passQuadIndexOverride) {
+            break;
+          }
+          const bRec = buffers.get(bufId);
+          if (bRec) {
+            markBufferUsed(bufId, 0, bRec.size);
+            if (
+              currentIndexFormat !== format &&
+              currentPipeline &&
+              (currentPipeline.topology === TOPO_TRIANGLE_STRIP || currentPipeline.topology === TOPO_DEBUG_LINE_STRIP)
+            ) {
+              passSpecPipe = null;
+            }
+            currentIndexBufId = bufId;
+            currentIndexFormat = format;
+            passQuadIndexOverride = false;
+            pass.setIndexBuffer(bRec.gpuBuffer, format);
+          }
+          break;
+        }
+        case OP_SET_VIEWPORT: {
+          const x = cmdBuf[idx++];
+          const y = cmdBuf[idx++];
+          const w = cmdBuf[idx++];
+          const h = cmdBuf[idx++];
+          const vx = Math.max(0, Math.min(activePassWidth, x));
+          const vy = Math.max(0, Math.min(activePassHeight, y));
+          const vw = Math.max(0, Math.min(activePassWidth - vx, w));
+          const vh = Math.max(0, Math.min(activePassHeight - vy, h));
+          if (vw > 0 && vh > 0) {
+            pass.setViewport(vx, vy, vw, vh, 0, 1);
+          }
+          break;
+        }
+        case OP_ENABLE_SCISSOR: {
+          const x = cmdBuf[idx++];
+          const y = cmdBuf[idx++];
+          const w = cmdBuf[idx++];
+          const h = cmdBuf[idx++];
+          const x0 = Math.max(activePassArea.x, x);
+          const y0 = Math.max(activePassArea.y, y);
+          const x1 = Math.min(activePassArea.x + activePassArea.w, x + w);
+          const y1 = Math.min(activePassArea.y + activePassArea.h, y + h);
+          const cx = Math.max(0, Math.min(activePassWidth, x0));
+          const cy = Math.max(0, Math.min(activePassHeight, y0));
+          const cw = Math.max(0, Math.min(activePassWidth - cx, x1 - cx));
+          const ch = Math.max(0, Math.min(activePassHeight - cy, y1 - cy));
+          passScissorActive = true;
+          pass.setScissorRect(cx, cy, cw, ch);
+          break;
+        }
+        case OP_DISABLE_SCISSOR: {
+          if (passScissorActive) {
+            passScissorActive = false;
+            pass.setScissorRect(activePassArea.x, activePassArea.y, activePassArea.w, activePassArea.h);
+          }
+          break;
+        }
+        case OP_DRAW: {
+          const vertexCount = cmdBuf[idx++];
+          const instanceCount = cmdBuf[idx++];
+          const firstVertex = cmdBuf[idx++];
+          const firstInstance = cmdBuf[idx++];
+          if (!ensurePassBound(pass) || vertexCount <= 0 || instanceCount <= 0) break;
+          if (currentPipeline!.topology === TOPO_QUADS) {
+            const idxCount = Math.floor(vertexCount / 4) * 6;
+            if (idxCount > 0) {
+              pass.setIndexBuffer(ensureQuadIndexBuffer(firstVertex + vertexCount), 'uint32');
+              passQuadIndexOverride = true;
+              pass.drawIndexed(idxCount, instanceCount, 0, firstVertex, firstInstance);
+              recordDrawStats(1, Math.floor(idxCount / 3) * instanceCount);
+            }
+          } else if (currentPipeline!.topology === TOPO_TRIANGLE_FAN) {
+            const idxCount = Math.max(0, vertexCount - 2) * 3;
+            if (idxCount > 0) {
+              pass.setIndexBuffer(ensureFanIndexBuffer(vertexCount), 'uint32');
+              passQuadIndexOverride = true;
+              pass.drawIndexed(idxCount, instanceCount, 0, firstVertex, firstInstance);
+              recordDrawStats(1, Math.floor(idxCount / 3) * instanceCount);
+            }
+          } else {
+            pass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
+            recordDrawStats(1, Math.floor(vertexCount / 3) * instanceCount);
+          }
+          break;
+        }
+        case OP_DRAW_INDEXED: {
+          const indexCount = cmdBuf[idx++];
+          const instanceCount = cmdBuf[idx++];
+          const firstIndex = cmdBuf[idx++];
+          const baseVertex = cmdBuf[idx++];
+          const firstInstance = cmdBuf[idx++];
+          if (!ensurePassBound(pass) || currentIndexBufId === 0 || indexCount <= 0 || instanceCount <= 0) break;
+          restoreRealIndexBuffer(pass);
+          pass.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+          recordDrawStats(1, Math.floor(indexCount / 3) * instanceCount);
+          break;
+        }
+        case OP_DRAW_INDIRECT: {
+          const bufId = cmdBuf[idx++];
+          const offLo = cmdBuf[idx++] >>> 0;
+          const offHi = cmdBuf[idx++];
+          const drawCount = cmdBuf[idx++];
+          const bRec = buffers.get(bufId);
+          if (!ensurePassBound(pass) || !bRec || drawCount <= 0) break;
+          const baseOff = offLo + offHi * 4294967296;
+          markBufferUsed(bufId, baseOff, baseOff + drawCount * 16);
+          for (let di = 0; di < drawCount; di++) {
+            pass.drawIndirect(bRec.gpuBuffer, baseOff + di * 16);
+          }
+          recordDrawStats(drawCount, 0);
+          break;
+        }
+        case OP_DRAW_INDEXED_INDIRECT: {
+          const bufId = cmdBuf[idx++];
+          const offLo = cmdBuf[idx++] >>> 0;
+          const offHi = cmdBuf[idx++];
+          const drawCount = cmdBuf[idx++];
+          const bRec = buffers.get(bufId);
+          if (!ensurePassBound(pass) || currentIndexBufId === 0 || !bRec || drawCount <= 0) break;
+          restoreRealIndexBuffer(pass);
+          const baseOff = offLo + offHi * 4294967296;
+          markBufferUsed(bufId, baseOff, baseOff + drawCount * 20);
+          for (let di = 0; di < drawCount; di++) {
+            pass.drawIndexedIndirect(bRec.gpuBuffer, baseOff + di * 20);
+          }
+          recordDrawStats(drawCount, 0);
+          break;
+        }
+        case OP_PUSH_CONSTANTS: {
+          const byteLen = cmdBuf[idx++];
+          const words = cmdBuf[idx++];
+          const clampedWords = Math.min(words, PUSH_CONST_SLICE_SIZE / 4);
+          if (byteLen > 0) {
+            if (pushConstCursor + PUSH_CONST_SLICE_SIZE > PUSH_CONST_RING_SIZE) {
+              pushConstCursor = 0;
+            }
+            currentPushConstOffset = pushConstCursor;
+            const wordBase = currentPushConstOffset >>> 2;
+            for (let wi = 0; wi < clampedWords; wi++) {
+              pushConstStagingU32[wordBase + wi] = cmdBuf[idx + wi] >>> 0;
+            }
+            pushConstCursor += PUSH_CONST_SLICE_SIZE;
+            if (pushConstCursor > pushConstDirtyEnd) pushConstDirtyEnd = pushConstCursor;
+            passUniformDirty = true;
+          }
+          idx += words;
+          break;
+        }
+        case OP_MULTI_DRAW_INDEXED: {
+          const drawCount = cmdBuf[idx++];
+          const instanceCount = cmdBuf[idx++];
+          const firstInstance = cmdBuf[idx++];
+          const nextIdx = idx + Math.max(0, drawCount) * 3;
+          if (drawCount > 0 && instanceCount > 0 && currentIndexBufId !== 0 && ensurePassBound(pass)) {
+            restoreRealIndexBuffer(pass);
+            let executed = 0;
+            let totalTris = 0;
+            for (let d = 0; d < drawCount; d++) {
+              const base = idx + d * 3;
+              const firstIndex = cmdBuf[base];
+              const indexCount = cmdBuf[base + 1];
+              const baseVertex = cmdBuf[base + 2];
+              if (indexCount > 0) {
+                pass.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+                executed++;
+                totalTris += ((indexCount / 3) | 0) * instanceCount;
+              }
+            }
+            if (executed > 0) recordDrawStats(executed, totalTris);
+          }
+          idx = nextIdx;
+          break;
+        }
+        case OP_MULTI_DRAW: {
+          const drawCount = cmdBuf[idx++];
+          const instanceCount = cmdBuf[idx++];
+          const firstInstance = cmdBuf[idx++];
+          const nextIdx = idx + Math.max(0, drawCount) * 2;
+          if (drawCount > 0 && instanceCount > 0 && ensurePassBound(pass)) {
+            const topo = currentPipeline!.topology;
+            let executed = 0;
+            let totalTris = 0;
+            if (topo === TOPO_QUADS) {
+              let maxVert = 0;
+              for (let d = 0; d < drawCount; d++) {
+                const fv = cmdBuf[idx + d * 2];
+                const vc = cmdBuf[idx + d * 2 + 1];
+                if (vc >= 4 && fv + vc > maxVert) maxVert = fv + vc;
+              }
+              if (maxVert >= 4) {
+                pass.setIndexBuffer(ensureQuadIndexBuffer(maxVert), 'uint32');
+                passQuadIndexOverride = true;
+                for (let d = 0; d < drawCount; d++) {
+                  const fv = cmdBuf[idx + d * 2];
+                  const vc = cmdBuf[idx + d * 2 + 1];
+                  const idxCount = ((vc / 4) | 0) * 6;
+                  if (idxCount > 0) {
+                    pass.drawIndexed(idxCount, instanceCount, 0, fv, firstInstance);
+                    executed++;
+                    totalTris += ((idxCount / 3) | 0) * instanceCount;
+                  }
+                }
+              }
+            } else if (topo === TOPO_TRIANGLE_FAN) {
+              let maxVc = 0;
+              for (let d = 0; d < drawCount; d++) {
+                const vc = cmdBuf[idx + d * 2 + 1];
+                if (vc > maxVc) maxVc = vc;
+              }
+              if (maxVc >= 3) {
+                pass.setIndexBuffer(ensureFanIndexBuffer(maxVc), 'uint32');
+                passQuadIndexOverride = true;
+                for (let d = 0; d < drawCount; d++) {
+                  const fv = cmdBuf[idx + d * 2];
+                  const vc = cmdBuf[idx + d * 2 + 1];
+                  const idxCount = Math.max(0, vc - 2) * 3;
+                  if (idxCount > 0) {
+                    pass.drawIndexed(idxCount, instanceCount, 0, fv, firstInstance);
+                    executed++;
+                    totalTris += ((idxCount / 3) | 0) * instanceCount;
+                  }
+                }
+              }
+            } else {
+              for (let d = 0; d < drawCount; d++) {
+                const fv = cmdBuf[idx + d * 2];
+                const vc = cmdBuf[idx + d * 2 + 1];
+                if (vc > 0) {
+                  pass.draw(vc, instanceCount, fv, firstInstance);
+                  executed++;
+                  totalTris += ((vc / 3) | 0) * instanceCount;
+                }
+              }
+            }
+            if (executed > 0) recordDrawStats(executed, totalTris);
+          }
+          idx = nextIdx;
+          break;
+        }
+        default:
+          idx = end;
+          break;
+      }
+    }
   }
 
   let lastReportedErrors = -1;
@@ -1870,9 +3862,7 @@ struct _ClearParams {
       const rec = buffers.get(bufId);
       if (!rec) return;
       buffers.delete(bufId);
-      if ((rec.usage & (USAGE_UNIFORM | USAGE_UNIFORM_TEXEL_BUFFER)) !== 0) {
-        resourceDestroyEpoch++;
-      }
+      invalidateResourceDeps(bufBgRefs, bufId);
       pendingDestroyBuffers.push(rec.gpuBuffer);
       if (rec.tboTex) pendingDestroyTextures.push(rec.tboTex);
     },
@@ -1919,7 +3909,6 @@ struct _ClearParams {
       rec.destroyed = true;
       if (rec.liveViews <= 0) {
         textures.delete(texId);
-        resourceDestroyEpoch++;
         pendingDestroyTextures.push(rec.gpuTexture);
       }
     },
@@ -1962,7 +3951,7 @@ struct _ClearParams {
       const rec = textureViews.get(viewId);
       if (rec) {
         blitBgCache.delete(rec.gpuView);
-        resourceDestroyEpoch++;
+        invalidateResourceDeps(viewBgRefs, viewId);
         const tex = textures.get(rec.texId);
         if (tex) {
           tex.liveViews = Math.max(0, tex.liveViews - 1);
@@ -2003,7 +3992,7 @@ struct _ClearParams {
 
     destroySampler(_lib, samplerId: number) {
       if (samplers.delete(samplerId)) {
-        resourceDestroyEpoch++;
+        invalidateResourceDeps(samplerBgRefs, samplerId);
       }
     },
 
@@ -2425,7 +4414,7 @@ struct _ClearParams {
       const stencilRef = stencilEnabled ? (stencilParams[7] & 0xff) : 0;
 
       const id = allocId();
-      pipelines.set(id, {
+      const pipeRec: PipelineRec = {
         id,
         name: name ?? `Pipe#${id}`,
         vertModule: vert.mod,
@@ -2448,20 +4437,34 @@ struct _ClearParams {
         stencilRef,
         cullMode: cull ? 'back' : 'none',
         topology,
+        rawColorCount: Math.max(0, colorCount | 0),
         colorTargets,
         specialized: new Map(),
+        warmingKeys: new Set(),
         bindGroups: new Map(),
-        bindGroupsEpoch: resourceDestroyEpoch,
         hasTextureUniforms: uniforms.some((u) => u.type === UNI_COMBINED_IMAGE_SAMPLER),
         hasPushConstants:
           vert.res.bindings.some((b) => b.kind === 'push_constant') ||
           Boolean(frag?.res.bindings.some((b) => b.kind === 'push_constant')),
-      });
+        mruEntry: [null, null, null, null],
+        mruSpec: [null, null, null, null],
+        mruHash: new Int32Array(BG_MRU_SIZE),
+      };
+      pipelines.set(id, pipeRec);
+      prewarmStandardSpecializations(pipeRec);
       return id;
     },
 
     destroyPipeline(_lib, pipeId: number) {
-      pipelines.delete(pipeId);
+      const pipe = pipelines.get(pipeId);
+      if (pipe) {
+        for (const entry of pipe.bindGroups.values()) {
+          detachBindGroupEntry(entry);
+        }
+        pipe.bindGroups.clear();
+        pipe.warmingKeys.clear();
+        pipelines.delete(pipeId);
+      }
     },
 
     clearColorTexture(_lib, texId: number, r: number, g: number, b: number, a: number) {
@@ -2795,9 +4798,20 @@ struct _ClearParams {
       activePassColorFormats = colorFormats;
       activePassDepthFormat = depthFormat;
       activePassFormatSig = `${colorFormats.join(',')}|${depthFormat ?? 'none'}`;
+      if (!observedPassFormats.has(activePassFormatSig) && observedPassFormats.size < 16) {
+        observedPassFormats.set(activePassFormatSig, {
+          colorFormats: [...colorFormats],
+          depthFormat,
+        });
+      }
       activePassWidth = targetW;
       activePassHeight = targetH;
       currentPipeline = null;
+      passSpecPipe = null;
+      passUniformDirty = true;
+      passTexUniformDirty = true;
+      passQuadIndexOverride = false;
+      passScissorActive = false;
       boundBufId.fill(0);
       boundBufOff.fill(0);
       boundBufSize.fill(0);
@@ -2881,317 +4895,233 @@ struct _ClearParams {
     },
 
     flushRenderPassCommands(_lib, cmdBuf: Int32Array, count: number) {
-      if (!activePass || !cmdBuf) return;
+      flushRenderPassCommandsRange(cmdBuf, 0, count);
+    },
+
+    multiDrawIndexedInterleavedAddr(
+      _lib,
+      drawParamsAddr: Long,
+      instanceCount: number,
+      firstInstance: number,
+      drawCount: number,
+    ) {
+      if (!activePass || drawCount <= 0 || instanceCount <= 0 || currentIndexBufId === 0) return;
       const pass = activePass;
-      let idx = 0;
-      let specPipe: SpecializedPipelineRec | null = null;
-      let uniformDirty = true;
-      let texUniformDirty = true;
-      let quadIndexOverride = false;
-      let scissorActive = false;
-
-      const ensureBound = () => {
-        if (
-          !currentPipeline ||
-          currentPipeline.invalid ||
-          currentPipeline.vertEntry?.invalid ||
-          currentPipeline.fragEntry?.invalid
-        ) {
-          return false;
-        }
-        const isStripTopo =
-          currentPipeline.topology === TOPO_TRIANGLE_STRIP ||
-          currentPipeline.topology === TOPO_DEBUG_LINE_STRIP;
-        const curIdxFmt = currentIndexBufId > 0 ? currentIndexFormat : 'uint32';
-        const stripMismatch =
-          isStripTopo &&
-          specPipe !== null &&
-          specPipe.stripIndexFormat !== curIdxFmt;
-        if (!specPipe || stripMismatch || (texUniformDirty && currentPipeline.hasTextureUniforms)) {
-          const nextSpec = getOrCreateSpecializedPipeline(currentPipeline);
-          texUniformDirty = false;
-          if (nextSpec.invalid) {
-            return false;
-          }
-          if (nextSpec !== specPipe) {
-            specPipe = nextSpec;
-            pass.setPipeline(specPipe.pipeline);
-            if (currentPipeline.stencilEnabled) {
-              pass.setStencilReference(currentPipeline.stencilRef);
-            }
-            uniformDirty = true;
-          }
-        }
-        if (specPipe?.invalid) {
-          return false;
-        }
-        if (uniformDirty && specPipe) {
-          bindCurrentUniformGroup(currentPipeline, specPipe);
-          uniformDirty = false;
-        }
-        return true;
-      };
-
-      while (idx < count) {
-        const op = cmdBuf[idx++];
-        switch (op) {
-          case OP_SET_PIPELINE: {
-            const pipeId = cmdBuf[idx++];
-            if (currentPipeline?.id === pipeId && specPipe !== null) break;
-            currentPipeline = pipelines.get(pipeId) ?? null;
-            specPipe = null;
-            uniformDirty = true;
-            texUniformDirty = true;
-            break;
-          }
-          case OP_SET_UNIFORM_BUF: {
-            const slot = cmdBuf[idx++];
-            const bufId = cmdBuf[idx++];
-            const offLo = cmdBuf[idx++] >>> 0;
-            const offHi = cmdBuf[idx++];
-            const lenLo = cmdBuf[idx++] >>> 0;
-            const lenHi = cmdBuf[idx++];
-            const off = offLo + offHi * 4294967296;
-            const len = lenLo + lenHi * 4294967296;
-            if (bufId > 0) {
-              const alignedOff = off & ~255;
-              const bRec = buffers.get(bufId);
-              const span = len > 0 ? Math.max(256, len) : (bRec ? bRec.size - alignedOff : 65536);
-              markBufferUsed(bufId, alignedOff, alignedOff + span);
-            }
-            if (slot >= 0 && slot < MAX_UNIFORM_SLOTS) {
-              if (boundBufId[slot] !== bufId || boundBufOff[slot] !== off || boundBufSize[slot] !== len) {
-                boundBufId[slot] = bufId;
-                boundBufOff[slot] = off;
-                boundBufSize[slot] = len;
-                uniformDirty = true;
-              }
-            }
-            break;
-          }
-          case OP_SET_UNIFORM_TEX: {
-            const slot = cmdBuf[idx++];
-            const viewId = cmdBuf[idx++];
-            const samplerId = cmdBuf[idx++];
-            const viewRec = viewId ? textureViews.get(viewId) : undefined;
-            if (viewRec) activeUsedTextures.add(viewRec.texId);
-            if (slot >= 0 && slot < MAX_UNIFORM_SLOTS) {
-              if (boundTexViewId[slot] !== viewId || boundTexSampId[slot] !== samplerId) {
-                if (boundTexViewId[slot] !== viewId) texUniformDirty = true;
-                boundTexViewId[slot] = viewId;
-                boundTexSampId[slot] = samplerId;
-                uniformDirty = true;
-              }
-            }
-            break;
-          }
-          case OP_SET_UNIFORM_NULL: {
-            const slot = cmdBuf[idx++];
-            if (slot >= 0 && slot < MAX_UNIFORM_SLOTS) {
-              if (boundBufId[slot] !== 0 || boundTexViewId[slot] !== 0 || boundTexSampId[slot] !== 0) {
-                if (boundTexViewId[slot] !== 0) texUniformDirty = true;
-                boundBufId[slot] = 0;
-                boundBufOff[slot] = 0;
-                boundBufSize[slot] = 0;
-                boundTexViewId[slot] = 0;
-                boundTexSampId[slot] = 0;
-                uniformDirty = true;
-              }
-            }
-            break;
-          }
-          case OP_SET_VERTEX_BUF: {
-            const slot = cmdBuf[idx++];
-            const bufId = cmdBuf[idx++];
-            const offLo = cmdBuf[idx++] >>> 0;
-            const offHi = cmdBuf[idx++];
-            const lenLo = cmdBuf[idx++] >>> 0;
-            const lenHi = cmdBuf[idx++];
-            const bRec = buffers.get(bufId);
-            if (bRec) {
-              const rawOff = offLo + offHi * 4294967296;
-              const offset = rawOff & ~3;
-              const rawSize = lenLo + lenHi * 4294967296;
-              if (offset >= 0 && offset < bRec.size) {
-                const clampedSize = rawSize > 0 ? Math.min(rawSize, bRec.size - offset) : undefined;
-                markBufferUsed(bufId, offset, offset + (clampedSize ?? (bRec.size - offset)));
-                pass.setVertexBuffer(slot, bRec.gpuBuffer, offset, clampedSize);
-              }
-            }
-            break;
-          }
-          case OP_SET_INDEX_BUF: {
-            const bufId = cmdBuf[idx++];
-            const idxTypeOrd = cmdBuf[idx++];
-            const format: GPUIndexFormat = idxTypeOrd === 0 ? 'uint16' : 'uint32';
-            if (currentIndexBufId === bufId && currentIndexFormat === format && !quadIndexOverride) {
-              break;
-            }
-            const bRec = buffers.get(bufId);
-            if (bRec) {
-              markBufferUsed(bufId, 0, bRec.size);
-              if (
-                currentIndexFormat !== format &&
-                currentPipeline &&
-                (currentPipeline.topology === TOPO_TRIANGLE_STRIP || currentPipeline.topology === TOPO_DEBUG_LINE_STRIP)
-              ) {
-                specPipe = null;
-              }
-              currentIndexBufId = bufId;
-              currentIndexFormat = format;
-              quadIndexOverride = false;
-              pass.setIndexBuffer(bRec.gpuBuffer, format);
-            }
-            break;
-          }
-          case OP_SET_VIEWPORT: {
-            const x = cmdBuf[idx++];
-            const y = cmdBuf[idx++];
-            const w = cmdBuf[idx++];
-            const h = cmdBuf[idx++];
-            const vx = Math.max(0, Math.min(activePassWidth, x));
-            const vy = Math.max(0, Math.min(activePassHeight, y));
-            const vw = Math.max(0, Math.min(activePassWidth - vx, w));
-            const vh = Math.max(0, Math.min(activePassHeight - vy, h));
-            if (vw > 0 && vh > 0) {
-              pass.setViewport(vx, vy, vw, vh, 0, 1);
-            }
-            break;
-          }
-          case OP_ENABLE_SCISSOR: {
-            const x = cmdBuf[idx++];
-            const y = cmdBuf[idx++];
-            const w = cmdBuf[idx++];
-            const h = cmdBuf[idx++];
-            const x0 = Math.max(activePassArea.x, x);
-            const y0 = Math.max(activePassArea.y, y);
-            const x1 = Math.min(activePassArea.x + activePassArea.w, x + w);
-            const y1 = Math.min(activePassArea.y + activePassArea.h, y + h);
-            const cx = Math.max(0, Math.min(activePassWidth, x0));
-            const cy = Math.max(0, Math.min(activePassHeight, y0));
-            const cw = Math.max(0, Math.min(activePassWidth - cx, x1 - cx));
-            const ch = Math.max(0, Math.min(activePassHeight - cy, y1 - cy));
-            scissorActive = true;
-            pass.setScissorRect(cx, cy, cw, ch);
-            break;
-          }
-          case OP_DISABLE_SCISSOR: {
-            if (scissorActive) {
-              scissorActive = false;
-              pass.setScissorRect(activePassArea.x, activePassArea.y, activePassArea.w, activePassArea.h);
-            }
-            break;
-          }
-          case OP_DRAW: {
-            const vertexCount = cmdBuf[idx++];
-            const instanceCount = cmdBuf[idx++];
-            const firstVertex = cmdBuf[idx++];
-            const firstInstance = cmdBuf[idx++];
-            if (!ensureBound() || vertexCount <= 0 || instanceCount <= 0) break;
-            if (currentPipeline!.topology === TOPO_QUADS) {
-              const idxCount = Math.floor(vertexCount / 4) * 6;
-              if (idxCount > 0) {
-                pass.setIndexBuffer(ensureQuadIndexBuffer(firstVertex + vertexCount), 'uint32');
-                quadIndexOverride = true;
-                pass.drawIndexed(idxCount, instanceCount, 0, firstVertex, firstInstance);
-                recordDrawStats(1, Math.floor(idxCount / 3) * instanceCount);
-              }
-            } else if (currentPipeline!.topology === TOPO_TRIANGLE_FAN) {
-              const idxCount = Math.max(0, vertexCount - 2) * 3;
-              if (idxCount > 0) {
-                pass.setIndexBuffer(ensureFanIndexBuffer(vertexCount), 'uint32');
-                quadIndexOverride = true;
-                pass.drawIndexed(idxCount, instanceCount, 0, firstVertex, firstInstance);
-                recordDrawStats(1, Math.floor(idxCount / 3) * instanceCount);
-              }
-            } else {
-              pass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
-              recordDrawStats(1, Math.floor(vertexCount / 3) * instanceCount);
-            }
-            break;
-          }
-          case OP_DRAW_INDEXED: {
-            const indexCount = cmdBuf[idx++];
-            const instanceCount = cmdBuf[idx++];
-            const firstIndex = cmdBuf[idx++];
-            const baseVertex = cmdBuf[idx++];
-            const firstInstance = cmdBuf[idx++];
-            if (!ensureBound() || currentIndexBufId === 0 || indexCount <= 0 || instanceCount <= 0) break;
-            if (quadIndexOverride) {
-              const ib = buffers.get(currentIndexBufId);
-              if (ib) pass.setIndexBuffer(ib.gpuBuffer, currentIndexFormat);
-              quadIndexOverride = false;
-            }
+      if (!ensurePassBound(pass)) return;
+      restoreRealIndexBuffer(pass);
+      const { i32, dv } = getArenaInt32OrDataView(drawParamsAddr, drawCount * 3);
+      let executed = 0;
+      let totalTris = 0;
+      if (i32) {
+        for (let d = 0; d < drawCount; d++) {
+          const base = d * 3;
+          const firstIndex = i32[base];
+          const indexCount = i32[base + 1];
+          const baseVertex = i32[base + 2];
+          if (indexCount > 0) {
             pass.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
-            recordDrawStats(1, Math.floor(indexCount / 3) * instanceCount);
-            break;
+            executed++;
+            totalTris += ((indexCount / 3) | 0) * instanceCount;
           }
-          case OP_DRAW_INDIRECT: {
-            const bufId = cmdBuf[idx++];
-            const offLo = cmdBuf[idx++] >>> 0;
-            const offHi = cmdBuf[idx++];
-            const drawCount = cmdBuf[idx++];
-            const bRec = buffers.get(bufId);
-            if (!ensureBound() || !bRec || drawCount <= 0) break;
-            const baseOff = offLo + offHi * 4294967296;
-            markBufferUsed(bufId, baseOff, baseOff + drawCount * 16);
-            for (let di = 0; di < drawCount; di++) {
-              pass.drawIndirect(bRec.gpuBuffer, baseOff + di * 16);
-            }
-            recordDrawStats(drawCount, 0);
-            break;
+        }
+      } else if (dv) {
+        for (let d = 0; d < drawCount; d++) {
+          const base = d * 12;
+          const firstIndex = dv.getInt32(base, true);
+          const indexCount = dv.getInt32(base + 4, true);
+          const baseVertex = dv.getInt32(base + 8, true);
+          if (indexCount > 0) {
+            pass.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+            executed++;
+            totalTris += ((indexCount / 3) | 0) * instanceCount;
           }
-          case OP_DRAW_INDEXED_INDIRECT: {
-            const bufId = cmdBuf[idx++];
-            const offLo = cmdBuf[idx++] >>> 0;
-            const offHi = cmdBuf[idx++];
-            const drawCount = cmdBuf[idx++];
-            const bRec = buffers.get(bufId);
-            if (!ensureBound() || currentIndexBufId === 0 || !bRec || drawCount <= 0) break;
-            if (quadIndexOverride) {
-              const ib = buffers.get(currentIndexBufId);
-              if (ib) pass.setIndexBuffer(ib.gpuBuffer, currentIndexFormat);
-              quadIndexOverride = false;
-            }
-            const baseOff = offLo + offHi * 4294967296;
-            markBufferUsed(bufId, baseOff, baseOff + drawCount * 20);
-            for (let di = 0; di < drawCount; di++) {
-              pass.drawIndexedIndirect(bRec.gpuBuffer, baseOff + di * 20);
-            }
-            recordDrawStats(drawCount, 0);
-            break;
-          }
-          case OP_PUSH_CONSTANTS: {
-            const byteLen = cmdBuf[idx++];
-            const words = cmdBuf[idx++];
-            const clampedWords = Math.min(words, PUSH_CONST_SLICE_SIZE / 4);
-            if (byteLen > 0) {
-              if (pushConstCursor + PUSH_CONST_SLICE_SIZE > PUSH_CONST_RING_SIZE) {
-                pushConstCursor = 0;
-              }
-              currentPushConstOffset = pushConstCursor;
-              const wordBase = currentPushConstOffset >>> 2;
-              for (let wi = 0; wi < clampedWords; wi++) {
-                pushConstStagingU32[wordBase + wi] = cmdBuf[idx + wi] >>> 0;
-              }
-              pushConstCursor += PUSH_CONST_SLICE_SIZE;
-              if (pushConstCursor > pushConstDirtyEnd) pushConstDirtyEnd = pushConstCursor;
-              uniformDirty = true;
-            }
-            idx += words;
-            break;
-          }
-          default:
-            idx = count;
-            break;
         }
       }
+      if (executed > 0) recordDrawStats(executed, totalTris);
+    },
+
+    multiDrawIndexedSeparateAddr(
+      _lib,
+      firstIndexOffsetsAddr: Long,
+      indexCountsAddr: Long,
+      vertexOffsetsAddr: Long,
+      indexByteSize: number,
+      drawCount: number,
+    ) {
+      if (!activePass || drawCount <= 0 || currentIndexBufId === 0) return;
+      const pass = activePass;
+      if (!ensurePassBound(pass)) return;
+      restoreRealIndexBuffer(pass);
+      const idxDiv = indexByteSize > 0 ? indexByteSize : 4;
+      const fView = getArenaInt32OrDataView(firstIndexOffsetsAddr, drawCount * 2);
+      const cView = getArenaInt32OrDataView(indexCountsAddr, drawCount);
+      const hasVertOff = asLongNumber(vertexOffsetsAddr) !== 0;
+      const vView = hasVertOff ? getArenaInt32OrDataView(vertexOffsetsAddr, drawCount) : null;
+      const fI32 = fView.i32;
+      const fDv = fView.dv;
+      const cI32 = cView.i32;
+      const cDv = cView.dv;
+      const vI32 = vView?.i32 ?? null;
+      const vDv = vView?.dv ?? null;
+      let executed = 0;
+      let totalTris = 0;
+      for (let d = 0; d < drawCount; d++) {
+        const indexCount = cI32 ? cI32[d] : cDv!.getInt32(d * 4, true);
+        if (indexCount <= 0) continue;
+        const lo = fI32 ? (fI32[d * 2] >>> 0) : fDv!.getUint32(d * 8, true);
+        const hi = fI32 ? fI32[d * 2 + 1] : fDv!.getInt32(d * 8 + 4, true);
+        const byteOff = hi === 0 ? lo : lo + hi * 4294967296;
+        const firstIndex = Math.floor(byteOff / idxDiv);
+        const baseVertex = vI32 ? vI32[d] : vDv ? vDv.getInt32(d * 4, true) : 0;
+        pass.drawIndexed(indexCount, 1, firstIndex, baseVertex, 0);
+        executed++;
+        totalTris += (indexCount / 3) | 0;
+      }
+      if (executed > 0) recordDrawStats(executed, totalTris);
+    },
+
+    multiDrawInterleavedAddr(
+      _lib,
+      drawParamsAddr: Long,
+      instanceCount: number,
+      firstInstance: number,
+      drawCount: number,
+    ) {
+      if (!activePass || drawCount <= 0 || instanceCount <= 0) return;
+      const pass = activePass;
+      if (!ensurePassBound(pass)) return;
+      const { i32, dv } = getArenaInt32OrDataView(drawParamsAddr, drawCount * 2);
+      const topo = currentPipeline!.topology;
+      let executed = 0;
+      let totalTris = 0;
+      if (topo === TOPO_QUADS) {
+        let maxVert = 0;
+        for (let d = 0; d < drawCount; d++) {
+          const fv = i32 ? i32[d * 2] : dv!.getInt32(d * 8, true);
+          const vc = i32 ? i32[d * 2 + 1] : dv!.getInt32(d * 8 + 4, true);
+          if (vc >= 4 && fv + vc > maxVert) maxVert = fv + vc;
+        }
+        if (maxVert >= 4) {
+          pass.setIndexBuffer(ensureQuadIndexBuffer(maxVert), 'uint32');
+          passQuadIndexOverride = true;
+          for (let d = 0; d < drawCount; d++) {
+            const fv = i32 ? i32[d * 2] : dv!.getInt32(d * 8, true);
+            const vc = i32 ? i32[d * 2 + 1] : dv!.getInt32(d * 8 + 4, true);
+            const idxCount = ((vc / 4) | 0) * 6;
+            if (idxCount > 0) {
+              pass.drawIndexed(idxCount, instanceCount, 0, fv, firstInstance);
+              executed++;
+              totalTris += ((idxCount / 3) | 0) * instanceCount;
+            }
+          }
+        }
+      } else if (topo === TOPO_TRIANGLE_FAN) {
+        let maxVc = 0;
+        for (let d = 0; d < drawCount; d++) {
+          const vc = i32 ? i32[d * 2 + 1] : dv!.getInt32(d * 8 + 4, true);
+          if (vc > maxVc) maxVc = vc;
+        }
+        if (maxVc >= 3) {
+          pass.setIndexBuffer(ensureFanIndexBuffer(maxVc), 'uint32');
+          passQuadIndexOverride = true;
+          for (let d = 0; d < drawCount; d++) {
+            const fv = i32 ? i32[d * 2] : dv!.getInt32(d * 8, true);
+            const vc = i32 ? i32[d * 2 + 1] : dv!.getInt32(d * 8 + 4, true);
+            const idxCount = Math.max(0, vc - 2) * 3;
+            if (idxCount > 0) {
+              pass.drawIndexed(idxCount, instanceCount, 0, fv, firstInstance);
+              executed++;
+              totalTris += ((idxCount / 3) | 0) * instanceCount;
+            }
+          }
+        }
+      } else {
+        for (let d = 0; d < drawCount; d++) {
+          const fv = i32 ? i32[d * 2] : dv!.getInt32(d * 8, true);
+          const vc = i32 ? i32[d * 2 + 1] : dv!.getInt32(d * 8 + 4, true);
+          if (vc > 0) {
+            pass.draw(vc, instanceCount, fv, firstInstance);
+            executed++;
+            totalTris += ((vc / 3) | 0) * instanceCount;
+          }
+        }
+      }
+      if (executed > 0) recordDrawStats(executed, totalTris);
+    },
+
+    multiDrawSeparateAddr(_lib, firstVerticesAddr: Long, vertexCountsAddr: Long, drawCount: number) {
+      if (!activePass || drawCount <= 0) return;
+      const pass = activePass;
+      if (!ensurePassBound(pass)) return;
+      const fvView = getArenaInt32OrDataView(firstVerticesAddr, drawCount);
+      const vcView = getArenaInt32OrDataView(vertexCountsAddr, drawCount);
+      const fvI32 = fvView.i32;
+      const fvDv = fvView.dv;
+      const vcI32 = vcView.i32;
+      const vcDv = vcView.dv;
+      const topo = currentPipeline!.topology;
+      let executed = 0;
+      let totalTris = 0;
+      if (topo === TOPO_QUADS) {
+        let maxVert = 0;
+        for (let d = 0; d < drawCount; d++) {
+          const fv = fvI32 ? fvI32[d] : fvDv!.getInt32(d * 4, true);
+          const vc = vcI32 ? vcI32[d] : vcDv!.getInt32(d * 4, true);
+          if (vc >= 4 && fv + vc > maxVert) maxVert = fv + vc;
+        }
+        if (maxVert >= 4) {
+          pass.setIndexBuffer(ensureQuadIndexBuffer(maxVert), 'uint32');
+          passQuadIndexOverride = true;
+          for (let d = 0; d < drawCount; d++) {
+            const fv = fvI32 ? fvI32[d] : fvDv!.getInt32(d * 4, true);
+            const vc = vcI32 ? vcI32[d] : vcDv!.getInt32(d * 4, true);
+            const idxCount = ((vc / 4) | 0) * 6;
+            if (idxCount > 0) {
+              pass.drawIndexed(idxCount, 1, 0, fv, 0);
+              executed++;
+              totalTris += (idxCount / 3) | 0;
+            }
+          }
+        }
+      } else if (topo === TOPO_TRIANGLE_FAN) {
+        let maxVc = 0;
+        for (let d = 0; d < drawCount; d++) {
+          const vc = vcI32 ? vcI32[d] : vcDv!.getInt32(d * 4, true);
+          if (vc > maxVc) maxVc = vc;
+        }
+        if (maxVc >= 3) {
+          pass.setIndexBuffer(ensureFanIndexBuffer(maxVc), 'uint32');
+          passQuadIndexOverride = true;
+          for (let d = 0; d < drawCount; d++) {
+            const fv = fvI32 ? fvI32[d] : fvDv!.getInt32(d * 4, true);
+            const vc = vcI32 ? vcI32[d] : vcDv!.getInt32(d * 4, true);
+            const idxCount = Math.max(0, vc - 2) * 3;
+            if (idxCount > 0) {
+              pass.drawIndexed(idxCount, 1, 0, fv, 0);
+              executed++;
+              totalTris += (idxCount / 3) | 0;
+            }
+          }
+        }
+      } else {
+        for (let d = 0; d < drawCount; d++) {
+          const fv = fvI32 ? fvI32[d] : fvDv!.getInt32(d * 4, true);
+          const vc = vcI32 ? vcI32[d] : vcDv!.getInt32(d * 4, true);
+          if (vc > 0) {
+            pass.draw(vc, 1, fv, 0);
+            executed++;
+            totalTris += (vc / 3) | 0;
+          }
+        }
+      }
+      if (executed > 0) recordDrawStats(executed, totalTris);
     },
 
     endRenderPass() {
       if (activePass) {
         activePass.end();
         activePass = null;
+        passSpecPipe = null;
       }
     },
 
@@ -3304,9 +5234,15 @@ struct _ClearParams {
           : typeof document !== 'undefined' && document.visibilityState === 'visible';
 
       if (worldLoading) {
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 65);
-        });
+        if (options?.hostedInRenderWorker) {
+          // webgpuProxy.ts owns the single ~90ms world-loading throttle in gameWorker;
+          // avoid stacking a second 65ms sleep here before posting frameDone.
+          await fastYieldMacrotask();
+        } else {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 65);
+          });
+        }
       } else if (pageVisible && now - lastPresentAt < 13) {
         if (rafSupported) {
           await new Promise<void>((resolve) => {
@@ -3449,5 +5385,6 @@ struct _ClearParams {
       forcedNextId = id;
     },
     flushSubmit,
+    flushRenderPassCommandsRange,
   };
 }

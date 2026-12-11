@@ -1,5 +1,16 @@
 import type { MineWebCanvasHost, MineWebRuntimeStats, WebGpuSession, WorkerDiagnostics } from '../natives/contracts';
-import { createWebGpuCore, initWebGpuSession, type WebGpuCoreHandle } from '../natives/webgpu';
+import {
+  createWebGpuCore,
+  initWebGpuSession,
+  SAB_HDR_CLOSED,
+  SAB_HDR_CMD_READ,
+  SAB_HDR_CMD_WRITE,
+  SAB_HDR_PRODUCER_WAITING,
+  SAB_HDR_WAKE_PENDING,
+  WEBGPU_SAB_DATA_OFFSET,
+  WebGpuSabReader,
+  type WebGpuCoreHandle,
+} from '../natives/webgpu';
 import { preloadShaderCache } from '../natives/shader';
 
 export type RenderWorkerOp =
@@ -162,9 +173,10 @@ export type RenderWorkerOp =
   | { op: 'writeTimestamp'; poolId: number; index: number };
 
 export type RenderWorkerReq =
-  | { type: 'init'; canvas: OffscreenCanvas; allowFallbackAdapter?: boolean }
-  | { type: 'batch'; ops: RenderWorkerOp[] }
-  | { type: 'present'; frameSeq: number; visible: boolean; worldLoading: boolean }
+  | { type: 'init'; canvas: OffscreenCanvas; allowFallbackAdapter?: boolean; sab?: SharedArrayBuffer | null }
+  | { type: 'sabDrain' }
+  | { type: 'batch'; ops: RenderWorkerOp[]; sabBarrier?: boolean }
+  | { type: 'present'; frameSeq: number; visible: boolean; worldLoading: boolean; sabBarrier?: boolean }
   | { type: 'dispose' };
 
 export interface WebGpuCapsSnapshot {
@@ -180,7 +192,7 @@ export interface WebGpuCapsSnapshot {
 }
 
 export type RenderWorkerRes =
-  | { type: 'initResult'; ok: true; caps: WebGpuCapsSnapshot }
+  | { type: 'initResult'; ok: true; caps: WebGpuCapsSnapshot; sabActive?: boolean }
   | { type: 'initResult'; ok: false; error: string; canvas?: OffscreenCanvas; canvasTouched?: boolean }
   | { type: 'frameDone'; frameSeq: number; frameTris: number }
   | { type: 'readback'; callbackId: number; dstBufId: number; dstOffset: number; data: ArrayBuffer }
@@ -192,8 +204,10 @@ export type RenderWorkerRes =
 
 let session: WebGpuSession | null = null;
 let core: WebGpuCoreHandle | null = null;
+let sabReader: WebGpuSabReader | null = null;
 let lastVisible = true;
 let lastWorldLoading = false;
+let lastPresentFrameTris = 0;
 let workChain: Promise<void> = Promise.resolve();
 
 function post(msg: RenderWorkerRes, transfer?: Transferable[]): void {
@@ -525,6 +539,10 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
       core = createWebGpuCore(host, {
         isVisible: () => lastVisible,
         isWorldLoading: () => lastWorldLoading,
+        hostedInRenderWorker: true,
+        onPresentComplete: (frameTris) => {
+          lastPresentFrameTris = frameTris;
+        },
         onReadbackData: (callbackId, dstBufId, dstOffset, data) => {
           post({ type: 'readback', callbackId, dstBufId, dstOffset, data: data.buffer as ArrayBuffer }, [
             data.buffer as ArrayBuffer,
@@ -543,10 +561,28 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
         },
       });
 
+      sabReader = null;
+      if (msg.sab && typeof SharedArrayBuffer !== 'undefined' && msg.sab instanceof SharedArrayBuffer) {
+        let gpuAcceptsSharedView = true;
+        try {
+          const probeBuf = session.device.createBuffer({
+            label: 'MineWeb SabProbe',
+            size: 4,
+            usage: GPUBufferUsage.COPY_DST,
+          });
+          session.device.queue.writeBuffer(probeBuf, 0, new Uint8Array(msg.sab, WEBGPU_SAB_DATA_OFFSET, 4));
+          probeBuf.destroy();
+        } catch {
+          gpuAcceptsSharedView = false;
+        }
+        sabReader = new WebGpuSabReader(msg.sab, gpuAcceptsSharedView);
+      }
+
       const n = core.natives;
       post({
         type: 'initResult',
         ok: true,
+        sabActive: Boolean(sabReader),
         caps: {
           adapterName: n.Java_org_lwjgl_webgpu_WebGpuBridge_getAdapterName(null) as string,
           vendorName: n.Java_org_lwjgl_webgpu_WebGpuBridge_getVendorName(null) as string,
@@ -580,16 +616,40 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
     return;
   }
 
+  if (msg.type === 'sabDrain') {
+    if (sabReader && core) {
+      const res = sabReader.drain(core, false);
+      Atomics.store(sabReader.hdr, SAB_HDR_WAKE_PENDING, 0);
+      if (
+        !res.stoppedAtBarrier &&
+        Atomics.load(sabReader.hdr, SAB_HDR_CMD_WRITE) !== Atomics.load(sabReader.hdr, SAB_HDR_CMD_READ)
+      ) {
+        sabReader.drain(core, false);
+      }
+    }
+    return;
+  }
+
   if (msg.type === 'batch') {
+    if (sabReader && core && msg.sabBarrier) {
+      sabReader.drain(core, true);
+    }
     for (let i = 0; i < msg.ops.length; i++) {
       executeOp(msg.ops[i]);
+    }
+    if (sabReader && core) {
+      sabReader.drain(core, false);
     }
     return;
   }
 
   if (msg.type === 'present') {
+    if (sabReader && core) {
+      sabReader.drain(core, Boolean(msg.sabBarrier));
+    }
     lastVisible = msg.visible;
     lastWorldLoading = msg.worldLoading;
+    lastPresentFrameTris = 0;
     if (!core) {
       post({ type: 'frameDone', frameSeq: msg.frameSeq, frameTris: 0 });
       return;
@@ -605,12 +665,20 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
         msg: `[WebGPU-Worker] presentSurface failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
-      post({ type: 'frameDone', frameSeq: msg.frameSeq, frameTris: 0 });
+      post({ type: 'frameDone', frameSeq: msg.frameSeq, frameTris: lastPresentFrameTris });
+    }
+    if (sabReader && core) {
+      sabReader.drain(core, false);
     }
     return;
   }
 
   if (msg.type === 'dispose') {
+    if (sabReader) {
+      Atomics.store(sabReader.hdr, SAB_HDR_CLOSED, 1);
+      Atomics.notify(sabReader.hdr, SAB_HDR_PRODUCER_WAITING);
+      sabReader = null;
+    }
     try {
       session?.device.destroy();
     } catch {}
