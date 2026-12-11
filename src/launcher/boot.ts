@@ -68,6 +68,7 @@ export interface RuntimeLaunchOptions {
   canvas: HTMLCanvasElement | OffscreenCanvas;
   launchWidth: number;
   launchHeight: number;
+  requestFreshCanvas?: (width: number, height: number) => Promise<OffscreenCanvas | null>;
   inputBridge?: WorkerInputBridge;
   audioBridge?: WorkerAudioBridge;
   computePool?: ComputePool;
@@ -492,7 +493,8 @@ const CHEERPJ_GT_PATCHED =
   'if(((c instanceof RangeError|0)&1)!==0){a=Q;uu(a,n,(aB(a.a2.a29|0,1063408|0)|0)|0);break a;}}if((self.__mwGtErrCount=(self.__mwGtErrCount||0)+1)<=20)console.error("CheerpJ uncaught JS error:",c);debugger;}}';
 
 const CHEERPJ_MEM_DECL_TARGET = 'var memory=new WebAssembly.Memory({initial:18,maximum:4096});';
-const CHEERPJ_MEM_DECL_PATCHED = 'var memory=new WebAssembly.Memory({initial:18,maximum:16383});';
+const CHEERPJ_MEM_DECL_PATCHED =
+  'var memory=(function(){try{return new WebAssembly.Memory({initial:18,maximum:16383});}catch(e1){try{return new WebAssembly.Memory({initial:18,maximum:8192});}catch(e2){return new WebAssembly.Memory({initial:18,maximum:4096});}}})();';
 
 const CHEERPJ_YT_HEAD_TARGET =
   'function yT(M,R,U,X,aa,ah,ak){var an=null,B=null,n=0,v=0,E=0,K=null,H=0,ad=0,p=0,a=null,c=null,f=null,j=null,l=null,r=null,t=null,y=null,z=null,h=0;an=ay();B=-4280+an|0;P(B);n=32+B|0;yR(n);v=24+B|0;yP(v);E=16+B|0;yU(E,n,v,M|0,R|0,U|0,X|0,aa|0,ah,ak,0);';
@@ -1824,6 +1826,35 @@ export async function runMinecraftRuntime(
     preloadShaderCache(),
   ]);
 
+  let canvasNeedsReplacement = false;
+  const ensureCleanCanvas = async (): Promise<boolean> => {
+    if (!canvasNeedsReplacement) return true;
+    if (
+      typeof HTMLCanvasElement !== 'undefined' &&
+      activeCanvas instanceof HTMLCanvasElement
+    ) {
+      const fresh = activeCanvas.cloneNode(false) as HTMLCanvasElement;
+      fresh.width = activeCanvas.width || launchWidth;
+      fresh.height = activeCanvas.height || launchHeight;
+      activeCanvas.replaceWith(fresh);
+      activeCanvas = fresh;
+      hostCallbacks.canvas = activeCanvas;
+      canvasNeedsReplacement = false;
+      return true;
+    }
+    if (options.requestFreshCanvas) {
+      const fresh = await options.requestFreshCanvas(launchWidth, launchHeight);
+      if (fresh) {
+        activeCanvas = fresh;
+        hostCallbacks.canvas = activeCanvas;
+        canvasNeedsReplacement = false;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const allowFallbackAdapter = graphicsPref === 'webgpu';
   if (graphicsPref === 'auto' || graphicsPref === 'webgpu') {
     if (
       typeof document === 'undefined' &&
@@ -1831,7 +1862,10 @@ export async function runMinecraftRuntime(
       typeof OffscreenCanvas !== 'undefined' &&
       activeCanvas instanceof OffscreenCanvas
     ) {
-      webGpuWorker = await initWebGpuRenderWorker(activeCanvas, hostCallbacks);
+      const workerInit = await initWebGpuRenderWorker(activeCanvas, hostCallbacks, {
+        allowFallbackAdapter,
+      });
+      webGpuWorker = workerInit.handle;
       if (webGpuWorker) {
         resolvedGraphics = 'webgpu';
         // Avoid reading/mutating transferred OffscreenCanvas dimensions in sdl.ts
@@ -1856,10 +1890,33 @@ export async function runMinecraftRuntime(
         hostCallbacks.canvas = activeCanvas;
         hostCallbacks.webGpuOverrideNatives = webGpuWorker.natives;
         log('info', `[WebGPU] Dedicated Render Worker active (${webGpuWorker.caps.adapterName})`);
+      } else {
+        if (workerInit.returnedCanvas) {
+          activeCanvas = workerInit.returnedCanvas;
+          hostCallbacks.canvas = activeCanvas;
+        }
+        if (workerInit.canvasNeedsReplacement) {
+          canvasNeedsReplacement = true;
+        }
+        if (workerInit.error) {
+          log('warn', `[WebGPU] Render Worker init skipped/failed: ${workerInit.error}`);
+        }
       }
     }
     if (!webGpuWorker) {
-      webGpuSession = await initWebGpuSession(activeCanvas);
+      const canvasReadyForDirectGpu = await ensureCleanCanvas();
+      if (canvasReadyForDirectGpu) {
+        let directTouched = false;
+        webGpuSession = await initWebGpuSession(activeCanvas, {
+          allowFallbackAdapter,
+          onCanvasTouched: () => {
+            directTouched = true;
+          },
+        });
+        if (!webGpuSession && directTouched) {
+          canvasNeedsReplacement = true;
+        }
+      }
       if (webGpuSession) {
         resolvedGraphics = 'webgpu';
       } else if (graphicsPref === 'webgpu') {
@@ -1876,33 +1933,51 @@ export async function runMinecraftRuntime(
   }
 
   if (resolvedGraphics === 'webgl2') {
-    const glOpts: WebGLContextAttributes = {
-      alpha: false,
-      depth: true,
-      stencil: true,
-      antialias: false,
-      preserveDrawingBuffer: false,
-      powerPreference: 'high-performance',
+    const glOptTiers: Array<WebGLContextAttributes | undefined> = [
+      {
+        alpha: false,
+        depth: true,
+        stencil: true,
+        antialias: false,
+        preserveDrawingBuffer: false,
+        powerPreference: 'high-performance',
+      },
+      {
+        depth: true,
+        stencil: true,
+        antialias: false,
+        preserveDrawingBuffer: false,
+      },
+      undefined,
+    ];
+    const tryAcquireWebGl2 = (target: HTMLCanvasElement | OffscreenCanvas): WebGL2RenderingContext | null => {
+      for (const opts of glOptTiers) {
+        try {
+          const ctx = (
+            opts ? target.getContext('webgl2', opts) : target.getContext('webgl2')
+          ) as WebGL2RenderingContext | null;
+          if (ctx) return ctx;
+        } catch {
+          // Neutered or context-locked canvas; caller will request a fresh canvas.
+          return null;
+        }
+      }
+      return null;
     };
-    gl = activeCanvas.getContext('webgl2', glOpts) as WebGL2RenderingContext | null;
-    if (
-      !gl &&
-      graphicsPref === 'auto' &&
-      typeof HTMLCanvasElement !== 'undefined' &&
-      activeCanvas instanceof HTMLCanvasElement
-    ) {
-      const fresh = activeCanvas.cloneNode(false) as HTMLCanvasElement;
-      fresh.width = activeCanvas.width;
-      fresh.height = activeCanvas.height;
-      activeCanvas.replaceWith(fresh);
-      activeCanvas = fresh;
-      gl = activeCanvas.getContext('webgl2', glOpts) as WebGL2RenderingContext | null;
+
+    await ensureCleanCanvas();
+    gl = tryAcquireWebGl2(activeCanvas);
+    if (!gl && graphicsPref === 'auto') {
+      canvasNeedsReplacement = true;
+      if (await ensureCleanCanvas()) {
+        gl = tryAcquireWebGl2(activeCanvas);
+      }
     }
     if (!gl) {
       throw new Error(
         L(
-          'WebGL2 コンテキストを初期化できませんでした。ブラウザのハードウェアアクセラレーションが有効か確認してください。',
-          'Failed to initialize WebGL2 context. Please ensure hardware acceleration is enabled in your browser.',
+          'WebGL2 コンテキストを初期化できませんでした。ブラウザのハードウェアアクセラレーションが有効か確認するか、設定で実行モードを「Main Thread」に変更して再試行してください。',
+          'Failed to initialize WebGL2 context. Ensure hardware acceleration is enabled in your browser, or switch Execution Mode to "Main Thread" in Settings and retry.',
         ),
       );
     }

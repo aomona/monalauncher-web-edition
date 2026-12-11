@@ -132,6 +132,7 @@ interface GPUAdapterInfo {
   readonly architecture?: string;
   readonly device?: string;
   readonly description?: string;
+  readonly isFallbackAdapter?: boolean;
 }
 
 interface GPUSupportedLimits {
@@ -151,6 +152,7 @@ interface GPUAdapter {
   readonly limits: GPUSupportedLimits;
   readonly features: ReadonlySet<string>;
   readonly info?: GPUAdapterInfo;
+  readonly isFallbackAdapter?: boolean;
   requestAdapterInfo?(): Promise<GPUAdapterInfo>;
   requestDevice(descriptor?: {
     requiredFeatures?: string[];
@@ -410,6 +412,7 @@ interface GPUDevice extends EventTarget {
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline;
   createQuerySet(descriptor: { label?: string; type: 'occlusion' | 'timestamp'; count: number }): GPUQuerySet;
   createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
+  readonly lost?: Promise<{ reason?: string; message?: string }>;
   destroy(): void;
 }
 

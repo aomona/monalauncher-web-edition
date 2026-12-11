@@ -97,6 +97,12 @@ export type MainToWorkerMessage =
       op: VfsOp;
       path: string;
       data?: Uint8Array;
+    }
+  | {
+      type: 'freshCanvas';
+      id: number;
+      offscreenCanvas: OffscreenCanvas | null;
+      error?: string;
     };
 
 export type WorkerToMainMessage =
@@ -136,5 +142,6 @@ export type WorkerToMainMessage =
     }
   | { type: 'audio'; command: WorkerAudioCommand }
   | { type: 'audioBatch'; commands: WorkerAudioCommand[] }
+  | { type: 'requestFreshCanvas'; id: number; width: number; height: number }
   | { type: 'exited'; exitCode: number }
   | { type: 'error'; message: string };

@@ -4,6 +4,7 @@ import {
   type MineWebCanvasHost,
   type NativeRegistry,
 } from './contracts';
+import { requestBestWebGpuAdapter, requestWebGpuDeviceSafe } from './webgpu';
 import type {
   RenderWorkerOp,
   RenderWorkerReq,
@@ -78,26 +79,46 @@ export interface WebGpuWorkerHandle {
   terminate: () => void;
 }
 
+export interface WebGpuWorkerInitResult {
+  handle: WebGpuWorkerHandle | null;
+  /** Non-null if the canvas is still intact & un-touched so the caller can reuse it without requesting a fresh one. */
+  returnedCanvas: OffscreenCanvas | null;
+  /** True when the OffscreenCanvas was transferred and either touched by WebGPU or lost on worker timeout/error. */
+  canvasNeedsReplacement: boolean;
+  error?: string;
+}
+
 /**
- * Probe WebGPU availability before transferring OffscreenCanvas, then spawn renderWorker.ts
- * to offload WebGPU device encoding, pipeline/bindgroup caches, and rAF pacing onto CPU Core #2.
+ * Probe WebGPU adapter + device availability BEFORE transferring OffscreenCanvas, then spawn
+ * renderWorker.ts to offload WebGPU device encoding, pipeline/bindgroup caches, and rAF pacing.
+ * Never silently neuters the OffscreenCanvas on failure.
  */
 export async function initWebGpuRenderWorker(
   canvas: OffscreenCanvas,
   host: MineWebCanvasHost,
-): Promise<WebGpuWorkerHandle | null> {
+  options?: { allowFallbackAdapter?: boolean },
+): Promise<WebGpuWorkerInitResult> {
   if (typeof Worker === 'undefined' || typeof navigator === 'undefined' || !navigator.gpu) {
-    return null;
+    return { handle: null, returnedCanvas: canvas, canvasNeedsReplacement: false, error: 'navigator.gpu unavailable' };
   }
 
-  let adapter: GPUAdapter | null = null;
-  try {
-    adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  } catch {
-    adapter = null;
+  const found = await requestBestWebGpuAdapter({
+    allowFallbackAdapter: options?.allowFallbackAdapter,
+  });
+  if (!found) {
+    return { handle: null, returnedCanvas: canvas, canvasNeedsReplacement: false, error: 'WebGPU adapter unavailable' };
   }
-  if (!adapter) {
-    return null;
+
+  // Probe device acquisition BEFORE transferring OffscreenCanvas so Linux Vulkan/Mesa
+  // requestDevice failures never neuter the canvas or stall fallback to WebGL2.
+  const probeDevice = await requestWebGpuDeviceSafe(found.adapter);
+  if (!probeDevice) {
+    return { handle: null, returnedCanvas: canvas, canvasNeedsReplacement: false, error: 'WebGPU device unavailable' };
+  }
+  try {
+    probeDevice.destroy();
+  } catch {
+    // Ignore probe cleanup errors.
   }
 
   const worker = new Worker(new URL('../workers/renderWorker.ts', import.meta.url), {
@@ -168,12 +189,21 @@ export async function initWebGpuRenderWorker(
     }
   };
 
-  const caps = await new Promise<WebGpuCapsSnapshot | null>((resolve) => {
+  type InitOutcome =
+    | { ok: true; caps: WebGpuCapsSnapshot }
+    | { ok: false; error: string; returnedCanvas: OffscreenCanvas | null; canvasNeedsReplacement: boolean };
+
+  const initOutcome = await new Promise<InitOutcome>((resolve) => {
     let settled = false;
     const timer = globalThis.setTimeout(() => {
       if (!settled) {
         settled = true;
-        resolve(null);
+        resolve({
+          ok: false,
+          error: 'renderWorker initialization timed out',
+          returnedCanvas: null,
+          canvasNeedsReplacement: true,
+        });
       }
     }, 10000);
 
@@ -185,7 +215,16 @@ export async function initWebGpuRenderWorker(
           if (!settled) {
             settled = true;
             globalThis.clearTimeout(timer);
-            resolve(msg.ok ? msg.caps : null);
+            if (msg.ok) {
+              resolve({ ok: true, caps: msg.caps });
+            } else {
+              resolve({
+                ok: false,
+                error: msg.error,
+                returnedCanvas: msg.canvas ?? null,
+                canvasNeedsReplacement: Boolean(msg.canvasTouched || !msg.canvas),
+              });
+            }
           }
           break;
         case 'frameDone':
@@ -245,21 +284,32 @@ export async function initWebGpuRenderWorker(
       }
     };
 
-    worker.onerror = () => {
+    worker.onerror = (ev) => {
       if (!settled) {
         settled = true;
         globalThis.clearTimeout(timer);
-        resolve(null);
+        resolve({
+          ok: false,
+          error: ev?.message || 'renderWorker error',
+          returnedCanvas: null,
+          canvasNeedsReplacement: true,
+        });
       }
     };
 
-    postReq({ type: 'init', canvas }, [canvas]);
+    postReq({ type: 'init', canvas, allowFallbackAdapter: options?.allowFallbackAdapter }, [canvas]);
   });
 
-  if (!caps) {
+  if (!initOutcome.ok) {
     worker.terminate();
-    return null;
+    return {
+      handle: null,
+      returnedCanvas: initOutcome.returnedCanvas,
+      canvasNeedsReplacement: initOutcome.canvasNeedsReplacement,
+      error: initOutcome.error,
+    };
   }
+  const caps = initOutcome.caps;
 
   (globalThis as unknown as { __mwRenderWorkerActive?: boolean }).__mwRenderWorkerActive = true;
 
@@ -896,16 +946,20 @@ export async function initWebGpuRenderWorker(
   ) as NativeRegistry;
 
   return {
-    natives,
-    caps,
-    terminate() {
-      (globalThis as unknown as { __mwRenderWorkerActive?: boolean }).__mwRenderWorkerActive = false;
-      for (const wake of frameWaiters.values()) wake();
-      frameWaiters.clear();
-      try {
-        postReq({ type: 'dispose' });
-      } catch {}
-      worker.terminate();
+    handle: {
+      natives,
+      caps,
+      terminate() {
+        (globalThis as unknown as { __mwRenderWorkerActive?: boolean }).__mwRenderWorkerActive = false;
+        for (const wake of frameWaiters.values()) wake();
+        frameWaiters.clear();
+        try {
+          postReq({ type: 'dispose' });
+        } catch {}
+        worker.terminate();
+      },
     },
+    returnedCanvas: null,
+    canvasNeedsReplacement: false,
   };
 }

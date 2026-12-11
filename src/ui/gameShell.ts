@@ -23,6 +23,7 @@ export type LogFilter = 'all' | 'info' | 'warn' | 'error';
 
 export interface GameShellController {
   getCanvas: () => HTMLCanvasElement;
+  replaceCanvas: (width?: number, height?: number) => HTMLCanvasElement;
   markCanvasTransferred: () => void;
   setDimensions: (width: number, height: number, fillStage?: boolean) => void;
   setStatus: (state: 'booting' | 'running' | 'error' | 'exited', detail: string) => void;
@@ -608,6 +609,19 @@ export function createGameShell(
   return {
     getCanvas() {
       return canvas;
+    },
+    replaceCanvas(width, height) {
+      const fresh = document.createElement('canvas');
+      fresh.id = 'mc-canvas';
+      fresh.className = canvas.className;
+      fresh.style.cssText = canvas.style.cssText;
+      fresh.width = Math.max(1, Math.floor(width ?? (canvas.width || 854)));
+      fresh.height = Math.max(1, Math.floor(height ?? (canvas.height || 480)));
+      fresh.tabIndex = 0;
+      canvas.replaceWith(fresh);
+      canvas = fresh;
+      canvasTransferred = false;
+      return fresh;
     },
     markCanvasTransferred() {
       canvasTransferred = true;

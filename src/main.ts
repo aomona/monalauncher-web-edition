@@ -205,6 +205,7 @@ function bootstrapApp(): void {
         width,
         height,
         onCanvasTransferred: () => gameShell.markCanvasTransferred(),
+        onReplaceCanvas: (w, h) => gameShell.replaceCanvas(w, h),
         callbacks: {
           onStage: (stage, detail) => {
             gameShell.setBootStage(stage, detail);

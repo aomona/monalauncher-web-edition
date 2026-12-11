@@ -55,6 +55,23 @@ const pendingExtFetches = new Map<
 >();
 let nextExtFetchId = 1;
 
+const pendingFreshCanvases = new Map<number, (canvas: OffscreenCanvas | null) => void>();
+let nextFreshCanvasId = 1;
+
+function requestFreshOffscreenCanvas(width: number, height: number): Promise<OffscreenCanvas | null> {
+  const id = nextFreshCanvasId++;
+  return new Promise<OffscreenCanvas | null>((resolve) => {
+    const timer = globalThis.setTimeout(() => {
+      if (pendingFreshCanvases.delete(id)) resolve(null);
+    }, 5000);
+    pendingFreshCanvases.set(id, (canvas) => {
+      globalThis.clearTimeout(timer);
+      resolve(canvas);
+    });
+    postToMain({ type: 'requestFreshCanvas', id, width, height });
+  });
+}
+
 function workerExtensionFetch(url: string | URL, init?: RequestInit): Promise<Response> {
   const signal = init?.signal ?? undefined;
   if (signal?.aborted) {
@@ -287,6 +304,7 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       canvas: config.offscreenCanvas,
       launchWidth: config.width,
       launchHeight: config.height,
+      requestFreshCanvas: requestFreshOffscreenCanvas,
       inputBridge,
       audioBridge,
       computePool,
@@ -400,6 +418,12 @@ globalThis.addEventListener('message', (ev: Event) => {
         });
       }
     })();
+  } else if (msg.type === 'freshCanvas') {
+    const resolver = pendingFreshCanvases.get(msg.id);
+    if (resolver) {
+      pendingFreshCanvases.delete(msg.id);
+      resolver(msg.offscreenCanvas);
+    }
   } else if (msg.type === 'launch' && !launched) {
     launched = true;
     void startRuntimeInWorker(msg.config);

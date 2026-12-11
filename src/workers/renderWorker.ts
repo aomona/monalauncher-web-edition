@@ -162,7 +162,7 @@ export type RenderWorkerOp =
   | { op: 'writeTimestamp'; poolId: number; index: number };
 
 export type RenderWorkerReq =
-  | { type: 'init'; canvas: OffscreenCanvas }
+  | { type: 'init'; canvas: OffscreenCanvas; allowFallbackAdapter?: boolean }
   | { type: 'batch'; ops: RenderWorkerOp[] }
   | { type: 'present'; frameSeq: number; visible: boolean; worldLoading: boolean }
   | { type: 'dispose' };
@@ -181,7 +181,7 @@ export interface WebGpuCapsSnapshot {
 
 export type RenderWorkerRes =
   | { type: 'initResult'; ok: true; caps: WebGpuCapsSnapshot }
-  | { type: 'initResult'; ok: false; error: string }
+  | { type: 'initResult'; ok: false; error: string; canvas?: OffscreenCanvas; canvasTouched?: boolean }
   | { type: 'frameDone'; frameSeq: number; frameTris: number }
   | { type: 'readback'; callbackId: number; dstBufId: number; dstOffset: number; data: ArrayBuffer }
   | { type: 'queryPoolData'; poolId: number; values: ArrayBuffer; valid: ArrayBuffer }
@@ -466,14 +466,27 @@ function executeOp(op: RenderWorkerOp): void {
 
 async function handleMessage(msg: RenderWorkerReq): Promise<void> {
   if (msg.type === 'init') {
+    let canvasTouched = false;
     try {
       const [initSess] = await Promise.all([
-        initWebGpuSession(msg.canvas),
+        initWebGpuSession(msg.canvas, {
+          allowFallbackAdapter: msg.allowFallbackAdapter,
+          onCanvasTouched: () => {
+            canvasTouched = true;
+          },
+        }),
         preloadShaderCache().catch(() => {}),
       ]);
       session = initSess;
       if (!session) {
-        post({ type: 'initResult', ok: false, error: 'WebGPU adapter/device unavailable in renderWorker' });
+        const errText = 'WebGPU adapter/device/context unavailable in renderWorker';
+        if (!canvasTouched) {
+          post({ type: 'initResult', ok: false, error: errText, canvas: msg.canvas, canvasTouched: false }, [
+            msg.canvas,
+          ]);
+        } else {
+          post({ type: 'initResult', ok: false, error: errText, canvasTouched: true });
+        }
         return;
       }
       const host: MineWebCanvasHost = {
@@ -551,7 +564,18 @@ async function handleMessage(msg: RenderWorkerReq): Promise<void> {
         },
       });
     } catch (err) {
-      post({ type: 'initResult', ok: false, error: err instanceof Error ? err.message : String(err) });
+      const errText = err instanceof Error ? err.message : String(err);
+      if (!canvasTouched) {
+        try {
+          post({ type: 'initResult', ok: false, error: errText, canvas: msg.canvas, canvasTouched: false }, [
+            msg.canvas,
+          ]);
+          return;
+        } catch {
+          // Fall through without canvas transfer if already detached.
+        }
+      }
+      post({ type: 'initResult', ok: false, error: errText, canvasTouched });
     }
     return;
   }

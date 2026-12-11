@@ -345,9 +345,11 @@ function formatSpecFor(formatOrd: number, device: GPUDevice, forRenderAttachment
   if (spec.gpu === 'depth32float-stencil8' && !device.features.has('depth32float-stencil8')) {
     return { ...spec, gpu: 'depth24plus-stencil8' };
   }
-  // OIT depth-bounds passes blend into RGBA32_FLOAT; fall back to rgba16float if adapter lacks float32-blendable.
-  if (forRenderAttachment && spec.gpu === 'rgba32float' && !device.features.has('float32-blendable')) {
-    return GPU_FORMAT_TABLE[43];
+  // OIT depth-bounds passes blend into 32-bit float attachments; fall back to 16-bit float if adapter lacks float32-blendable.
+  if (forRenderAttachment && !device.features.has('float32-blendable')) {
+    if (spec.gpu === 'rgba32float') return GPU_FORMAT_TABLE[43];
+    if (spec.gpu === 'rg32float') return GPU_FORMAT_TABLE[41];
+    if (spec.gpu === 'r32float') return GPU_FORMAT_TABLE[40];
   }
   return spec;
 }
@@ -368,61 +370,150 @@ function tboGpuFormat(formatOrd: number): GPUTextureFormat {
   return spec.gpu;
 }
 
+export interface WebGpuInitOptions {
+  /** When false (default in 'auto' mode), skip CPU software fallback adapters so hardware WebGL2 can take over. */
+  allowFallbackAdapter?: boolean;
+  /** Optional callback invoked if the canvas was already bound to 'webgpu' before failing. */
+  onCanvasTouched?: () => void;
+}
+
+export function isSoftwareFallbackAdapter(adapter: GPUAdapter, info?: GPUAdapterInfo): boolean {
+  if (adapter.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
+    return true;
+  }
+  const desc = `${info?.vendor ?? ''} ${info?.architecture ?? ''} ${info?.device ?? ''} ${info?.description ?? ''}`.toLowerCase();
+  return /\b(?:swiftshader|llvmpipe|lavapipe|softpipe|microsoft basic render)\b/.test(desc);
+}
+
+/**
+ * Request a WebGPU adapter robustly across platforms.
+ * Linux Chromium (Mesa/Vulkan/hybrid GPUs) can return null for { powerPreference: 'high-performance' }
+ * while succeeding with default requestAdapter() options.
+ */
+export async function requestBestWebGpuAdapter(options?: {
+  allowFallbackAdapter?: boolean;
+}): Promise<{ adapter: GPUAdapter; info?: GPUAdapterInfo } | null> {
+  if (typeof navigator === 'undefined' || !navigator.gpu) {
+    return null;
+  }
+  let adapter: GPUAdapter | null = null;
+  try {
+    adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  } catch {
+    adapter = null;
+  }
+  if (!adapter) {
+    try {
+      adapter = await navigator.gpu.requestAdapter();
+    } catch {
+      adapter = null;
+    }
+  }
+  if (!adapter) return null;
+
+  const info =
+    adapter.info ??
+    (typeof adapter.requestAdapterInfo === 'function'
+      ? await adapter.requestAdapterInfo().catch(() => undefined)
+      : undefined);
+
+  if (options?.allowFallbackAdapter === false && isSoftwareFallbackAdapter(adapter, info)) {
+    console.warn(
+      'WebGPU adapter is a software fallback (e.g. SwiftShader/llvmpipe); falling back to WebGL2 in Auto mode:',
+      info?.description || info?.device || info?.architecture || 'fallback',
+    );
+    return null;
+  }
+
+  return { adapter, info };
+}
+
+/**
+ * Request a GPUDevice with progressive degradation when Linux Vulkan/Mesa drivers
+ * reject optional features or elevated limits.
+ */
+export async function requestWebGpuDeviceSafe(adapter: GPUAdapter): Promise<GPUDevice | null> {
+  const optionalFeatures: string[] = [];
+  for (const feat of ['float32-filterable', 'float32-blendable', 'depth32float-stencil8', 'indirect-first-instance', 'timestamp-query']) {
+    if (adapter.features.has(feat)) optionalFeatures.push(feat);
+  }
+
+  const requiredLimits: Record<string, number> = {};
+  if (adapter.limits.maxTextureDimension2D >= 8192) {
+    requiredLimits.maxTextureDimension2D = Math.min(16384, adapter.limits.maxTextureDimension2D);
+  }
+  if (adapter.limits.maxBufferSize >= 256 * 1024 * 1024) {
+    requiredLimits.maxBufferSize = Math.min(512 * 1024 * 1024, adapter.limits.maxBufferSize);
+  }
+  if (
+    typeof adapter.limits.maxInterStageShaderVariables === 'number' &&
+    adapter.limits.maxInterStageShaderVariables > 16
+  ) {
+    requiredLimits.maxInterStageShaderVariables = Math.min(32, adapter.limits.maxInterStageShaderVariables);
+  }
+
+  const attempts: Array<{ requiredFeatures?: string[]; requiredLimits?: Record<string, number> } | undefined> = [];
+  if (optionalFeatures.length || Object.keys(requiredLimits).length) {
+    attempts.push({
+      requiredFeatures: optionalFeatures.length ? optionalFeatures : undefined,
+      requiredLimits: Object.keys(requiredLimits).length ? requiredLimits : undefined,
+    });
+  }
+  if (optionalFeatures.length && Object.keys(requiredLimits).length) {
+    attempts.push({ requiredLimits });
+  }
+  attempts.push(undefined);
+
+  for (const desc of attempts) {
+    try {
+      const device = await adapter.requestDevice(desc);
+      if (device) return device;
+    } catch (err) {
+      console.warn('WebGPU requestDevice attempt failed, retrying with reduced requirements:', err);
+    }
+  }
+  return null;
+}
+
 /**
  * Acquire a WebGPU adapter, device, and configured canvas context upfront before JVM startup.
+ * Acquires adapter & device BEFORE calling canvas.getContext('webgpu') so failed GPU init never
+ * locks the canvas away from WebGL2 fallback.
  * Returns null if WebGPU is unavailable on this browser/GPU, allowing fallback to WebGL2.
  */
 export async function initWebGpuSession(
   canvas: HTMLCanvasElement | OffscreenCanvas,
+  options?: WebGpuInitOptions,
 ): Promise<WebGpuSession | null> {
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     return null;
   }
+  let device: GPUDevice | null = null;
   try {
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) return null;
-
-    const info =
-      adapter.info ??
-      (typeof adapter.requestAdapterInfo === 'function'
-        ? await adapter.requestAdapterInfo().catch(() => undefined)
-        : undefined);
-
-    const optionalFeatures: string[] = [];
-    for (const feat of ['float32-filterable', 'float32-blendable', 'depth32float-stencil8', 'indirect-first-instance', 'timestamp-query']) {
-      if (adapter.features.has(feat)) optionalFeatures.push(feat);
-    }
-
-    const requiredLimits: Record<string, number> = {};
-    if (adapter.limits.maxTextureDimension2D >= 8192) {
-      requiredLimits.maxTextureDimension2D = Math.min(16384, adapter.limits.maxTextureDimension2D);
-    }
-    if (adapter.limits.maxBufferSize >= 256 * 1024 * 1024) {
-      requiredLimits.maxBufferSize = Math.min(512 * 1024 * 1024, adapter.limits.maxBufferSize);
-    }
-    if (
-      typeof adapter.limits.maxInterStageShaderVariables === 'number' &&
-      adapter.limits.maxInterStageShaderVariables > 16
-    ) {
-      requiredLimits.maxInterStageShaderVariables = Math.min(32, adapter.limits.maxInterStageShaderVariables);
-    }
-
-    const device = await adapter.requestDevice({
-      requiredFeatures: optionalFeatures.length ? optionalFeatures : undefined,
-      requiredLimits: Object.keys(requiredLimits).length ? requiredLimits : undefined,
+    const found = await requestBestWebGpuAdapter({
+      allowFallbackAdapter: options?.allowFallbackAdapter,
     });
+    if (!found) return null;
+    const { adapter, info } = found;
+
+    device = await requestWebGpuDeviceSafe(adapter);
+    if (!device) return null;
 
     const format = navigator.gpu.getPreferredCanvasFormat();
+    options?.onCanvasTouched?.();
     const context = canvas.getContext('webgpu') as unknown as GPUCanvasContext | null;
     if (!context) {
       device.destroy();
       return null;
     }
 
+    // Only request RENDER_ATTACHMENT (guaranteed by WebGPU spec on all swapchains).
+    // Linux Chromium Vulkan (X11/Wayland) can reject COPY_DST on swapchain surfaces,
+    // and blitSurfaceFromTexture exclusively renders to the swapchain via a RenderPass.
     context.configure({
       device,
       format,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
       alphaMode: 'opaque',
     });
 
@@ -446,6 +537,16 @@ export async function initWebGpuSession(
       }
       console.error('[MineWeb WebGPU uncaptured error]', msg);
     };
+    device.lost?.then((lostInfo) => {
+      if (lostInfo?.reason === 'destroyed') return;
+      const msg = `WebGPU device lost (${lostInfo?.reason ?? 'unknown'}): ${lostInfo?.message ?? ''}`;
+      g.__mwWebGpuErrors = (g.__mwWebGpuErrors || 0) + 1;
+      if ((g.__mwWebGpuErrorLogs?.length ?? 0) < 30) {
+        g.__mwWebGpuErrorLogs!.push(msg);
+      }
+      g.__mwOnWebGpuError?.(msg);
+      console.error('[MineWeb WebGPU device lost]', msg);
+    }).catch(() => {});
 
     const adapterName = info?.device || info?.description || info?.architecture || 'WebGPU Adapter';
     const vendorName = info?.vendor || 'WebGPU';
@@ -461,6 +562,9 @@ export async function initWebGpuSession(
       driverInfo,
     };
   } catch (err) {
+    try {
+      device?.destroy();
+    } catch {}
     console.warn('WebGPU session initialization failed; will fall back to WebGL2:', err);
     return null;
   }
@@ -3115,7 +3219,7 @@ struct _ClearParams {
       s.context.configure({
         device: s.device,
         format: s.format,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
         alphaMode: 'opaque',
       });
     },

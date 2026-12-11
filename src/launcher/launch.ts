@@ -53,6 +53,7 @@ export interface LaunchOptions {
   width: number;
   height: number;
   onCanvasTransferred?: () => void;
+  onReplaceCanvas?: (width: number, height: number) => HTMLCanvasElement;
   callbacks?: BootCallbacks;
 }
 
@@ -222,17 +223,18 @@ export async function launchMinecraft263(
     ),
   );
 
-  const initialMetrics = getCanvasMetricsSnapshot(canvas, {
+  let activeDomCanvas = canvas;
+  const initialMetrics = getCanvasMetricsSnapshot(activeDomCanvas, {
     width: launchWidth,
     height: launchHeight,
   });
-  const offscreenCanvas = canvas.transferControlToOffscreen();
+  const offscreenCanvas = activeDomCanvas.transferControlToOffscreen();
   options.onCanvasTransferred?.();
 
   const worker = new Worker(new URL('../workers/gameWorker.ts', import.meta.url), {
     type: 'module',
   });
-  const inputHost = attachMainInputHost(canvas, worker, {
+  let inputHost = attachMainInputHost(activeDomCanvas, worker, {
     onOpenFileManager: callbacks?.onOpenFileManager,
     onGamepadChange: callbacks?.onGamepadChange,
   });
@@ -384,6 +386,40 @@ export async function launchMinecraft263(
             }
             callbacks?.onDiagnostics?.(msg.diag);
             break;
+          case 'requestFreshCanvas': {
+            try {
+              inputHost.dispose();
+              const nextW = Math.max(1, Math.floor(msg.width || launchWidth));
+              const nextH = Math.max(1, Math.floor(msg.height || launchHeight));
+              if (options.onReplaceCanvas) {
+                activeDomCanvas = options.onReplaceCanvas(nextW, nextH);
+              } else {
+                const fresh = activeDomCanvas.cloneNode(false) as HTMLCanvasElement;
+                fresh.width = nextW;
+                fresh.height = nextH;
+                activeDomCanvas.replaceWith(fresh);
+                activeDomCanvas = fresh;
+              }
+              const freshOffscreen = activeDomCanvas.transferControlToOffscreen();
+              options.onCanvasTransferred?.();
+              inputHost = attachMainInputHost(activeDomCanvas, worker, {
+                onOpenFileManager: callbacks?.onOpenFileManager,
+                onGamepadChange: callbacks?.onGamepadChange,
+              });
+              worker.postMessage(
+                { type: 'freshCanvas', id: msg.id, offscreenCanvas: freshOffscreen },
+                [freshOffscreen],
+              );
+            } catch (err) {
+              worker.postMessage({
+                type: 'freshCanvas',
+                id: msg.id,
+                offscreenCanvas: null,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+            break;
+          }
           case 'exited':
             if (!settled) {
               settled = true;
