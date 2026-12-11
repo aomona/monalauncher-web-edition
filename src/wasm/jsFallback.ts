@@ -388,11 +388,10 @@ export function beardifierEvalPointJs(
       const dy = Math.max(0, Math.max(y0 - y, y - maxY));
       sum += beardifierContribJs(dx, dy, dz, dyToGround) * 0.8;
     } else if (mode === 1) {
-      // BURY
-      const dy = Math.max(0, Math.max(minY - y, y - maxY));
-      sum += beardifierBuryContribJs(dx * 0.5, dy * 0.5, dz * 0.5);
+      // BURY: MC 26.4 Beardifier.sampleValueUnchecked uses unscaled dx, dz and dyToGround * 0.5
+      sum += beardifierBuryContribJs(dx, dyToGround * 0.5, dz);
     } else if (mode === 4) {
-      // ENCAPSULATE
+      // ENCAPSULATE: box-clamped dy with all three axes halved and 0.8 weight
       const dy = Math.max(0, Math.max(minY - y, y - maxY));
       sum += beardifierBuryContribJs(dx * 0.5, dy * 0.5, dz * 0.5) * 0.8;
     }

@@ -1297,10 +1297,22 @@ function buildKernelWasm(useSimd: boolean): Uint8Array {
               // mode == 1 (BURY) or mode == 4 (ENCAPSULATE)
               f.get(mode).i32_const(1).i32_eq().get(mode).i32_const(4).i32_eq().i32_or().if_();
               {
-                emitMax0(() => f.get(minY).get(y).i32_sub(), () => f.get(y).get(maxY).i32_sub(), dy);
-                f.get(dx).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dxf);
-                f.get(dy).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dyf);
-                f.get(dz).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dzf);
+                f.get(mode).i32_const(1).i32_eq().if_();
+                {
+                  // BURY: MC 26.4 uses unscaled dx, dz and dyToGround * 0.5
+                  f.get(dx).f64_convert_i32_s().set(dxf);
+                  f.get(dyToG).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dyf);
+                  f.get(dz).f64_convert_i32_s().set(dzf);
+                }
+                f.else_();
+                {
+                  // ENCAPSULATE: box-clamped dy with all three axes halved
+                  emitMax0(() => f.get(minY).get(y).i32_sub(), () => f.get(y).get(maxY).i32_sub(), dy);
+                  f.get(dx).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dxf);
+                  f.get(dy).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dyf);
+                  f.get(dz).f64_convert_i32_s().f64_const(0.5).f64_mul().set(dzf);
+                }
+                f.end();
                 f.get(dxf).get(dxf).f64_mul()
                   .get(dyf).get(dyf).f64_mul().f64_add()
                   .get(dzf).get(dzf).f64_mul().f64_add()
