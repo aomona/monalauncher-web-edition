@@ -402,7 +402,7 @@ class LiveWasmBackend implements WasmKernelBackend {
     } else {
       const dst = this.memU8;
       for (let i = 0; i < 256; i++) {
-        dst[i] = perms[i] & 255;
+        dst[WASM_PERLIN_PERMS_OFFSET + i] = perms[i] & 255;
       }
     }
   }

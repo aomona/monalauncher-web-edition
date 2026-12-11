@@ -239,30 +239,42 @@ export function dispatchSabVolumeSync(
   dataF64[SAB_VOL_F64_PARAMS_OFFSET + 6] = fudgeYScale;
 
   const op = isSmeared ? SAB_OP_SMEARED_PERLIN_VOLUME : SAB_OP_PERLIN_VOLUME;
-  const maxSlices = Math.min(sX, readyCount + 1);
-  const workerSlices = maxSlices - 1;
-  if (workerSlices <= 0) return false;
-
   const maxWorkerXPerBatch = Math.floor(SAB_VOL_MAX_FLOATS / yzStride);
   if (maxWorkerXPerBatch <= 0) return false;
 
-  const maxBatchX = Math.max(2, Math.floor((maxWorkerXPerBatch * maxSlices) / workerSlices));
+  let batchX0 = 0;
+  let batchReadyCount = readyCount;
+  while (batchX0 < sX) {
+    if (batchX0 > 0) {
+      // Re-filter IDLE workers before each subsequent batch so any worker that failed/timed out
+      // in an earlier batch is never re-dispatched or overwritten back to BUSY.
+      batchReadyCount = 0;
+      for (let w = 0; w < sabWorkerCount; w++) {
+        if (Atomics.load(ctrl, w * SAB_CTRL_STRIDE) === SAB_STATE_IDLE) {
+          readyScratch[batchReadyCount++] = w;
+        }
+      }
+    }
 
-  for (let batchX0 = 0; batchX0 < sX; batchX0 += maxBatchX) {
-    const batchX1 = Math.min(sX, batchX0 + maxBatchX);
-    const batchLenX = batchX1 - batchX0;
-    if (batchLenX < 2) {
+    const remTotalX = sX - batchX0;
+    if (batchReadyCount === 0 || remTotalX < 2) {
       if (isSmeared) {
         inlineBackend.smearedPerlinAddToVolumeSlice(
-          perms, vals, sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, ox, oy, oz, xzS, yS, amp, fudgeYScale, batchX0, batchX1,
+          perms, vals, sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, ox, oy, oz, xzS, yS, amp, fudgeYScale, batchX0, sX,
         );
       } else {
         inlineBackend.perlinAddToVolumeSlice(
-          perms, vals, sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, ox, oy, oz, xzS, yS, amp, batchX0, batchX1,
+          perms, vals, sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, ox, oy, oz, xzS, yS, amp, batchX0, sX,
         );
       }
-      continue;
+      break;
     }
+
+    const maxSlices = Math.min(remTotalX, batchReadyCount + 1);
+    const workerSlices = maxSlices - 1;
+    const maxBatchX = Math.max(2, Math.floor((maxWorkerXPerBatch * maxSlices) / workerSlices));
+    const batchX1 = Math.min(sX, batchX0 + maxBatchX);
+    const batchLenX = batchX1 - batchX0;
 
     const activeWorkers = Math.min(workerSlices, batchLenX - 1);
     const totalParts = activeWorkers + 1;
@@ -280,6 +292,7 @@ export function dispatchSabVolumeSync(
           perms, vals, sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, ox, oy, oz, xzS, yS, amp, batchX0, batchX1,
         );
       }
+      batchX0 = batchX1;
       continue;
     }
 
@@ -374,6 +387,8 @@ export function dispatchSabVolumeSync(
         }
       }
     }
+
+    batchX0 = batchX1;
   }
 
   return true;
