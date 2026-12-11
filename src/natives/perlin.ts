@@ -1,5 +1,6 @@
 /**
- * Bit-exact 3D Perlin sample evaluation shared by compute workers and unit tests.
+ * Bit-exact 3D Perlin sample evaluation and SharedArrayBuffer protocol constants
+ * shared by ComputePool, compute workers, Wasm kernels, and unit tests.
  * Matches `__mwPerlinLerp` in `src/launcher/boot.ts`.
  */
 
@@ -61,10 +62,42 @@ export function evalPerlinSample(
   return fr(y0 + fr(fz * fr(y1 - y0)));
 }
 
+// Per-worker control block stride: 16 int32s (64 bytes = 1 cache line to avoid false sharing)
+export const SAB_CTRL_STRIDE = 16;
+
+// Worker state transitions (ctrl[base + 0]):
+//   0 = booting (not ready yet)
+//   1 = idle/ready
+//   2 = work dispatched (busy)
+//  -1 = shutdown requested
+//  -2 = worker fatal error
+export const SAB_STATE_BOOTING = 0;
+export const SAB_STATE_IDLE = 1;
+export const SAB_STATE_BUSY = 2;
+export const SAB_STATE_SHUTDOWN = -1;
+export const SAB_STATE_ERROR = -2;
+
+// Operations (ctrl[base + 1])
+export const SAB_OP_PERLIN_GRID = 1;
+export const SAB_OP_PERLIN_VOLUME = 2;
+export const SAB_OP_SMEARED_PERLIN_VOLUME = 3;
+
+// Grid op layout inside dataSab (indices in 4-byte i32/f32 words)
 export const SAB_PERLIN_MAX_SAMPLES = 16384;
 export const SAB_PERLIN_COORDS_INT_OFFSET = 256;
 export const SAB_PERLIN_COORDS_FLOAT_OFFSET = 256 + SAB_PERLIN_MAX_SAMPLES * 3;
 export const SAB_PERLIN_OUT_FLOAT_OFFSET = SAB_PERLIN_COORDS_FLOAT_OFFSET + SAB_PERLIN_MAX_SAMPLES * 4;
-export const SAB_PERLIN_DATA_BYTES = (SAB_PERLIN_OUT_FLOAT_OFFSET + SAB_PERLIN_MAX_SAMPLES) * 4;
-export const SAB_CTRL_STRIDE = 4;
-export const SAB_OP_PERLIN_GRID = 1;
+
+// Volume op layout inside the same dataSab (non-overlapping with perms[0..255] i32s)
+// Bytes 0..1023:     perms (256 i32s; low byte of each is perm value)
+// Bytes 1024..1087:  int params [sX, sY, sZ, mbX, mbY, mbZ, stX, stY, stZ, sliceBaseX, ...] (i32 offset 256)
+// Bytes 1088..1151:  f64 params [ox, oy, oz, xzS, yS, amp, fudgeYScale, 0] (f64 offset 136)
+// Bytes 1280..end:   vals float32 slice buffer (f32 offset 320)
+export const SAB_VOL_INT_PARAMS_OFFSET = 256; // in i32 units (byte 1024)
+export const SAB_VOL_F64_PARAMS_OFFSET = 136; // in f64 units (byte 1088)
+export const SAB_VOL_VALS_FLOAT_OFFSET = 320; // in f32 units (byte 1280)
+export const SAB_PERLIN_DATA_BYTES = Math.max(
+  (SAB_PERLIN_OUT_FLOAT_OFFSET + SAB_PERLIN_MAX_SAMPLES) * 4,
+  1024 * 1024, // 1 MB -> 261,824 floats capacity for parallel volume slices
+);
+export const SAB_VOL_MAX_FLOATS = (SAB_PERLIN_DATA_BYTES >>> 2) - SAB_VOL_VALS_FLOAT_OFFSET;
