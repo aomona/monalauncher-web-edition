@@ -312,11 +312,15 @@ export class WebGpuSabWriter {
 
   writeCreateBufferBytes(id: number, usage: number, src: Uint8Array): boolean {
     const byteLen = src.byteLength;
+    const prevDataWrite = this.dataWrite;
     const dataSlot = this.reserveData(byteLen);
     if (!dataSlot) return false;
     if (byteLen > 0) this.dataU8.set(src, dataSlot.off);
     const slot = this.reserveCmd(6);
-    if (!slot) return false;
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_CREATE_BUFFER_BYTES;
     this.cmdI32[p + 1] = id;
@@ -331,11 +335,15 @@ export class WebGpuSabWriter {
   writeBuffer(bufId: number, dstOffset: number, src: Uint8Array): boolean {
     const byteLen = src.byteLength;
     if (byteLen <= 0) return true;
+    const prevDataWrite = this.dataWrite;
     const dataSlot = this.reserveData(byteLen);
     if (!dataSlot) return false;
     this.dataU8.set(src, dataSlot.off);
     const slot = this.reserveCmd(7);
-    if (!slot) return false;
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_WRITE_BUFFER;
     this.cmdI32[p + 1] = bufId;
@@ -421,6 +429,7 @@ export class WebGpuSabWriter {
     let labelOff = -1;
     let labelLen = 0;
     let labelEnd = -1;
+    const prevDataWrite = this.dataWrite;
     if (label && label.length > 0) {
       const encoded = this.utf8Enc.encode(label);
       const dataSlot = this.reserveData(encoded.byteLength);
@@ -431,7 +440,10 @@ export class WebGpuSabWriter {
       labelEnd = dataSlot.end;
     }
     const slot = this.reserveCmd(11);
-    if (!slot) return false;
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_CREATE_TEXTURE;
     this.cmdI32[p + 1] = id;
@@ -498,11 +510,15 @@ export class WebGpuSabWriter {
     src: Uint8Array,
   ): boolean {
     const byteLen = src.byteLength;
+    const prevDataWrite = this.dataWrite;
     const dataSlot = this.reserveData(byteLen);
     if (!dataSlot) return false;
     if (byteLen > 0) this.dataU8.set(src, dataSlot.off);
     const slot = this.reserveCmd(13);
-    if (!slot) return false;
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_WRITE_TEXTURE;
     this.cmdI32[p + 1] = texId;
@@ -693,9 +709,12 @@ export class WebGpuSabWriter {
     areaH: number,
   ): boolean {
     const cCount = Math.max(0, colorCount | 0);
+    const cmdNeed = 15 + cCount * 6;
+    if (cmdNeed >= this.cmdWords - 1) return false;
     let labelOff = -1;
     let labelLen = 0;
     let labelEnd = -1;
+    const prevDataWrite = this.dataWrite;
     if (label && label.length > 0) {
       const encoded = this.utf8Enc.encode(label);
       const dataSlot = this.reserveData(encoded.byteLength);
@@ -705,8 +724,11 @@ export class WebGpuSabWriter {
       labelLen = encoded.byteLength;
       labelEnd = dataSlot.end;
     }
-    const slot = this.reserveCmd(15 + cCount * 6);
-    if (!slot) return false;
+    const slot = this.reserveCmd(cmdNeed);
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_BEGIN_RENDER_PASS;
     this.cmdI32[p + 1] = cCount;
@@ -739,11 +761,15 @@ export class WebGpuSabWriter {
   writeFlushRenderPassCommands(cmdBuf: Int32Array, count: number): boolean {
     if (count <= 0) return true;
     const byteLen = count * 4;
+    const prevDataWrite = this.dataWrite;
     const dataSlot = this.reserveData(byteLen);
     if (!dataSlot) return false;
     this.dataI32.set(count === cmdBuf.length ? cmdBuf : cmdBuf.subarray(0, count), dataSlot.off >>> 2);
     const slot = this.reserveCmd(4);
-    if (!slot) return false;
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_FLUSH_RENDER_PASS_COMMANDS;
     this.cmdI32[p + 1] = dataSlot.off;
@@ -760,11 +786,15 @@ export class WebGpuSabWriter {
   writeFlushRenderPassCommandsDirect(intCount: number, fill: (dst: Int32Array, wordBase: number) => void): boolean {
     if (intCount <= 0) return true;
     const byteLen = intCount * 4;
+    const prevDataWrite = this.dataWrite;
     const dataSlot = this.reserveData(byteLen);
     if (!dataSlot) return false;
     fill(this.dataI32, dataSlot.off >>> 2);
     const slot = this.reserveCmd(4);
-    if (!slot) return false;
+    if (!slot) {
+      this.dataWrite = prevDataWrite;
+      return false;
+    }
     const p = slot.pos;
     this.cmdI32[p] = SAB_OP_FLUSH_RENDER_PASS_COMMANDS;
     this.cmdI32[p + 1] = dataSlot.off;
@@ -2041,6 +2071,10 @@ export function createWebGpuCore(
     for (const entry of set) {
       detachBindGroupEntry(entry);
     }
+    if (activePass) {
+      passUniformDirty = true;
+      if (depMap === viewBgRefs) passTexUniformDirty = true;
+    }
   };
 
   const markBufferUsed = (bufId: number, start: number, end: number): void => {
@@ -3132,7 +3166,7 @@ struct _ClearParams {
     }
 
     // Map fallback
-    let bgKey = `${activePassFormatSig}|UF${specPipe.unfiltMask}|NF${specPipe.nonFiltSamplerMask}`;
+    let bgKey = `${activePassFormatSig}|UF${specPipe.unfiltMask}|NF${specPipe.nonFiltSamplerMask}|S${specPipe.stripIndexFormat ?? ''}`;
     for (let i = 0; i < uLen; i++) {
       const u = pipe.uniforms[i];
       if (u.type === UNI_UNIFORM_BUFFER) {
@@ -3145,6 +3179,9 @@ struct _ClearParams {
     }
 
     let entry = pipe.bindGroups.get(bgKey);
+    if (entry && entry.specPipe !== specPipe) {
+      entry = undefined;
+    }
     if (!entry) {
       const dummy = ensureDummyResources();
       const entries: GPUBindGroupEntry[] = [];
@@ -3825,9 +3862,7 @@ struct _ClearParams {
       const rec = buffers.get(bufId);
       if (!rec) return;
       buffers.delete(bufId);
-      if ((rec.usage & (USAGE_UNIFORM | USAGE_UNIFORM_TEXEL_BUFFER)) !== 0) {
-        invalidateResourceDeps(bufBgRefs, bufId);
-      }
+      invalidateResourceDeps(bufBgRefs, bufId);
       pendingDestroyBuffers.push(rec.gpuBuffer);
       if (rec.tboTex) pendingDestroyTextures.push(rec.tboTex);
     },
