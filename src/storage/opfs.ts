@@ -6,7 +6,7 @@
 
 const OPFS_ROOT_DIR = 'mineweb-cache-v1';
 
-interface SyncAccessHandleLike {
+export interface SyncAccessHandleLike {
   getSize(): number;
   read(buffer: ArrayBufferView, options?: { at?: number }): number;
   write(buffer: ArrayBufferView, options?: { at?: number }): number;
@@ -15,8 +15,14 @@ interface SyncAccessHandleLike {
   close(): void;
 }
 
-interface FileHandleWithSync extends FileSystemFileHandle {
+export interface FileHandleWithSync extends FileSystemFileHandle {
   createSyncAccessHandle?: () => Promise<SyncAccessHandleLike>;
+  move?: (destDirOrName: FileSystemDirectoryHandle | string, newName?: string) => Promise<void>;
+}
+
+export interface DirectoryHandleWithEntries extends FileSystemDirectoryHandle {
+  entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
 }
 
 let opfsProbePromise: Promise<boolean> | null = null;
@@ -30,6 +36,76 @@ export function isOpfsSupported(): boolean {
     typeof navigator.storage !== 'undefined' &&
     typeof navigator.storage.getDirectory === 'function'
   );
+}
+
+export function isDedicatedWorkerContext(): boolean {
+  return typeof window === 'undefined' && typeof document === 'undefined';
+}
+
+export async function probeOpfsSyncAccessSupport(
+  dir?: FileSystemDirectoryHandle,
+): Promise<{ supported: boolean; reason?: string }> {
+  if (!isDedicatedWorkerContext()) {
+    return { supported: false, reason: 'not-in-worker' };
+  }
+  let targetDir = dir;
+  if (!targetDir) {
+    if (!isOpfsSupported()) {
+      return { supported: false, reason: 'opfs-unavailable' };
+    }
+    try {
+      targetDir = await navigator.storage.getDirectory();
+    } catch (err) {
+      return {
+        supported: false,
+        reason: `opfs-getDirectory-failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  const probeName = `.mw-sync-probe-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let created = false;
+  try {
+    const fileHandle = (await targetDir.getFileHandle(probeName, { create: true })) as FileHandleWithSync;
+    created = true;
+    if (typeof fileHandle.createSyncAccessHandle !== 'function') {
+      return { supported: false, reason: 'createSyncAccessHandle-missing' };
+    }
+    const sync = await fileHandle.createSyncAccessHandle();
+    try {
+      if (
+        typeof sync.getSize !== 'function' ||
+        typeof sync.read !== 'function' ||
+        typeof sync.write !== 'function' ||
+        typeof sync.truncate !== 'function' ||
+        typeof sync.flush !== 'function' ||
+        typeof sync.close !== 'function'
+      ) {
+        return { supported: false, reason: 'sync-handle-incomplete' };
+      }
+      lastOpfsKnownReady = true;
+      return { supported: true };
+    } finally {
+      try {
+        sync.close();
+      } catch {
+        // Ignore close errors on probe handle.
+      }
+    }
+  } catch (err) {
+    return {
+      supported: false,
+      reason: `sync-handle-probe-failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (created) {
+      try {
+        await (targetDir as DirectoryHandleWithEntries).removeEntry(probeName);
+      } catch {
+        // Ignore probe cleanup errors.
+      }
+    }
+  }
 }
 
 export function isOpfsKnownReady(): boolean {
