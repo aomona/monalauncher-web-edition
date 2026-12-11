@@ -144,6 +144,7 @@ interface GPUSupportedLimits {
   readonly minUniformBufferOffsetAlignment: number;
   readonly maxUniformBufferBindingSize: number;
   readonly maxBufferSize: number;
+  readonly maxInterStageShaderVariables?: number;
 }
 
 interface GPUAdapter {

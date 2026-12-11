@@ -40,7 +40,7 @@ export interface WgslTranslateOptions {
   uniformBindingMap?: Map<string, number>;
 }
 
-const WGSL_TRANSLATION_VERSION = 'wgsl-v6';
+const WGSL_TRANSLATION_VERSION = 'wgsl-v7';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
 
 const REL_OP_MAP: Record<string, string> = {
@@ -1168,6 +1168,55 @@ function translateBody(
       if (elemWant === 'uint' && (a.type === 'vec4' || a.type === 'ivec4')) return `vec4<u32>(${a.code})`;
       return a.code;
     });
+    // GLSL §5.4.2 allows narrowing vector/scalar constructors (e.g. vec4(vec3, vec3) -> arg1.x, vec3(vec4) -> arg0.xyz, float(vec3) -> arg0.x)
+    const targetVecMatch = /^[biu]?vec([234])$/.exec(typeTok);
+    if (targetVecMatch) {
+      const need = Number(targetVecMatch[1]);
+      if (args.length === 1) {
+        const srcLanes = laneCount(args[0].type);
+        if (srcLanes > need) {
+          const swiz = 'xyzw'.slice(0, need);
+          return {
+            code: `${wgslT}((${conv[0]}).${swiz})`,
+            type: typeTok,
+            isConstExpr: allArgsConst,
+            preStmts: argPre,
+          };
+        }
+      } else if (args.length > 1) {
+        let remaining = need;
+        const trimmed: string[] = [];
+        for (let i = 0; i < args.length && remaining > 0; i++) {
+          const srcLanes = laneCount(args[i].type);
+          if (srcLanes > remaining) {
+            const swiz = 'xyzw'.slice(0, remaining);
+            trimmed.push(`(${conv[i]}).${swiz}`);
+            remaining = 0;
+          } else {
+            trimmed.push(conv[i]);
+            remaining -= srcLanes;
+          }
+        }
+        return {
+          code: `${wgslT}(${trimmed.join(', ')})`,
+          type: typeTok,
+          isConstExpr: allArgsConst,
+          preStmts: argPre,
+        };
+      }
+    } else if (
+      (typeTok === 'float' || typeTok === 'int' || typeTok === 'uint' || typeTok === 'bool') &&
+      args.length === 1 &&
+      laneCount(args[0].type) > 1
+    ) {
+      return {
+        code: `${wgslT}((${conv[0]}).x)`,
+        type: typeTok,
+        isConstExpr: allArgsConst,
+        preStmts: argPre,
+      };
+    }
+
     return {
       code: `${wgslT}(${conv.join(', ')})`,
       type: typeTok,

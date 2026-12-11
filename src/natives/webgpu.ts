@@ -400,6 +400,12 @@ export async function initWebGpuSession(
     if (adapter.limits.maxBufferSize >= 256 * 1024 * 1024) {
       requiredLimits.maxBufferSize = Math.min(512 * 1024 * 1024, adapter.limits.maxBufferSize);
     }
+    if (
+      typeof adapter.limits.maxInterStageShaderVariables === 'number' &&
+      adapter.limits.maxInterStageShaderVariables > 16
+    ) {
+      requiredLimits.maxInterStageShaderVariables = Math.min(32, adapter.limits.maxInterStageShaderVariables);
+    }
 
     const device = await adapter.requestDevice({
       requiredFeatures: optionalFeatures.length ? optionalFeatures : undefined,
