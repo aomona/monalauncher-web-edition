@@ -40,7 +40,7 @@ export interface WgslTranslateOptions {
   uniformBindingMap?: Map<string, number>;
 }
 
-const WGSL_TRANSLATION_VERSION = 'wgsl-v4';
+const WGSL_TRANSLATION_VERSION = 'wgsl-v5';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
 
 const REL_OP_MAP: Record<string, string> = {
@@ -70,7 +70,8 @@ const INTEGER_TYPE_RE = /^(?:int|uint|[iu]vec[234])$/;
 const ASSIGN_OP_RE = /^(?:=|[+\-*/%&|^]=|<<=|>>=)$/;
 const DECL_QUALIFIERS = new Set([
   'const', 'in', 'out', 'inout', 'invariant', 'uniform', 'highp', 'mediump', 'lowp',
-  'flat', 'smooth', 'centroid', 'noperspective', 'precision',
+  'flat', 'smooth', 'centroid', 'noperspective', 'precision', 'sample', 'precise',
+  'coherent', 'volatile', 'restrict', 'readonly', 'writeonly',
 ]);
 
 // WGSL keywords/reserved words that cannot appear as ordinary identifiers
@@ -561,6 +562,7 @@ function translateBody(
     samplerParamName?: string;
     paramMutableWrap?: boolean;
     isCompileTimeConst?: boolean;
+    arrayDims?: string[];
   }
 
   const globalScope = new Map<string, ScopeEntry>();
@@ -602,6 +604,11 @@ function translateBody(
 
   const scopes: Map<string, ScopeEntry>[] = [globalScope];
   const structs = new Map<string, Map<string, string>>();
+  const structFieldArrays = new Map<string, Map<string, string[]>>();
+  let anonStructCounter = 0;
+  let tempCounter = 0;
+  const topLevelDecls: string[] = [];
+  const globalRuntimeInits: string[] = [];
   for (const inst of uboInstances) {
     structs.set(inst.structName, inst.fields);
     globalScope.set(inst.instance, {
@@ -611,6 +618,7 @@ function translateBody(
     });
   }
   const fnOverloads = new Map<string, FnSignature[]>();
+  const definedFnNames = new Set<string>();
 
   const isTypeTok = (tok: string) =>
     GLSL_SCALAR_VEC_MAT_RE.test(tok) || SAMPLER_TYPE_RE.test(tok) || structs.has(tok);
@@ -647,8 +655,85 @@ function translateBody(
     type: string | undefined;
     rawIdent?: string;
     isAssign?: boolean;
+    assignLhs?: string;
+    postIncOp?: '++' | '--';
     binOp?: string;
     isConstExpr?: boolean;
+    arrayLen?: number;
+    arrayDims?: string[];
+    preStmts?: string[];
+  }
+
+  function mergePre(...exprs: (ParsedExpr | undefined)[]): string[] | undefined {
+    let out: string[] | undefined;
+    for (const e of exprs) {
+      if (e?.preStmts && e.preStmts.length > 0) {
+        if (!out) out = [];
+        out.push(...e.preStmts);
+      }
+    }
+    return out;
+  }
+
+  function indentLines(stmts: string[] | undefined, indent: string): string[] {
+    if (!stmts || stmts.length === 0) return [];
+    const out: string[] = [];
+    for (const s of stmts) {
+      for (const line of s.split('\n')) {
+        out.push(`${indent}${line}`);
+      }
+    }
+    return out;
+  }
+
+  function formatIncrementStmt(targetExpr: ParsedExpr, op: '++' | '--'): string {
+    if (FLOATING_TYPE_RE.test(targetExpr.type ?? '')) {
+      return `${targetExpr.code} ${op === '++' ? '+=' : '-='} 1.0`;
+    }
+    return `${targetExpr.code} ${op}`;
+  }
+
+  function materializeExpr(e: ParsedExpr): ParsedExpr {
+    if (e.isAssign) {
+      const pre = [...(e.preStmts ?? []), `${e.code};`];
+      return {
+        code: e.assignLhs ?? e.code,
+        type: e.type,
+        arrayDims: e.arrayDims,
+        preStmts: pre,
+        isConstExpr: false,
+      };
+    }
+    if (e.postIncOp) {
+      const tmp = `_mw_tmp_${tempCounter++}`;
+      const pre = [
+        ...(e.preStmts ?? []),
+        `let ${tmp} = ${e.code};`,
+        `${formatIncrementStmt(e, e.postIncOp)};`,
+      ];
+      return {
+        code: tmp,
+        type: e.type,
+        arrayDims: e.arrayDims,
+        preStmts: pre,
+        isConstExpr: false,
+      };
+    }
+    return e;
+  }
+
+  function exprToStmtLines(e: ParsedExpr, indent: string): string[] {
+    const out = indentLines(e.preStmts, indent);
+    if (e.postIncOp) {
+      out.push(`${indent}${formatIncrementStmt(e, e.postIncOp)};`);
+    } else if (e.isAssign) {
+      out.push(`${indent}${e.code};`);
+    } else if (e.type && e.type !== 'void') {
+      out.push(`${indent}_ = ${e.code};`);
+    } else if (e.code) {
+      out.push(`${indent}${e.code};`);
+    }
+    return out;
   }
 
   function parseArrayDims(): string[] {
@@ -666,10 +751,32 @@ function translateBody(
     return dims;
   }
 
+  function tryParseDeclHeader(): { typeTok: string; typeDims: string[]; name: string } | null {
+    const saved = idx;
+    if (peek() === 'struct' && structs.has(peek(1)) && peek(2) !== '{') {
+      idx++;
+    }
+    if (!isTypeTok(peek())) {
+      idx = saved;
+      return null;
+    }
+    const typeTok = stream[idx++].text;
+    const typeDims = parseArrayDims();
+    if (!IDENTIFIER_RE.test(peek()) || peek() === 'true' || peek() === 'false') {
+      idx = saved;
+      return null;
+    }
+    const name = stream[idx++].text;
+    return { typeTok, typeDims, name };
+  }
+
   function resolveFunctionCall(
     fnName: string,
-    args: ParsedExpr[],
+    rawArgs: ParsedExpr[],
   ): ParsedExpr {
+    const args = rawArgs.map(materializeExpr);
+    const argPre = mergePre(...args);
+    const withPre = (res: ParsedExpr): ParsedExpr => (argPre ? { ...res, preStmts: [...argPre, ...(res.preStmts ?? [])] } : res);
     // 1. User-defined functions (resolve overload!)
     const candidates = fnOverloads.get(fnName);
     if (candidates && candidates.length > 0) {
@@ -712,10 +819,10 @@ function translateBody(
           formattedArgs.push(c.code);
         }
       }
-      return {
+      return withPre({
         code: `${best.wgslName}(${formattedArgs.join(', ')})`,
         type: best.returnType,
-      };
+      });
     }
 
     // 2. Texture builtins
@@ -727,25 +834,25 @@ function translateBody(
       if (args.length === 3) {
         const bias = coerceExprText(args[2].code, args[2].type, 'float');
         if (stage === 0) {
-          return { code: `textureSampleLevel(${sName}, ${sName}_s, ${uv.code}, ${bias.code})`, type: outType };
+          return withPre({ code: `textureSampleLevel(${sName}, ${sName}_s, ${uv.code}, ${bias.code})`, type: outType });
         }
-        return { code: `textureSampleBias(${sName}, ${sName}_s, ${uv.code}, ${bias.code})`, type: outType };
+        return withPre({ code: `textureSampleBias(${sName}, ${sName}_s, ${uv.code}, ${bias.code})`, type: outType });
       }
       if (stage === 0) {
-        return { code: `textureSampleLevel(${sName}, ${sName}_s, ${uv.code}, 0.0)`, type: outType };
+        return withPre({ code: `textureSampleLevel(${sName}, ${sName}_s, ${uv.code}, 0.0)`, type: outType });
       }
-      return { code: `textureSample(${sName}, ${sName}_s, ${uv.code})`, type: outType };
+      return withPre({ code: `textureSample(${sName}, ${sName}_s, ${uv.code})`, type: outType });
     }
     if (fnName === 'textureLod' && args.length === 3) {
       const sName = args[0].code;
       const outType = args[0].type?.startsWith('isampler') ? 'ivec4' : args[0].type?.startsWith('usampler') ? 'uvec4' : 'vec4';
       const lod = coerceExprText(args[2].code, args[2].type, 'float');
-      return { code: `textureSampleLevel(${sName}, ${sName}_s, ${args[1].code}, ${lod.code})`, type: outType };
+      return withPre({ code: `textureSampleLevel(${sName}, ${sName}_s, ${args[1].code}, ${lod.code})`, type: outType });
     }
     if (fnName === 'textureGrad' && args.length === 4) {
       const sName = args[0].code;
       const outType = args[0].type?.startsWith('isampler') ? 'ivec4' : args[0].type?.startsWith('usampler') ? 'uvec4' : 'vec4';
-      return { code: `textureSampleGrad(${sName}, ${sName}_s, ${args[1].code}, ${args[2].code}, ${args[3].code})`, type: outType };
+      return withPre({ code: `textureSampleGrad(${sName}, ${sName}_s, ${args[1].code}, ${args[2].code}, ${args[3].code})`, type: outType });
     }
     if (fnName === 'textureProj' && args.length === 2) {
       const sName = args[0].code;
@@ -755,17 +862,17 @@ function translateBody(
         : `((${coord}).xy / (${coord}).w)`;
       const outType = args[0].type?.startsWith('isampler') ? 'ivec4' : args[0].type?.startsWith('usampler') ? 'uvec4' : 'vec4';
       if (stage === 0) {
-        return { code: `textureSampleLevel(${sName}, ${sName}_s, ${divUv}, 0.0)`, type: outType };
+        return withPre({ code: `textureSampleLevel(${sName}, ${sName}_s, ${divUv}, 0.0)`, type: outType });
       }
-      return { code: `textureSample(${sName}, ${sName}_s, ${divUv})`, type: outType };
+      return withPre({ code: `textureSample(${sName}, ${sName}_s, ${divUv})`, type: outType });
     }
     if (fnName === 'subpassLoad' && args.length >= 1) {
       const sName = args[0].code;
       const outType = args[0].type?.startsWith('isubpass') ? 'ivec4' : args[0].type?.startsWith('usubpass') ? 'uvec4' : 'vec4';
-      return {
+      return withPre({
         code: `textureLoad(${sName}, vec2<i32>(_priv_gl_FragCoord.xy), 0)`,
         type: outType,
-      };
+      });
     }
     if (fnName === 'texelFetch' && args.length >= 2) {
       const sName = args[0].code;
@@ -773,43 +880,44 @@ function translateBody(
       const outType = args[0].type?.startsWith('isampler') ? 'ivec4' : args[0].type?.startsWith('usampler') ? 'uvec4' : 'vec4';
       if (isBuf) {
         const p = args[1].code;
-        return {
+        return withPre({
           code: `textureLoad(${sName}, vec2<i32>((${p}) & 1023, (${p}) >> 10u), 0)`,
           type: outType,
-        };
+        });
       }
       const lod = args[2]?.code ?? '0';
-      return { code: `textureLoad(${sName}, ${args[1].code}, ${lod})`, type: outType };
+      return withPre({ code: `textureLoad(${sName}, ${args[1].code}, ${lod})`, type: outType });
     }
     if (fnName === 'textureSize' && args.length >= 1) {
       const sName = args[0].code;
       const isBuf = args[0].type?.endsWith('Buffer');
-      if (isBuf) return { code: `vec2<i32>(textureDimensions(${sName}, 0))`, type: 'ivec2' };
+      if (isBuf) return withPre({ code: `vec2<i32>(textureDimensions(${sName}, 0))`, type: 'ivec2' });
       const lod = args[1]?.code ?? '0';
-      return { code: `vec2<i32>(textureDimensions(${sName}, ${lod}))`, type: 'ivec2' };
+      return withPre({ code: `vec2<i32>(textureDimensions(${sName}, ${lod}))`, type: 'ivec2' });
     }
 
     // 3. GLSL builtin translations
+    const allArgsConst = args.every((a) => a.isConstExpr === true) && !argPre;
     if (fnName === 'dFdx') {
       const a = coerceExprText(args[0].code, args[0].type, args[0].type && INTEGER_TYPE_RE.test(args[0].type) ? floatTypeOf(args[0].type) : args[0].type);
-      return { code: `dpdx(${a.code})`, type: a.type };
+      return withPre({ code: `dpdx(${a.code})`, type: a.type });
     }
     if (fnName === 'dFdy') {
       const a = coerceExprText(args[0].code, args[0].type, args[0].type && INTEGER_TYPE_RE.test(args[0].type) ? floatTypeOf(args[0].type) : args[0].type);
-      return { code: `dpdy(${a.code})`, type: a.type };
+      return withPre({ code: `dpdy(${a.code})`, type: a.type });
     }
     if (fnName === 'atan' && args.length === 2) {
       const y = coerceExprText(args[0].code, args[0].type, args[0].type && INTEGER_TYPE_RE.test(args[0].type) ? floatTypeOf(args[0].type) : args[0].type);
       const x = coerceExprText(args[1].code, args[1].type, y.type);
-      return { code: `atan2(${y.code}, ${x.code})`, type: y.type };
+      return withPre({ code: `atan2(${y.code}, ${x.code})`, type: y.type, isConstExpr: allArgsConst });
     }
     if (fnName === 'radians' && args.length === 1) {
       const a = coerceExprText(args[0].code, args[0].type, args[0].type && INTEGER_TYPE_RE.test(args[0].type) ? floatTypeOf(args[0].type) : args[0].type);
-      return { code: `((${a.code}) * 0.017453292519943295)`, type: a.type };
+      return withPre({ code: `((${a.code}) * 0.017453292519943295)`, type: a.type, isConstExpr: allArgsConst });
     }
     if (fnName === 'degrees' && args.length === 1) {
       const a = coerceExprText(args[0].code, args[0].type, args[0].type && INTEGER_TYPE_RE.test(args[0].type) ? floatTypeOf(args[0].type) : args[0].type);
-      return { code: `((${a.code}) * 57.29577951308232)`, type: a.type };
+      return withPre({ code: `((${a.code}) * 57.29577951308232)`, type: a.type, isConstExpr: allArgsConst });
     }
     if (fnName === 'mod' && args.length === 2) {
       const vecArg = args.find((a) => /vec[234]/.test(a.type ?? ''));
@@ -820,52 +928,52 @@ function translateBody(
       const a1 = coerceExprText(args[1].code, args[1].type, FLOATING_TYPE_RE.test(args[1].type ?? '') ? args[1].type : floatTypeOf(args[1].type ?? 'float'));
       const ac = /vec[234]/.test(t) && laneCount(a0.type) === 1 ? `${glslScalarTypeToWgsl(t)}(${a0.code})` : a0.code;
       const bc = /vec[234]/.test(t) && laneCount(a1.type) === 1 ? `${glslScalarTypeToWgsl(t)}(${a1.code})` : a1.code;
-      if (t === 'vec2') { helpers.needsModVec2 = true; return { code: `_mw_mod_v2f(${ac}, ${bc})`, type: t }; }
-      if (t === 'vec3') { helpers.needsModVec3 = true; return { code: `_mw_mod_v3f(${ac}, ${bc})`, type: t }; }
-      if (t === 'vec4') { helpers.needsModVec4 = true; return { code: `_mw_mod_v4f(${ac}, ${bc})`, type: t }; }
+      if (t === 'vec2') { helpers.needsModVec2 = true; return withPre({ code: `_mw_mod_v2f(${ac}, ${bc})`, type: t }); }
+      if (t === 'vec3') { helpers.needsModVec3 = true; return withPre({ code: `_mw_mod_v3f(${ac}, ${bc})`, type: t }); }
+      if (t === 'vec4') { helpers.needsModVec4 = true; return withPre({ code: `_mw_mod_v4f(${ac}, ${bc})`, type: t }); }
       helpers.needsModF32 = true;
-      return { code: `_mw_mod_f32(${ac}, ${bc})`, type: 'float' };
+      return withPre({ code: `_mw_mod_f32(${ac}, ${bc})`, type: 'float' });
     }
     if (fnName === 'inversesqrt') {
       const a = coerceExprText(args[0].code, args[0].type, floatTypeOf(args[0].type ?? 'float'));
-      return { code: `inverseSqrt(${a.code})`, type: a.type };
+      return withPre({ code: `inverseSqrt(${a.code})`, type: a.type, isConstExpr: allArgsConst });
     }
     if (fnName === 'roundEven') {
-      return { code: `round(${args[0].code})`, type: args[0].type };
+      return withPre({ code: `round(${args[0].code})`, type: args[0].type, isConstExpr: allArgsConst });
     }
     if (fnName === 'floatBitsToInt') {
       const n = laneCount(args[0]?.type);
       const retT = n > 1 ? `ivec${n}` : 'int';
-      return { code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT };
+      return withPre({ code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT, isConstExpr: allArgsConst });
     }
     if (fnName === 'floatBitsToUint') {
       const n = laneCount(args[0]?.type);
       const retT = n > 1 ? `uvec${n}` : 'uint';
-      return { code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT };
+      return withPre({ code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT, isConstExpr: allArgsConst });
     }
     if (fnName === 'intBitsToFloat' || fnName === 'uintBitsToFloat') {
       const n = laneCount(args[0]?.type);
       const retT = n > 1 ? `vec${n}` : 'float';
-      return { code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT };
+      return withPre({ code: `bitcast<${glslScalarTypeToWgsl(retT)}>(${args[0].code})`, type: retT, isConstExpr: allArgsConst });
     }
     if (fnName === 'transpose' && args.length === 1) {
       const argT = args[0].type ?? 'mat4';
       const m = /^mat([234])x([234])$/.exec(argT);
       const retT = m ? `mat${m[2]}x${m[1]}` : argT;
-      return { code: `transpose(${args[0].code})`, type: retT };
+      return withPre({ code: `transpose(${args[0].code})`, type: retT, isConstExpr: allArgsConst });
     }
     if (fnName === 'inverse' && args.length === 1) {
       const argT = args[0].type ?? 'mat4';
       if (argT === 'mat2' || argT === 'mat2x2') {
         helpers.needsInverseMat2 = true;
-        return { code: `_mw_inverse_mat2(${args[0].code})`, type: 'mat2' };
+        return withPre({ code: `_mw_inverse_mat2(${args[0].code})`, type: 'mat2' });
       }
       if (argT === 'mat3' || argT === 'mat3x3') {
         helpers.needsInverseMat3 = true;
-        return { code: `_mw_inverse_mat3(${args[0].code})`, type: 'mat3' };
+        return withPre({ code: `_mw_inverse_mat3(${args[0].code})`, type: 'mat3' });
       }
       helpers.needsInverseMat4 = true;
-      return { code: `_mw_inverse_mat4(${args[0].code})`, type: 'mat4' };
+      return withPre({ code: `_mw_inverse_mat4(${args[0].code})`, type: 'mat4' });
     }
 
     if (fnName in REL_OP_MAP && args.length === 2) {
@@ -879,51 +987,51 @@ function translateBody(
         c0 = coerceExprText(c0, a0.type, floatTypeOf(a0.type!)).code;
       }
       const lanes = Math.max(laneCount(a0.type), laneCount(a1.type));
-      return {
+      return withPre({
         code: `(${c0} ${REL_OP_MAP[fnName]} ${c1})`,
         type: lanes > 1 ? `bvec${lanes}` : 'bool',
-        isConstExpr: Boolean(a0.isConstExpr && a1.isConstExpr),
-      };
+        isConstExpr: allArgsConst,
+      });
     }
     if (fnName === 'not' && args.length === 1) {
-      return {
+      return withPre({
         code: `!(${args[0].code})`,
         type: args[0].type ?? 'bool',
-        isConstExpr: args[0].isConstExpr,
-      };
+        isConstExpr: allArgsConst,
+      });
     }
     if ((fnName === 'all' || fnName === 'any') && args.length === 1) {
-      return {
+      return withPre({
         code: `${fnName}(${args[0].code})`,
         type: 'bool',
-        isConstExpr: args[0].isConstExpr,
-      };
+        isConstExpr: allArgsConst,
+      });
     }
     if (fnName === 'mix' && args.length === 3 && /^(?:bool|bvec[234])$/.test(args[2].type ?? '')) {
-      return {
+      return withPre({
         code: `select(${args[0].code}, ${args[1].code}, ${args[2].code})`,
         type: args[0].type ?? args[1].type,
-        isConstExpr: Boolean(args[0].isConstExpr && args[1].isConstExpr && args[2].isConstExpr),
-      };
+        isConstExpr: allArgsConst,
+      });
     }
     if (fnName === 'bitCount' && args.length === 1) {
-      return { code: `countOneBits(${args[0].code})`, type: args[0].type, isConstExpr: args[0].isConstExpr };
+      return withPre({ code: `countOneBits(${args[0].code})`, type: args[0].type, isConstExpr: allArgsConst });
     }
     if (fnName === 'findLSB' && args.length === 1) {
-      return { code: `firstTrailingBit(${args[0].code})`, type: args[0].type, isConstExpr: args[0].isConstExpr };
+      return withPre({ code: `firstTrailingBit(${args[0].code})`, type: args[0].type, isConstExpr: allArgsConst });
     }
     if (fnName === 'findMSB' && args.length === 1) {
-      return { code: `firstLeadingBit(${args[0].code})`, type: args[0].type, isConstExpr: args[0].isConstExpr };
+      return withPre({ code: `firstLeadingBit(${args[0].code})`, type: args[0].type, isConstExpr: allArgsConst });
     }
     if (fnName === 'bitfieldExtract' && args.length === 3) {
       const off = coerceExprText(args[1].code, args[1].type, 'uint').code;
       const cnt = coerceExprText(args[2].code, args[2].type, 'uint').code;
-      return { code: `extractBits(${args[0].code}, ${off}, ${cnt})`, type: args[0].type };
+      return withPre({ code: `extractBits(${args[0].code}, ${off}, ${cnt})`, type: args[0].type, isConstExpr: allArgsConst });
     }
     if (fnName === 'bitfieldInsert' && args.length === 4) {
       const off = coerceExprText(args[2].code, args[2].type, 'uint').code;
       const cnt = coerceExprText(args[3].code, args[3].type, 'uint').code;
-      return { code: `insertBits(${args[0].code}, ${args[1].code}, ${off}, ${cnt})`, type: args[0].type };
+      return withPre({ code: `insertBits(${args[0].code}, ${args[1].code}, ${off}, ${cnt})`, type: args[0].type, isConstExpr: allArgsConst });
     }
 
     const isScalarRet = fnName === 'dot' || fnName === 'length' || fnName === 'distance';
@@ -942,7 +1050,7 @@ function translateBody(
         return c;
       });
       const retType = isScalarRet ? 'float' : (convArgs.find((a) => /vec[234]/.test(a.type ?? ''))?.type ?? targetFloatVec);
-      return { code: `${fnName}(${convArgs.map((a) => a.code).join(', ')})`, type: retType };
+      return withPre({ code: `${fnName}(${convArgs.map((a) => a.code).join(', ')})`, type: retType, isConstExpr: allArgsConst && fnName !== 'fwidth' });
     }
 
     if (COMMON_BUILTINS.has(fnName)) {
@@ -950,43 +1058,54 @@ function translateBody(
       const convArgs = vecArg && SPLAT_BUILTINS.has(fnName)
         ? args.map((a) => (laneCount(a.type) === 1 ? { code: `${glslScalarTypeToWgsl(vecArg.type!)}(${a.code})`, type: vecArg.type } : a))
         : args;
-      return { code: `${fnName}(${convArgs.map((a) => a.code).join(', ')})`, type: vecArg?.type ?? args[0]?.type };
+      return withPre({ code: `${fnName}(${convArgs.map((a) => a.code).join(', ')})`, type: vecArg?.type ?? args[0]?.type, isConstExpr: allArgsConst });
     }
 
-    return {
+    return withPre({
       code: `${safeWgslIdent(fnName)}(${args.map((a) => a.code).join(', ')})`,
       type: undefined,
-    };
+    });
   }
 
-  function resolveTypeConstructor(typeTok: string, args: ParsedExpr[], arrayDims: string[]): ParsedExpr {
+  function resolveTypeConstructor(typeTok: string, rawArgs: ParsedExpr[], arrayDims: string[]): ParsedExpr {
+    const args = rawArgs.map(materializeExpr);
+    const argPre = mergePre(...args);
+    const allArgsConst = args.every((a) => a.isConstExpr === true) && !argPre;
     if (arrayDims.length > 0) {
-      const wgslT = wgslTypeOfGlsl(typeTok, arrayDims.map((d) => Number(d) || args.length));
+      const resolvedDims = arrayDims.map((d) => d || String(args.length || 1));
+      const wgslT = wgslTypeOfGlsl(typeTok, resolvedDims);
       const conv = args.map((a) => coerceExprText(a.code, a.type, typeTok).code);
-      return { code: `${wgslT}(${conv.join(', ')})`, type: typeTok + '[]'.repeat(arrayDims.length) };
+      return {
+        code: `${wgslT}(${conv.join(', ')})`,
+        type: typeTok + '[]'.repeat(arrayDims.length),
+        isConstExpr: allArgsConst,
+        arrayLen: args.length,
+        arrayDims: resolvedDims,
+        preStmts: argPre,
+      };
     }
     if (/^mat([234])(?:x([234]))?$/.test(typeTok)) {
       if (args.length === 1) {
         const argT = args[0].type ?? 'float';
         if (argT === 'float' || argT === 'int' || argT === 'uint') {
           const fArg = coerceExprText(args[0].code, argT, 'float').code;
-          if (typeTok === 'mat2' || typeTok === 'mat2x2') { helpers.needsMat2Diag = true; return { code: `_mw_mat2_diag(${fArg})`, type: typeTok }; }
-          if (typeTok === 'mat3' || typeTok === 'mat3x3') { helpers.needsMat3Diag = true; return { code: `_mw_mat3_diag(${fArg})`, type: typeTok }; }
+          if (typeTok === 'mat2' || typeTok === 'mat2x2') { helpers.needsMat2Diag = true; return { code: `_mw_mat2_diag(${fArg})`, type: typeTok, preStmts: argPre }; }
+          if (typeTok === 'mat3' || typeTok === 'mat3x3') { helpers.needsMat3Diag = true; return { code: `_mw_mat3_diag(${fArg})`, type: typeTok, preStmts: argPre }; }
           helpers.needsMat4Diag = true;
-          return { code: `_mw_mat4_diag(${fArg})`, type: typeTok };
+          return { code: `_mw_mat4_diag(${fArg})`, type: typeTok, preStmts: argPre };
         }
         if ((typeTok === 'mat4' || typeTok === 'mat4x4') && (argT === 'mat2' || argT === 'mat2x2')) {
           helpers.needsMat4FromMat2 = true;
-          return { code: `_mw_mat4_from_mat2(${args[0].code})`, type: 'mat4' };
+          return { code: `_mw_mat4_from_mat2(${args[0].code})`, type: 'mat4', preStmts: argPre };
         }
         if ((typeTok === 'mat3' || typeTok === 'mat3x3') && (argT === 'mat4' || argT === 'mat4x4')) {
           helpers.needsMat3FromMat4 = true;
-          return { code: `_mw_mat3_from_mat4(${args[0].code})`, type: 'mat3' };
+          return { code: `_mw_mat3_from_mat4(${args[0].code})`, type: 'mat3', preStmts: argPre };
         }
       }
       const wgslT = glslScalarTypeToWgsl(typeTok);
       const conv = args.map((a) => (a.type && INTEGER_TYPE_RE.test(a.type) ? coerceExprText(a.code, a.type, floatTypeOf(a.type)).code : a.code));
-      return { code: `${wgslT}(${conv.join(', ')})`, type: typeTok };
+      return { code: `${wgslT}(${conv.join(', ')})`, type: typeTok, isConstExpr: allArgsConst, preStmts: argPre };
     }
 
     const wgslT = isTypeTok(typeTok) && !structs.has(typeTok) ? glslScalarTypeToWgsl(typeTok) : safeWgslIdent(typeTok);
@@ -1023,33 +1142,60 @@ function translateBody(
     return {
       code: `${wgslT}(${conv.join(', ')})`,
       type: typeTok,
-      isConstExpr: args.every((a) => a.isConstExpr === true),
+      isConstExpr: allArgsConst,
+      preStmts: argPre,
     };
   }
 
   function parsePrimary(): ParsedExpr {
     const t = peek();
     if (consume('(')) {
-      const inner = parseExpr();
+      const inner = parseExprWithComma();
       consume(')');
-      return { code: `(${inner.code})`, type: inner.type, isConstExpr: inner.isConstExpr };
+      if (inner.isAssign || inner.postIncOp) {
+        const mat = materializeExpr(inner);
+        return {
+          code: `(${mat.code})`,
+          type: mat.type,
+          isConstExpr: mat.isConstExpr,
+          arrayDims: mat.arrayDims,
+          preStmts: mat.preStmts,
+        };
+      }
+      return {
+        code: `(${inner.code})`,
+        type: inner.type,
+        isConstExpr: inner.isConstExpr,
+        arrayDims: inner.arrayDims,
+        preStmts: inner.preStmts,
+      };
     }
     if (t === '+' || t === '-' || t === '!' || t === '~') {
       idx++;
-      const sub = parseUnary();
+      const sub = materializeExpr(parseUnary());
       if (t === '+') return sub;
-      if (t === '!') return { code: `!(${sub.code})`, type: 'bool', isConstExpr: sub.isConstExpr };
+      if (t === '!') return { code: `!(${sub.code})`, type: 'bool', isConstExpr: sub.isConstExpr, preStmts: sub.preStmts };
       const needsParen =
         Boolean(sub.binOp) ||
         (t === '-' && sub.code.startsWith('-')) ||
         (t === '~' && (sub.code.startsWith('-') || sub.code.startsWith('~')));
-      return { code: needsParen ? `${t}(${sub.code})` : `${t}${sub.code}`, type: sub.type, isConstExpr: sub.isConstExpr };
+      return {
+        code: needsParen ? `${t}(${sub.code})` : `${t}${sub.code}`,
+        type: sub.type,
+        isConstExpr: sub.isConstExpr,
+        preStmts: sub.preStmts,
+      };
     }
     if (t === '++' || t === '--') {
       idx++;
-      const sub = parseUnary();
-      // Only handle expression-level pre-inc carefully if needed; statement-level handled separately
-      return { code: sub.code, type: sub.type };
+      const sub = materializeExpr(parseUnary());
+      const incStmt = `${formatIncrementStmt(sub, t)};`;
+      return {
+        code: sub.code,
+        type: sub.type,
+        preStmts: [...(sub.preStmts ?? []), incStmt],
+        isConstExpr: false,
+      };
     }
     if (INT_LITERAL_RE.test(t)) {
       idx++;
@@ -1084,6 +1230,7 @@ function translateBody(
           const args: ParsedExpr[] = [];
           if (peek() !== ')') {
             do {
+              if (peek() === ')') break;
               args.push(parseExpr());
             } while (consume(','));
           }
@@ -1097,6 +1244,7 @@ function translateBody(
         const args: ParsedExpr[] = [];
         if (peek() !== ')') {
           do {
+            if (peek() === ')') break;
             args.push(parseExpr());
           } while (consume(','));
         }
@@ -1111,6 +1259,7 @@ function translateBody(
           type: found.glslType,
           rawIdent: t,
           isConstExpr: found.isCompileTimeConst === true,
+          arrayDims: found.arrayDims,
         };
       }
       return { code: safeWgslIdent(t), type: undefined, rawIdent: t };
@@ -1123,28 +1272,63 @@ function translateBody(
     let expr = parsePrimary();
     for (;;) {
       if (consume('[')) {
-        const indexExpr = parseExpr();
+        const base = materializeExpr(expr);
+        const indexExpr = materializeExpr(parseExpr());
         consume(']');
+        const remDims = base.arrayDims && base.arrayDims.length > 1 ? base.arrayDims.slice(1) : undefined;
         expr = {
-          code: `${expr.code}[${indexExpr.code}]`,
-          type: glslComponentType(expr.type),
+          code: `${base.code}[${indexExpr.code}]`,
+          type: glslComponentType(base.type),
+          isConstExpr: Boolean(base.isConstExpr && indexExpr.isConstExpr),
+          arrayDims: remDims,
+          preStmts: mergePre(base, indexExpr),
         };
       } else if (consume('.')) {
+        const base = materializeExpr(expr);
         const mem = peek();
         if (mem) idx++;
         if (mem === 'length' && consume('(')) {
           consume(')');
-          expr = { code: `i32(arrayLength(&${expr.code}))`, type: 'int' };
+          if (base.arrayDims && base.arrayDims.length > 0 && base.arrayDims[0]) {
+            expr = {
+              code: `i32(${base.arrayDims[0]})`,
+              type: 'int',
+              isConstExpr: true,
+              preStmts: base.preStmts,
+            };
+          } else {
+            expr = { code: `i32(arrayLength(&${base.code}))`, type: 'int', preStmts: base.preStmts };
+          }
         } else {
-          // Handle UBO instance field lookup if applicable
-          const structMap = expr.type ? structs.get(expr.type) : undefined;
-          const memType = structMap?.get(mem) ?? glslComponentType(expr.type, mem);
+          // Handle UBO / struct field lookup if applicable
+          const structMap = base.type ? structs.get(base.type) : undefined;
+          const memType = structMap?.get(mem) ?? glslComponentType(base.type, mem);
+          const memArrDims = base.type ? structFieldArrays.get(base.type)?.get(mem) : undefined;
+          let wgslMem = mem;
+          if (structMap) {
+            wgslMem = safeWgslIdent(mem);
+          } else if (base.type && /^[biu]?vec[234]$/.test(base.type) && /^[stpq]{1,4}$/.test(mem)) {
+            wgslMem = mem.replace(/[stpq]/g, (c) => (c === 's' ? 'x' : c === 't' ? 'y' : c === 'p' ? 'z' : 'w'));
+          }
           expr = {
-            code: `${expr.code}.${mem}`,
+            code: `${base.code}.${wgslMem}`,
             type: memType,
-            isConstExpr: expr.isConstExpr,
+            isConstExpr: base.isConstExpr,
+            arrayDims: memArrDims,
+            preStmts: base.preStmts,
           };
         }
+      } else if (peek() === '++' || peek() === '--') {
+        const op = peek() as '++' | '--';
+        idx++;
+        const base = materializeExpr(expr);
+        expr = {
+          code: base.code,
+          type: base.type,
+          postIncOp: op,
+          preStmts: base.preStmts,
+          isConstExpr: false,
+        };
       } else {
         break;
       }
@@ -1163,9 +1347,10 @@ function translateBody(
       if (op === '?') {
         if (minPrec > 2) break;
         idx++;
-        const yes = parseExpr();
+        left = materializeExpr(left);
+        const yes = materializeExpr(parseExpr());
         consume(':');
-        const no = parseBinary(2);
+        const no = materializeExpr(parseBinary(2));
         let resType = laneCount(no.type) > laneCount(yes.type) ? no.type : (yes.type ?? no.type);
         let yCode = yes.code;
         let nCode = no.code;
@@ -1176,13 +1361,34 @@ function translateBody(
           yCode = coerceExprText(yCode, yes.type, floatTypeOf(yes.type!)).code;
           resType = laneCount(yes.type) > laneCount(no.type) ? floatTypeOf(yes.type!) : no.type;
         }
-        left = { code: `select(${nCode}, ${yCode}, ${left.code})`, type: resType };
+        if ((yes.preStmts && yes.preStmts.length > 0) || (no.preStmts && no.preStmts.length > 0)) {
+          const tmp = `_mw_sel_${tempCounter++}`;
+          const wgslResT = wgslTypeOfGlsl(resType ?? 'float');
+          const yBody = [...indentLines(yes.preStmts, '  '), `  ${tmp} = ${yCode};`].join('\n');
+          const nBody = [...indentLines(no.preStmts, '  '), `  ${tmp} = ${nCode};`].join('\n');
+          const pre = [
+            ...(left.preStmts ?? []),
+            `var ${tmp}: ${wgslResT};`,
+            `if (${left.code}) {\n${yBody}\n} else {\n${nBody}\n}`,
+          ];
+          left = { code: tmp, type: resType, preStmts: pre, isConstExpr: false };
+        } else {
+          left = {
+            code: `select(${nCode}, ${yCode}, ${left.code})`,
+            type: resType,
+            isConstExpr: Boolean(left.isConstExpr && yes.isConstExpr && no.isConstExpr && !left.preStmts),
+            preStmts: left.preStmts,
+          };
+        }
         continue;
       }
       if (ASSIGN_OP_RE.test(op)) {
         if (minPrec > 1) break;
         idx++;
-        const right = parseBinary(1);
+        if (left.isAssign || left.postIncOp) {
+          left = materializeExpr(left);
+        }
+        const right = materializeExpr(parseBinary(1));
         let rCode: string;
         if (op === '<<=' || op === '>>=') {
           const lLanes = laneCount(left.type);
@@ -1201,13 +1407,37 @@ function translateBody(
         } else {
           rCode = coerceExprText(right.code, right.type, left.type).code;
         }
-        left = { code: `${left.code} ${op} ${rCode}`, type: left.type, isAssign: true };
+        left = {
+          code: `${left.code} ${op} ${rCode}`,
+          type: left.type,
+          isAssign: true,
+          assignLhs: left.code,
+          preStmts: mergePre(left, right),
+          isConstExpr: false,
+        };
         continue;
       }
       const prec = PRECEDENCE[op];
       if (!prec || prec < minPrec) break;
       idx++;
-      const right = parseBinary(prec + 1);
+      left = materializeExpr(left);
+      const right = materializeExpr(parseBinary(prec + 1));
+
+      // Preserve GLSL short-circuiting when RHS of && / || has hoisted side-effecting statements
+      if ((op === '&&' || op === '||') && right.preStmts && right.preStmts.length > 0) {
+        const tmp = `_mw_sc_${tempCounter++}`;
+        const rBody = [...indentLines(right.preStmts, '  '), `  ${tmp} = ${right.code};`].join('\n');
+        const guard = op === '&&' ? tmp : `!(${tmp})`;
+        const pre = [
+          ...(left.preStmts ?? []),
+          `var ${tmp}: bool = ${left.code};`,
+          `if (${guard}) {\n${rBody}\n}`,
+        ];
+        left = { code: tmp, type: 'bool', preStmts: pre, isConstExpr: false };
+        continue;
+      }
+
+      const combinedPre = mergePre(left, right);
       let lCode = left.code;
       let rCode = right.code;
       let resType = left.type;
@@ -1221,6 +1451,10 @@ function translateBody(
           rCode = coerceExprText(rCode, right.type, floatTypeOf(right.type!)).code;
         } else if (FLOATING_TYPE_RE.test(right.type ?? '') && INTEGER_TYPE_RE.test(left.type ?? '')) {
           lCode = coerceExprText(lCode, left.type, floatTypeOf(left.type!)).code;
+        } else if (left.type === 'uint' && right.type === 'int') {
+          rCode = coerceExprText(rCode, 'int', 'uint').code;
+        } else if (right.type === 'uint' && left.type === 'int') {
+          lCode = coerceExprText(lCode, 'int', 'uint').code;
         }
         const lanes = Math.max(laneCount(left.type), laneCount(right.type));
         if ((op === '==' || op === '!=') && lanes > 1) {
@@ -1229,7 +1463,8 @@ function translateBody(
           left = {
             code: `${fn}(${lCode} ${op} ${rCode})`,
             type: 'bool',
-            isConstExpr: Boolean(left.isConstExpr && right.isConstExpr),
+            isConstExpr: Boolean(left.isConstExpr && right.isConstExpr && !combinedPre),
+            preStmts: combinedPre,
           };
           continue;
         }
@@ -1237,7 +1472,12 @@ function translateBody(
       } else if (op === '&&' || op === '||' || op === '^^') {
         resType = 'bool';
         if (op === '^^') {
-          left = { code: `(bool(${lCode}) != bool(${rCode}))`, type: 'bool' };
+          left = {
+            code: `(bool(${lCode}) != bool(${rCode}))`,
+            type: 'bool',
+            isConstExpr: Boolean(left.isConstExpr && right.isConstExpr && !combinedPre),
+            preStmts: combinedPre,
+          };
           continue;
         }
       } else if (op === '+' || op === '-' || op === '*' || op === '/') {
@@ -1247,6 +1487,12 @@ function translateBody(
         } else if (FLOATING_TYPE_RE.test(right.type ?? '') && INTEGER_TYPE_RE.test(left.type ?? '')) {
           lCode = coerceExprText(lCode, left.type, floatTypeOf(left.type!)).code;
           resType = laneCount(left.type) > laneCount(right.type) ? floatTypeOf(left.type!) : right.type;
+        } else if (left.type === 'uint' && right.type === 'int') {
+          rCode = coerceExprText(rCode, 'int', 'uint').code;
+          resType = 'uint';
+        } else if (right.type === 'uint' && left.type === 'int') {
+          lCode = coerceExprText(lCode, 'int', 'uint').code;
+          resType = 'uint';
         } else {
           resType = laneCount(right.type) > laneCount(left.type) ? right.type : (left.type ?? right.type);
         }
@@ -1264,6 +1510,12 @@ function translateBody(
           } else if (right.type === 'int' || !right.type) {
             rCode = /^(?:0|[1-9]\d*)$/.test(rCode.trim()) ? `${rCode.trim()}u` : `u32(${rCode})`;
           }
+        } else if (left.type === 'uint' && right.type === 'int') {
+          rCode = coerceExprText(rCode, 'int', 'uint').code;
+          resType = 'uint';
+        } else if (right.type === 'uint' && left.type === 'int') {
+          lCode = coerceExprText(lCode, 'int', 'uint').code;
+          resType = 'uint';
         }
       }
 
@@ -1288,7 +1540,8 @@ function translateBody(
         code: isStrictOp ? `(${lCode} ${op} ${rCode})` : `${lCode} ${op} ${rCode}`,
         type: resType,
         binOp: isStrictOp ? undefined : op,
-        isConstExpr: Boolean(left.isConstExpr && right.isConstExpr),
+        isConstExpr: Boolean(left.isConstExpr && right.isConstExpr && !combinedPre),
+        preStmts: combinedPre,
       };
     }
     return left;
@@ -1298,58 +1551,137 @@ function translateBody(
     return parseBinary(1);
   }
 
-  function formatIncrementStmt(targetExpr: ParsedExpr, op: '++' | '--'): string {
-    return `${targetExpr.code} ${op}`;
+  function parseExprWithComma(): ParsedExpr {
+    let expr = parseBinary(1);
+    while (consume(',')) {
+      const prevStmts = exprToStmtLines(expr, '');
+      const next = parseBinary(1);
+      expr = {
+        ...next,
+        preStmts: [...prevStmts, ...(next.preStmts ?? [])],
+        isConstExpr: false,
+      };
+    }
+    return expr;
   }
 
-  function parseForUpdate(indent: string): string {
-    if (peek() === ')') return '';
-    // Handles ++i, i++, i += 1
-    if (peek() === '++' || peek() === '--') {
-      const op = peek() as '++' | '--';
-      idx++;
-      const target = parsePostfix();
-      return formatIncrementStmt(target, op);
+  function parseInitializer(expectedBaseType: string, expectedDims: string[]): ParsedExpr {
+    if (consume('{')) {
+      const items: ParsedExpr[] = [];
+      const structMap = expectedDims.length === 0 ? structs.get(expectedBaseType) : undefined;
+      const structFieldList = structMap ? Array.from(structMap.entries()) : undefined;
+      const structArrMap = structMap ? structFieldArrays.get(expectedBaseType) : undefined;
+      let fieldIdx = 0;
+      if (peek() !== '}') {
+        do {
+          if (peek() === '}') break;
+          if (expectedDims.length > 0) {
+            items.push(materializeExpr(parseInitializer(expectedBaseType, expectedDims.slice(1))));
+          } else if (structFieldList && fieldIdx < structFieldList.length) {
+            const [fName, fFullType] = structFieldList[fieldIdx];
+            const fBase = fFullType.replace(/(\[\])+$/, '');
+            const fDims = structArrMap?.get(fName) ?? [];
+            items.push(materializeExpr(parseInitializer(fBase, fDims)));
+          } else {
+            items.push(materializeExpr(parseExpr()));
+          }
+          fieldIdx++;
+        } while (consume(','));
+      }
+      consume('}');
+      const itemPre = mergePre(...items);
+      const allConst = items.every((it) => it.isConstExpr === true) && !itemPre;
+      if (expectedDims.length > 0) {
+        const resolvedDims = expectedDims.map((d, i) => (i === 0 ? (d || String(items.length || 1)) : (d || '1')));
+        const wgslT = wgslTypeOfGlsl(expectedBaseType, resolvedDims);
+        const elemGlslT = expectedBaseType + '[]'.repeat(expectedDims.length - 1);
+        const conv = items.map((it) => coerceExprText(it.code, it.type, elemGlslT).code);
+        return {
+          code: `${wgslT}(${conv.join(', ')})`,
+          type: expectedBaseType + '[]'.repeat(expectedDims.length),
+          isConstExpr: allConst,
+          arrayLen: items.length,
+          arrayDims: resolvedDims,
+          preStmts: itemPre,
+        };
+      }
+      if (structMap) {
+        const wgslT = safeWgslIdent(expectedBaseType);
+        const conv = items.map((it, i) => {
+          const fType = structFieldList?.[i]?.[1];
+          return coerceExprText(it.code, it.type, fType).code;
+        });
+        return {
+          code: `${wgslT}(${conv.join(', ')})`,
+          type: expectedBaseType,
+          isConstExpr: allConst,
+          preStmts: itemPre,
+        };
+      }
+      return resolveTypeConstructor(expectedBaseType, items, []);
     }
-    const lhs = parsePostfix();
-    if (peek() === '++' || peek() === '--') {
-      const op = peek() as '++' | '--';
-      idx++;
-      return formatIncrementStmt(lhs, op);
-    }
-    if (ASSIGN_OP_RE.test(peek())) {
-      const aop = peek();
-      idx++;
-      const rhs = parseExpr();
-      const conv = coerceExprText(rhs.code, rhs.type, lhs.type);
-      return `${lhs.code} ${aop} ${conv.code}`;
-    }
-    return `${indent}${lhs.code}`.trim();
+    return parseExpr();
   }
 
-  function parseVarDeclsStatement(isConst: boolean, typeTok: string, firstVarName: string, indent: string): string[] {
+  function parseForUpdateStmts(): string[] {
+    if (peek() === ')') return [];
+    const stmts: string[] = [];
+    do {
+      if (peek() === ')') break;
+      const e = parseBinary(1);
+      stmts.push(...exprToStmtLines(e, ''));
+    } while (consume(','));
+    return stmts;
+  }
+
+  function parseVarDeclsStatement(
+    isConst: boolean,
+    typeTok: string,
+    firstVarName: string,
+    indent: string,
+    typeDims: string[] = [],
+  ): string[] {
     const out: string[] = [];
     let curName = firstVarName;
     for (;;) {
-      const dims = parseArrayDims();
-      const fullGlslType = typeTok + '[]'.repeat(dims.length);
-      const wgslT = wgslTypeOfGlsl(typeTok, dims.map((d) => d || 1));
+      const nameDims = parseArrayDims();
+      const rawDims = [...typeDims, ...nameDims];
+      const fullGlslType = typeTok + '[]'.repeat(rawDims.length);
       const safeName = safeWgslIdent(curName);
-      scopes.at(-1)!.set(curName, { glslType: fullGlslType, wgslExpr: safeName, isSampler: false });
+      scopes.at(-1)!.set(curName, { glslType: fullGlslType, wgslExpr: safeName, isSampler: false, arrayDims: rawDims });
 
       if (consume('=')) {
-        const init = parseExpr();
+        const init = materializeExpr(parseInitializer(typeTok, rawDims));
+        const resolvedDims = rawDims.map((d, i) => (i === 0 ? (d || String(init.arrayLen || 1)) : (d || '1')));
+        const wgslT = wgslTypeOfGlsl(typeTok, resolvedDims);
         const conv = coerceExprText(init.code, init.type, fullGlslType);
-        const canBeWgslConst = isConst && dims.length === 0 && init.isConstExpr === true;
+        const isPureConst = init.isConstExpr === true && !(init.preStmts && init.preStmts.length > 0);
+        const canBeWgslConst = isConst && resolvedDims.length === 0 && !structs.has(typeTok) && isPureConst;
         scopes.at(-1)!.set(curName, {
           glslType: fullGlslType,
           wgslExpr: safeName,
           isSampler: false,
           isCompileTimeConst: canBeWgslConst,
+          arrayDims: resolvedDims,
         });
-        const declKw = isConst ? (canBeWgslConst ? 'const' : 'let') : 'var';
+        if (init.preStmts && init.preStmts.length > 0) {
+          out.push(...indentLines(init.preStmts, indent));
+        }
+        const declKw = canBeWgslConst
+          ? 'const'
+          : isConst && resolvedDims.length === 0 && !structs.has(typeTok)
+            ? 'let'
+            : 'var';
         out.push(`${indent}${declKw} ${safeName}: ${wgslT} = ${conv.code};`);
       } else {
+        const resolvedDims = rawDims.map((d) => d || '1');
+        const wgslT = wgslTypeOfGlsl(typeTok, resolvedDims);
+        scopes.at(-1)!.set(curName, {
+          glslType: fullGlslType,
+          wgslExpr: safeName,
+          isSampler: false,
+          arrayDims: resolvedDims,
+        });
         out.push(`${indent}var ${safeName}: ${wgslT};`);
       }
 
@@ -1358,6 +1690,122 @@ function translateBody(
     }
     consume(';');
     return out;
+  }
+
+  function emitGlobalVarDeclarators(
+    isConst: boolean,
+    typeTok: string,
+    typeDims: string[],
+    firstVarName: string,
+  ): void {
+    let curName = firstVarName;
+    for (;;) {
+      const nameDims = parseArrayDims();
+      const rawDims = [...typeDims, ...nameDims];
+      const fullGlslType = typeTok + '[]'.repeat(rawDims.length);
+      const safeName = safeWgslIdent(curName);
+      globalScope.set(curName, { glslType: fullGlslType, wgslExpr: safeName, isSampler: false, arrayDims: rawDims });
+
+      if (consume('=')) {
+        const init = materializeExpr(parseInitializer(typeTok, rawDims));
+        const resolvedDims = rawDims.map((d, i) => (i === 0 ? (d || String(init.arrayLen || 1)) : (d || '1')));
+        const wgslT = wgslTypeOfGlsl(typeTok, resolvedDims);
+        const conv = coerceExprText(init.code, init.type, fullGlslType);
+        const isPureConst = init.isConstExpr === true && !(init.preStmts && init.preStmts.length > 0);
+        const canBeWgslConst = isConst && resolvedDims.length === 0 && !structs.has(typeTok) && isPureConst;
+        globalScope.set(curName, {
+          glslType: fullGlslType,
+          wgslExpr: safeName,
+          isSampler: false,
+          isCompileTimeConst: canBeWgslConst,
+          arrayDims: resolvedDims,
+        });
+        if (canBeWgslConst) {
+          topLevelDecls.push(`const ${safeName}: ${wgslT} = ${conv.code};`);
+        } else if (isPureConst) {
+          // Dynamic indexing into module-scope arrays or structs in WGSL requires var<private>
+          topLevelDecls.push(`var<private> ${safeName}: ${wgslT} = ${conv.code};`);
+        } else {
+          // Non-const module-scope initializer (e.g. referencing gl_VertexID, UBO, or another var<private>)
+          // must be initialized at the start of the entry point in WGSL.
+          topLevelDecls.push(`var<private> ${safeName}: ${wgslT};`);
+          if (init.preStmts && init.preStmts.length > 0) {
+            globalRuntimeInits.push(...indentLines(init.preStmts, '  '));
+          }
+          globalRuntimeInits.push(`  ${safeName} = ${conv.code};`);
+        }
+      } else {
+        const resolvedDims = rawDims.map((d) => d || '1');
+        const wgslT = wgslTypeOfGlsl(typeTok, resolvedDims);
+        globalScope.set(curName, {
+          glslType: fullGlslType,
+          wgslExpr: safeName,
+          isSampler: false,
+          isCompileTimeConst: false,
+          arrayDims: resolvedDims,
+        });
+        topLevelDecls.push(`var<private> ${safeName}: ${wgslT};`);
+      }
+
+      if (!consume(',') || !IDENTIFIER_RE.test(peek())) break;
+      curName = stream[idx++].text;
+    }
+    consume(';');
+  }
+
+  function parseStructDefinition(isConst: boolean, isTopLevel: boolean, indent: string): string[] {
+    let sName: string;
+    if (peek() === '{') {
+      sName = `_AnonStruct_${anonStructCounter++}`;
+    } else if (IDENTIFIER_RE.test(peek()) && peek(1) === '{') {
+      sName = stream[idx++].text;
+    } else {
+      // C-style `struct Name var;` reference to an already-defined struct — not a definition
+      return [];
+    }
+    consume('{');
+    const sFields = new Map<string, string>();
+    const sFieldArrs = new Map<string, string[]>();
+    const outFields: string[] = [];
+    while (idx < stream.length && peek() !== '}') {
+      if (peek() === ';') {
+        idx++;
+        continue;
+      }
+      skipQualifiers();
+      const ft = stream[idx++]?.text ?? '';
+      const fTypeDims = parseArrayDims();
+      for (;;) {
+        if (!IDENTIFIER_RE.test(peek())) break;
+        const fn = stream[idx++].text;
+        const fNameDims = parseArrayDims();
+        const dims = [...fTypeDims, ...fNameDims];
+        const arrSuffix = '[]'.repeat(dims.length);
+        sFields.set(fn, ft + arrSuffix);
+        if (dims.length > 0) sFieldArrs.set(fn, dims);
+        outFields.push(`  ${safeWgslIdent(fn)}: ${wgslTypeOfGlsl(ft, dims.map((d) => d || 1))},`);
+        if (!consume(',')) break;
+      }
+      consume(';');
+    }
+    consume('}');
+    structs.set(sName, sFields);
+    if (sFieldArrs.size > 0) structFieldArrays.set(sName, sFieldArrs);
+    topLevelDecls.push(`struct ${safeWgslIdent(sName)} {\n${outFields.join('\n')}\n};`);
+
+    if (!consume(';')) {
+      const inlineTypeDims = parseArrayDims();
+      if (IDENTIFIER_RE.test(peek())) {
+        const firstName = stream[idx++].text;
+        if (isTopLevel) {
+          emitGlobalVarDeclarators(isConst, sName, inlineTypeDims, firstName);
+          return [];
+        }
+        return parseVarDeclsStatement(isConst, sName, firstName, indent, inlineTypeDims);
+      }
+      consume(';');
+    }
+    return [];
   }
 
   let currentReturnType: string | undefined;
@@ -1385,10 +1833,10 @@ function translateBody(
     }
     if (consume('return')) {
       if (consume(';')) return [`${indent}return;`];
-      const e = parseExpr();
+      const e = materializeExpr(parseExprWithComma());
       consume(';');
       const conv = coerceExprText(e.code, e.type, currentReturnType);
-      return [`${indent}return ${conv.code};`];
+      return [...indentLines(e.preStmts, indent), `${indent}return ${conv.code};`];
     }
     if (consume('discard')) {
       consume(';');
@@ -1404,15 +1852,19 @@ function translateBody(
     }
     if (consume('if')) {
       consume('(');
-      const cond = parseExpr();
+      const cond = materializeExpr(parseExprWithComma());
       consume(')');
       const body = peek() === '{' ? parseBlock(indent) : [`${indent}{`, ...parseStatement(`${indent}  `), `${indent}}`];
-      const lines = [`${indent}if (${cond.code})`, ...body];
+      const lines = [...indentLines(cond.preStmts, indent), `${indent}if (${cond.code})`, ...body];
       if (consume('else')) {
         if (peek() === 'if') {
           const elifLines = parseStatement(indent);
-          elifLines[0] = `${indent}else ${elifLines[0].trimStart()}`;
-          lines.push(...elifLines);
+          if (elifLines.length > 0 && elifLines[0].trimStart().startsWith('if (')) {
+            elifLines[0] = `${indent}else ${elifLines[0].trimStart()}`;
+            lines.push(...elifLines);
+          } else {
+            lines.push(`${indent}else`, `${indent}{`, ...elifLines.map((l) => `  ${l}`), `${indent}}`);
+          }
         } else {
           const elseBody = peek() === '{' ? parseBlock(indent) : [`${indent}{`, ...parseStatement(`${indent}  `), `${indent}}`];
           lines.push(`${indent}else`, ...elseBody);
@@ -1423,50 +1875,92 @@ function translateBody(
     if (consume('for')) {
       scopes.push(new Map());
       consume('(');
-      let initStr = '';
+      let initStmts: string[] = [];
       if (!consume(';')) {
         const saved = idx;
         const { isConst } = skipQualifiers();
-        if (isTypeTok(peek()) && IDENTIFIER_RE.test(peek(1))) {
-          const t = stream[idx++].text;
-          const n = stream[idx++].text;
-          const d = parseVarDeclsStatement(isConst, t, n, '');
-          initStr = d.join(' ').replace(/;\s*$/, '');
+        const hdr = tryParseDeclHeader();
+        if (hdr) {
+          initStmts = parseVarDeclsStatement(isConst, hdr.typeTok, hdr.name, '', hdr.typeDims);
         } else {
           idx = saved;
-          initStr = parseExpr().code;
+          const initExpr = parseExprWithComma();
           consume(';');
+          initStmts = exprToStmtLines(initExpr, '');
         }
       }
-      let condStr = '';
+      let condExpr: ParsedExpr | null = null;
       if (!consume(';')) {
-        condStr = parseExpr().code;
+        condExpr = materializeExpr(parseExprWithComma());
         consume(';');
       }
-      const updStr = parseForUpdate('');
+      const updStmts = parseForUpdateStmts();
       consume(')');
       const body = peek() === '{' ? parseBlock(indent) : [`${indent}{`, ...parseStatement(`${indent}  `), `${indent}}`];
       scopes.pop();
-      return [`${indent}for (${initStr}; ${condStr}; ${updStr})`, ...body];
+
+      const hasCondPre = Boolean(condExpr?.preStmts && condExpr.preStmts.length > 0);
+      const isSimpleFor =
+        initStmts.length <= 1 &&
+        !hasCondPre &&
+        updStmts.length <= 1 &&
+        !initStmts.some((s) => s.includes('\n')) &&
+        !updStmts.some((s) => s.includes('\n'));
+
+      if (isSimpleFor) {
+        const initStr = (initStmts[0] ?? '').replace(/;\s*$/, '');
+        const condStr = condExpr ? condExpr.code : '';
+        const updStr = (updStmts[0] ?? '').replace(/;\s*$/, '');
+        return [`${indent}for (${initStr}; ${condStr}; ${updStr})`, ...body];
+      }
+
+      const loopIndent = `${indent}  `;
+      const innerIndent = `${indent}    `;
+      const innerBody = body.slice(1, -1).map((l) => `  ${l}`);
+      const loopLines: string[] = [
+        `${indent}{`,
+        ...indentLines(initStmts, loopIndent),
+        `${loopIndent}loop {`,
+        ...(condExpr ? indentLines(condExpr.preStmts, innerIndent) : []),
+        ...(condExpr ? [`${innerIndent}if (!(${condExpr.code})) { break; }`] : []),
+        ...innerBody,
+        ...(updStmts.length > 0
+          ? [`${innerIndent}continuing {`, ...indentLines(updStmts, `${innerIndent}  `), `${innerIndent}}`]
+          : []),
+        `${loopIndent}}`,
+        `${indent}}`,
+      ];
+      return loopLines;
     }
     if (consume('while')) {
       consume('(');
-      const cond = parseExpr();
+      const cond = materializeExpr(parseExprWithComma());
       consume(')');
       const body = peek() === '{' ? parseBlock(indent) : [`${indent}{`, ...parseStatement(`${indent}  `), `${indent}}`];
+      if (cond.preStmts && cond.preStmts.length > 0) {
+        const innerIndent = `${indent}  `;
+        return [
+          `${indent}loop {`,
+          ...indentLines(cond.preStmts, innerIndent),
+          `${innerIndent}if (!(${cond.code})) { break; }`,
+          ...body.slice(1, -1),
+          `${indent}}`,
+        ];
+      }
       return [`${indent}while (${cond.code})`, ...body];
     }
     if (consume('do')) {
       const body = peek() === '{' ? parseBlock(`${indent}  `) : parseStatement(`${indent}  `);
       consume('while');
       consume('(');
-      const cond = parseExpr();
+      const cond = materializeExpr(parseExprWithComma());
       consume(')');
       consume(';');
       return [
         `${indent}loop {`,
         ...body,
         `${indent}  continuing {`,
+        ...indentLines(cond.preStmts, `${indent}    `),
         `${indent}    break if (!(${cond.code}));`,
         `${indent}  }`,
         `${indent}}`,
@@ -1474,7 +1968,7 @@ function translateBody(
     }
     if (consume('switch')) {
       consume('(');
-      const selector = parseExpr();
+      const selector = materializeExpr(parseExprWithComma());
       consume(')');
       consume('{');
 
@@ -1601,7 +2095,7 @@ function translateBody(
       consume('}');
       closeClauseScope();
 
-      const lines: string[] = [`${indent}switch (${selector.code}) {`];
+      const lines: string[] = [...indentLines(selector.preStmts, indent), `${indent}switch (${selector.code}) {`];
       let emittedDefault = false;
       for (let i = 0; i < clauses.length; i++) {
         const c = clauses[i];
@@ -1635,40 +2129,24 @@ function translateBody(
       return lines;
     }
 
-    // Check local variable declaration
+    // Check local struct or variable declaration
     const saved = idx;
     const { isConst } = skipQualifiers();
-    if (isTypeTok(peek()) && IDENTIFIER_RE.test(peek(1))) {
-      const t = stream[idx++].text;
-      const n = stream[idx++].text;
-      return parseVarDeclsStatement(isConst, t, n, indent);
+    if (peek() === 'struct' && (peek(1) === '{' || (IDENTIFIER_RE.test(peek(1)) && peek(2) === '{'))) {
+      idx++;
+      return parseStructDefinition(isConst, false, indent);
+    }
+    const localHdr = tryParseDeclHeader();
+    if (localHdr) {
+      return parseVarDeclsStatement(isConst, localHdr.typeTok, localHdr.name, indent, localHdr.typeDims);
     }
     idx = saved;
 
-    // Prefix ++ / -- as standalone statement
-    if (peek() === '++' || peek() === '--') {
-      const op = peek() as '++' | '--';
-      idx++;
-      const target = parsePostfix();
-      consume(';');
-      return [`${indent}${formatIncrementStmt(target, op)};`];
-    }
-
-    const expr = parseExpr();
-    if (peek() === '++' || peek() === '--') {
-      const op = peek() as '++' | '--';
-      idx++;
-      consume(';');
-      return [`${indent}${formatIncrementStmt(expr, op)};`];
-    }
+    const expr = parseExprWithComma();
     consume(';');
-    if (!expr.isAssign && expr.type && expr.type !== 'void') {
-      return [`${indent}_ = ${expr.code};`];
-    }
-    return [`${indent}${expr.code};`];
+    return exprToStmtLines(expr, indent);
   }
 
-  const topLevelDecls: string[] = [];
   let userMainExists = false;
   const usedFnNames = new Map<string, number>();
 
@@ -1679,36 +2157,21 @@ function translateBody(
     }
     const { isConst } = skipQualifiers();
 
-    // struct definition
-    if (consume('struct')) {
-      const sName = stream[idx++]?.text ?? '';
-      consume('{');
-      const sFields = new Map<string, string>();
-      const outFields: string[] = [];
-      while (idx < stream.length && peek() !== '}') {
-        const ft = stream[idx++]?.text ?? '';
-        const fn = stream[idx++]?.text ?? '';
-        const dims = parseArrayDims();
-        consume(';');
-        const arrSuffix = '[]'.repeat(dims.length);
-        sFields.set(fn, ft + arrSuffix);
-        outFields.push(`  ${safeWgslIdent(fn)}: ${wgslTypeOfGlsl(ft, dims.map(Number))},`);
-      }
-      consume('}');
-      consume(';');
-      structs.set(sName, sFields);
-      topLevelDecls.push(`struct ${safeWgslIdent(sName)} {\n${outFields.join('\n')}\n};`);
+    // struct definition (named or anonymous, with optional inline variable declarators)
+    if (peek() === 'struct' && (peek(1) === '{' || (IDENTIFIER_RE.test(peek(1)) && peek(2) === '{'))) {
+      idx++;
+      parseStructDefinition(isConst, true, '');
       continue;
     }
 
-    if (!isTypeTok(peek()) || !IDENTIFIER_RE.test(peek(1))) {
+    const topHdr = tryParseDeclHeader();
+    if (!topHdr) {
       // Unknown top-level token; skip safely
       idx++;
       continue;
     }
 
-    const typeTok = stream[idx++].text;
-    const declName = stream[idx++].text;
+    const { typeTok, typeDims, name: declName } = topHdr;
 
     if (consume('(')) {
       // Function declaration or definition
@@ -1718,9 +2181,12 @@ function translateBody(
       } else if (peek() !== ')') {
         do {
           const { writable } = skipQualifiers();
+          if (peek() === 'struct' && structs.has(peek(1))) idx++;
           const pt = stream[idx++]?.text ?? '';
+          const pTypeDims = parseArrayDims();
           const pName = IDENTIFIER_RE.test(peek()) ? stream[idx++].text : `arg_${params.length}`;
-          const pDims = parseArrayDims();
+          const pNameDims = parseArrayDims();
+          const pDims = [...pTypeDims, ...pNameDims];
           const isSamp = SAMPLER_TYPE_RE.test(pt);
           params.push({
             name: pName,
@@ -1735,29 +2201,40 @@ function translateBody(
       consume(')');
 
       const isUserMain = declName === ir.entryPoint;
-      const count = (usedFnNames.get(declName) ?? 0) + 1;
-      usedFnNames.set(declName, count);
-      const wgslFnName = isUserMain
-        ? '_mw_user_main'
-        : count === 1
-          ? `_mw_fn_${safeWgslIdent(declName)}`
-          : `_mw_fn_${safeWgslIdent(declName)}_${count}`;
-
-      const sig: FnSignature = {
-        glslName: declName,
-        wgslName: wgslFnName,
-        returnType: typeTok,
-        params,
-      };
       const existingList = fnOverloads.get(declName) ?? [];
-      existingList.push(sig);
-      fnOverloads.set(declName, existingList);
+      const matchingForward = existingList.find(
+        (cand) =>
+          !definedFnNames.has(cand.wgslName) &&
+          cand.params.length === params.length &&
+          cand.params.every((cp, pi) => cp.glslType === params[pi].glslType),
+      );
+      let wgslFnName: string;
+      if (matchingForward) {
+        wgslFnName = matchingForward.wgslName;
+      } else {
+        const count = (usedFnNames.get(declName) ?? 0) + 1;
+        usedFnNames.set(declName, count);
+        wgslFnName = isUserMain
+          ? '_mw_user_main'
+          : count === 1
+            ? `_mw_fn_${safeWgslIdent(declName)}`
+            : `_mw_fn_${safeWgslIdent(declName)}_${count}`;
+        const sig: FnSignature = {
+          glslName: declName,
+          wgslName: wgslFnName,
+          returnType: typeTok + '[]'.repeat(typeDims.length),
+          params,
+        };
+        existingList.push(sig);
+        fnOverloads.set(declName, existingList);
+      }
 
       if (consume(';')) {
         // Forward declaration only
         continue;
       }
 
+      definedFnNames.add(wgslFnName);
       if (isUserMain) userMainExists = true;
 
       // Check which params are reassigned inside the body (scan matching { ... } before emitting)
@@ -1779,6 +2256,10 @@ function translateBody(
               }
             }
             if (ASSIGN_OP_RE.test(stream[look]?.text ?? '') || stream[look]?.text === '++' || stream[look]?.text === '--') {
+              mutatedParams.add(p.name);
+              break;
+            }
+            if (stream[k - 1]?.text === '++' || stream[k - 1]?.text === '--') {
               mutatedParams.add(p.name);
               break;
             }
@@ -1809,13 +2290,13 @@ function translateBody(
           } else {
             wgslParams.push(`${sName}: ${wgslParamT}`);
           }
-          fnScope.set(p.name, { glslType: p.glslType, wgslExpr: sName, isSampler: false });
+          fnScope.set(p.name, { glslType: p.glslType, wgslExpr: sName, isSampler: false, arrayDims: p.arrays });
         }
       }
 
       scopes.push(fnScope);
-      currentReturnType = typeTok === 'void' ? undefined : typeTok;
-      const retSuffix = typeTok === 'void' ? '' : ` -> ${wgslTypeOfGlsl(typeTok)}`;
+      currentReturnType = typeTok === 'void' ? undefined : typeTok + '[]'.repeat(typeDims.length);
+      const retSuffix = typeTok === 'void' ? '' : ` -> ${wgslTypeOfGlsl(typeTok, typeDims.map((d) => d || 1))}`;
       const bodyLines = parseBlock('', preBodyStmts);
       scopes.pop();
       currentReturnType = undefined;
@@ -1823,38 +2304,7 @@ function translateBody(
       topLevelDecls.push(`fn ${wgslFnName}(${wgslParams.join(', ')})${retSuffix}\n${bodyLines.join('\n')}`);
     } else {
       // Module-level const or global variable
-      let curName = declName;
-      for (;;) {
-        const dims = parseArrayDims();
-        const fullGlslType = typeTok + '[]'.repeat(dims.length);
-        const wgslT = wgslTypeOfGlsl(typeTok, dims.map((d) => d || 1));
-        const safeName = safeWgslIdent(curName);
-        globalScope.set(curName, { glslType: fullGlslType, wgslExpr: safeName, isSampler: false });
-
-        if (consume('=')) {
-          const init = parseExpr();
-          const conv = coerceExprText(init.code, init.type, fullGlslType);
-          const canBeWgslConst = isConst && dims.length === 0 && init.isConstExpr === true;
-          globalScope.set(curName, {
-            glslType: fullGlslType,
-            wgslExpr: safeName,
-            isSampler: false,
-            isCompileTimeConst: canBeWgslConst,
-          });
-          if (!canBeWgslConst) {
-            // Dynamic indexing into module-scope arrays (or non-const initializers) in WGSL requires var<private>
-            topLevelDecls.push(`var<private> ${safeName}: ${wgslT} = ${conv.code};`);
-          } else {
-            topLevelDecls.push(`const ${safeName}: ${wgslT} = ${conv.code};`);
-          }
-        } else {
-          topLevelDecls.push(`var<private> ${safeName}: ${wgslT};`);
-        }
-
-        if (!consume(',') || !IDENTIFIER_RE.test(peek())) break;
-        curName = stream[idx++].text;
-      }
-      consume(';');
+      emitGlobalVarDeclarators(isConst, typeTok, typeDims, declName);
     }
   }
 
@@ -1970,6 +2420,7 @@ function translateBody(
     entrySections.push(
       `@vertex\nfn main(${hasIn ? '_in: _MwVsIn' : ''}) -> _MwVsOut {\n` +
         (inAssigns.length ? inAssigns.join('\n') + '\n' : '') +
+        (globalRuntimeInits.length ? globalRuntimeInits.join('\n') + '\n' : '') +
         (userMainExists ? '  _mw_user_main();\n' : '') +
         '  var _out: _MwVsOut;\n' +
         '  _out._bi_position = _priv_gl_Position;\n' +
@@ -2027,6 +2478,7 @@ function translateBody(
     entrySections.push(
       `@fragment\nfn main(${hasIn ? '_in: _MwFsIn' : ''})${hasOut ? ' -> _MwFsOut' : ''} {\n` +
         (inAssigns.length ? inAssigns.join('\n') + '\n' : '') +
+        (globalRuntimeInits.length ? globalRuntimeInits.join('\n') + '\n' : '') +
         (userMainExists ? '  _mw_user_main();\n' : '') +
         (hasOut
           ? '  var _out: _MwFsOut;\n' + outAssigns.join('\n') + '\n  return _out;\n'
