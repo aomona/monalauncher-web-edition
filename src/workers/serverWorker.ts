@@ -10,6 +10,8 @@ import {
   fetchJavaHttp,
 } from '../natives/net';
 import { createComputePool, type ComputePool } from './computePool';
+import { flushOpfsFilesMount, upgradeFilesMountToOpfs } from '../storage/opfsVfs';
+import { installGlobalComputeKernels } from '../wasm/kernels';
 import type {
   MainToServerWorkerMessage,
   ServerWorkerLaunchConfig,
@@ -42,28 +44,6 @@ const SERVER_LOG4J2_XML = `<?xml version="1.0" encoding="UTF-8"?>
     </Loggers>
 </Configuration>
 `;
-
-interface OptionalKernelsModule {
-  installGlobalComputeKernels?: (pool?: ComputePool) => unknown;
-}
-
-interface OptionalOpfsVfsModule {
-  upgradeFilesMountToOpfs?: (options?: {
-    onLog?: (level: 'info' | 'warn' | 'error', msg: string) => void;
-    opfsRootDirName?: string;
-    skipIdbMigration?: boolean;
-  }) => Promise<{ enabled: boolean; migratedFiles: number; reason?: string }>;
-  flushOpfsFilesMount?: () => Promise<void>;
-}
-
-const optionalKernelsModules = import.meta.glob('../wasm/kernels.ts') as Record<
-  string,
-  () => Promise<OptionalKernelsModule>
->;
-const optionalOpfsVfsModules = import.meta.glob('../storage/opfsVfs.ts') as Record<
-  string,
-  () => Promise<OptionalOpfsVfsModule>
->;
 
 interface CheerpOSGlobals {
   cheerpjFSMounts?: Array<{
@@ -578,7 +558,6 @@ async function startServerRuntime(config: ServerWorkerLaunchConfig): Promise<voi
   };
 
   let computePool: ComputePool | undefined;
-  let opfsVfsMod: OptionalOpfsVfsModule | null = null;
   let readyAnnounced = false;
 
   const detachConsole = installConsoleLogCapture((entry) => {
@@ -642,14 +621,10 @@ async function startServerRuntime(config: ServerWorkerLaunchConfig): Promise<voi
       computePool = undefined;
     }
 
-    const kernelsLoader = optionalKernelsModules['../wasm/kernels.ts'];
-    if (kernelsLoader) {
-      try {
-        const kernelsMod = await kernelsLoader();
-        kernelsMod.installGlobalComputeKernels?.(computePool);
-      } catch {
-        // Wasm SIMD kernels are optional; JS fast paths remain active
-      }
+    try {
+      installGlobalComputeKernels(computePool);
+    } catch {
+      // Wasm SIMD kernels are optional; JS fast paths remain active
     }
 
     // Load CheerpJ 5.0 runtime + minimal shim JARs in parallel (zero WebGPU/WebGL/SDL/OpenAL!)
@@ -701,24 +676,20 @@ async function startServerRuntime(config: ServerWorkerLaunchConfig): Promise<voi
     const { mountFile } = upgradeServerStrMount();
 
     // Upgrade server's /files/ mount to an isolated OPFS root so it never contends with gameWorker's OPFS handles
-    const opfsVfsLoader = optionalOpfsVfsModules['../storage/opfsVfs.ts'];
-    if (opfsVfsLoader) {
-      try {
-        opfsVfsMod = await opfsVfsLoader();
-        const opfsRes = await opfsVfsMod.upgradeFilesMountToOpfs?.({
-          opfsRootDirName: 'mineweb-local-server-files',
-          skipIdbMigration: true,
-          onLog: (level, msg) => postLog(level, msg),
-        });
-        if (opfsRes?.enabled) {
-          postLog('info', 'Isolated OPFS /files/ VFS active for Dedicated Server worlds');
-        }
-      } catch (err) {
-        postLog(
-          'warn',
-          `OPFS /files/ VFS skipped for server: ${err instanceof Error ? err.message : String(err)}`,
-        );
+    try {
+      const opfsRes = await upgradeFilesMountToOpfs({
+        opfsRootDirName: 'mineweb-local-server-files',
+        skipIdbMigration: true,
+        onLog: (level, msg) => postLog(level, msg),
+      });
+      if (opfsRes.enabled) {
+        postLog('info', 'Isolated OPFS /files/ VFS active for Dedicated Server worlds');
       }
+    } catch (err) {
+      postLog(
+        'warn',
+        `OPFS /files/ VFS skipped for server: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
     // Mount log4j2 config & virtual OSHI procfs/sysfs
@@ -783,7 +754,7 @@ async function startServerRuntime(config: ServerWorkerLaunchConfig): Promise<voi
     );
 
     const exitCode = await g.cheerpjRunMain('net.minecraft.server.Main', classPath, ...serverArgs);
-    await opfsVfsMod?.flushOpfsFilesMount?.().catch(() => {});
+    await flushOpfsFilesMount().catch(() => {});
     await new Promise<void>((r) => globalThis.setTimeout(r, 60));
     postStatus('stopped', L(`ローカルサーバー終了 (code=${exitCode})`, `Local server stopped (code=${exitCode})`));
     postToMain({ type: 'exited', exitCode });
@@ -792,7 +763,7 @@ async function startServerRuntime(config: ServerWorkerLaunchConfig): Promise<voi
     postStatus('error', err instanceof Error ? err.message : String(err));
     postToMain({ type: 'error', message });
   } finally {
-    await opfsVfsMod?.flushOpfsFilesMount?.().catch(() => {});
+    await flushOpfsFilesMount().catch(() => {});
     detachLoopbackServerPort('Local Dual-JVM server exited');
     detachConsole();
     computePool?.terminate();

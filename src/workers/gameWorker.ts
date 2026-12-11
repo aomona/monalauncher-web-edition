@@ -19,6 +19,8 @@ import type {
   WorkerInputEvent,
 } from '../natives/contracts';
 import { isOpfsKnownReady } from '../storage/opfs';
+import { flushOpfsFilesMount } from '../storage/opfsVfs';
+import { installGlobalComputeKernels } from '../wasm/kernels';
 import {
   attachLoopbackClientPort,
   detachLoopbackClientPort,
@@ -32,23 +34,6 @@ import {
   type WorkerLaunchConfig,
   type WorkerToMainMessage,
 } from './protocol';
-
-interface OptionalKernelsModule {
-  installGlobalComputeKernels?: (pool?: ComputePool) => unknown;
-}
-
-interface OptionalOpfsVfsModule {
-  flushOpfsFilesMount?: () => Promise<void>;
-}
-
-const optionalKernelsModules = import.meta.glob('../wasm/kernels.ts') as Record<
-  string,
-  () => Promise<OptionalKernelsModule>
->;
-const optionalOpfsVfsModules = import.meta.glob('../storage/opfsVfs.ts') as Record<
-  string,
-  () => Promise<OptionalOpfsVfsModule>
->;
 
 let launched = false;
 let activeVfsBridge: VfsBridge | null = null;
@@ -212,11 +197,8 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
   const flushOpfsFiles = async (): Promise<void> => {
     if (opfsFlushed) return;
     opfsFlushed = true;
-    const opfsLoader = optionalOpfsVfsModules['../storage/opfsVfs.ts'];
-    if (!opfsLoader) return;
     try {
-      const mod = await opfsLoader();
-      await mod.flushOpfsFilesMount?.();
+      await flushOpfsFilesMount();
     } catch {
       // Ignore OPFS flush failure on shutdown
     }
@@ -273,14 +255,10 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       computePool = undefined;
     }
 
-    const kernelsLoader = optionalKernelsModules['../wasm/kernels.ts'];
-    if (kernelsLoader) {
-      try {
-        const kernelsMod = await kernelsLoader();
-        kernelsMod.installGlobalComputeKernels?.(computePool);
-      } catch {
-        // Wasm SIMD kernels are optional; JS fast paths remain active
-      }
+    try {
+      installGlobalComputeKernels(computePool);
+    } catch {
+      // Wasm SIMD kernels are optional; JS fast paths remain active
     }
 
     const inputBridge: WorkerInputBridge = {

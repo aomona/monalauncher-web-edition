@@ -197,6 +197,7 @@ function bootstrapApp(): void {
         loader: request.loader,
         graphicsBackend: request.graphicsBackend,
         executionMode: request.executionMode,
+        dualJvm: request.dualJvm,
         fabric,
         mods,
         auth,

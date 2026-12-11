@@ -7,6 +7,12 @@ import { initWebGpuRenderWorker, type WebGpuWorkerHandle } from '../natives/webg
 import { configureMineWebNet, fetchJavaHttp, patchCheerpOSSource, resolveQuickPlayTarget } from '../natives/net';
 import { createAes128Cfb8 } from '../natives/aesCfb8';
 import { preloadShaderCache } from '../natives/shader';
+import { upgradeFilesMountToOpfs } from '../storage/opfsVfs';
+import {
+  attachComputePoolToKernels,
+  installGlobalComputeKernels,
+  type MwComputeKernels,
+} from '../wasm/kernels';
 import { getActiveCacheBackend, getCachedFile } from '../mojang/cache';
 import { fetchAndCacheResourceObject } from '../mojang/downloader';
 import type {
@@ -240,70 +246,6 @@ export interface CheerpJProfileReport {
   };
 }
 
-interface MwComputeKernelsContract {
-  perlinAddToVolume?: (
-    perms: ArrayLike<number>,
-    vals: Float32Array,
-    sX: number,
-    sY: number,
-    sZ: number,
-    mbX: number,
-    mbY: number,
-    mbZ: number,
-    stX: number,
-    stY: number,
-    stZ: number,
-    ox: number,
-    oy: number,
-    oz: number,
-    xzS: number,
-    yS: number,
-    amp: number,
-  ) => void;
-  smearedPerlinAddToVolume?: (
-    perms: ArrayLike<number>,
-    vals: Float32Array,
-    sX: number,
-    sY: number,
-    sZ: number,
-    mbX: number,
-    mbY: number,
-    mbZ: number,
-    stX: number,
-    stY: number,
-    stZ: number,
-    ox: number,
-    oy: number,
-    oz: number,
-    xzS: number,
-    yS: number,
-    amp: number,
-    fudgeYScale: number,
-  ) => void;
-  beardifierContrib?: (dx: number, dy: number, dz: number, yToGround: number) => number;
-  beardifierEvalPoint?: (
-    x: number,
-    y: number,
-    z: number,
-    boxes: Int32Array,
-    boxCount: number,
-    junctions?: Int32Array | null,
-    junctionCount?: number,
-  ) => number;
-  registerRTree?: (nodes: Int32Array, nodeCount: number) => number;
-  rtreeSearch?: (
-    treeId: number,
-    t0: number,
-    t1: number,
-    t2: number,
-    t3: number,
-    t4: number,
-    t5: number,
-    lastLeafNodeIdx?: number,
-  ) => number;
-  dataLayerIsEmpty?: (nibbles: Uint8Array | Int8Array) => boolean;
-}
-
 declare global {
   var cheerpjInit: ((options: CheerpJInitOptions) => Promise<void>) | undefined;
   var cheerpjRunMain:
@@ -328,7 +270,7 @@ declare global {
   var __mwProfileReport: ((topN?: number) => CheerpJProfileReport) | undefined;
   var __mwProfT255Skips: Array<{ name: string; codeLen: number }> | undefined;
   var __mwJitSyntaxRepaired: number | undefined;
-  var __mwKernels: MwComputeKernelsContract | undefined;
+  var __mwKernels: MwComputeKernels | undefined;
   var __mwOpfsVfsEnabled: boolean | undefined;
 }
 
@@ -2388,40 +2330,20 @@ function upgradeStrMountForDirectories(): StrMountHandle {
   };
 }
 
-interface OpfsVfsModule {
-  upgradeFilesMountToOpfs?: (options?: {
-    onLog?: (level: 'info' | 'warn' | 'error', msg: string) => void;
-    opfsRootDirName?: string;
-    flushIntervalMs?: number;
-    maxOpenHandles?: number;
-  }) => Promise<{ enabled: boolean; migratedFiles: number; reason?: string }>;
-}
-
-interface WasmKernelsModule {
-  installGlobalComputeKernels?: (pool?: ComputePool) => MwComputeKernelsContract & {
-    getStats?: () => { backend?: string; simdEnabled?: boolean; sabParallelEnabled?: boolean };
-  };
-  attachComputePoolToKernels?: (pool: ComputePool | undefined) => void;
-}
-
 async function tryEnsureWasmComputeKernels(
   computePool: ComputePool | undefined,
   log: (level: 'info' | 'warn' | 'error', message: string) => void,
 ): Promise<void> {
   try {
-    const mods = import.meta.glob('../wasm/kernels.ts');
-    const loader = mods['../wasm/kernels.ts'];
-    if (!loader) return;
-    const mod = (await loader()) as WasmKernelsModule;
-    if (!globalThis.__mwKernels && typeof mod.installGlobalComputeKernels === 'function') {
-      const k = mod.installGlobalComputeKernels(computePool);
-      const st = k?.getStats?.();
+    if (!globalThis.__mwKernels) {
+      const k = installGlobalComputeKernels(computePool);
+      const st = k.getStats();
       log(
         'info',
-        `[ComputeKernels] Installed globalThis.__mwKernels (backend=${st?.backend ?? 'unknown'}, simd=${Boolean(st?.simdEnabled)}, sab=${Boolean(st?.sabParallelEnabled)})`,
+        `[ComputeKernels] Installed globalThis.__mwKernels (backend=${st.backend}, simd=${st.simdEnabled}, sab=${st.sabParallelEnabled})`,
       );
-    } else if (computePool && typeof mod.attachComputePoolToKernels === 'function') {
-      mod.attachComputePoolToKernels(computePool);
+    } else if (computePool) {
+      attachComputePoolToKernels(computePool);
     }
   } catch (err) {
     log(
@@ -2439,14 +2361,9 @@ async function tryUpgradeFilesMountToOpfs(
     return;
   }
   try {
-    const mods = import.meta.glob('../storage/opfsVfs.ts');
-    const loader = mods['../storage/opfsVfs.ts'];
-    if (!loader) return;
-    const mod = (await loader()) as OpfsVfsModule;
-    if (typeof mod.upgradeFilesMountToOpfs !== 'function') return;
-    const res = await mod.upgradeFilesMountToOpfs({ onLog: log });
-    globalThis.__mwOpfsVfsEnabled = Boolean(res?.enabled);
-    if (res?.enabled) {
+    const res = await upgradeFilesMountToOpfs({ onLog: log });
+    globalThis.__mwOpfsVfsEnabled = Boolean(res.enabled);
+    if (res.enabled) {
       log(
         'info',
         `[OPFS VFS] Upgraded CheerpOS /files/ mount to OPFS SyncAccessHandle (migratedFiles=${res.migratedFiles})`,
@@ -2454,7 +2371,7 @@ async function tryUpgradeFilesMountToOpfs(
     } else {
       log(
         'info',
-        `[OPFS VFS] Using default CheerpOS IndexedDB /files/ mount (${res?.reason ?? 'OPFS unavailable'})`,
+        `[OPFS VFS] Using default CheerpOS IndexedDB /files/ mount (${res.reason ?? 'OPFS unavailable'})`,
       );
     }
   } catch (err) {
