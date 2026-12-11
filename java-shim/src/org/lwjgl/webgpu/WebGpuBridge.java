@@ -104,6 +104,10 @@ public final class WebGpuBridge {
         int areaH
     );
     public static native void flushRenderPassCommands(int[] cmdBuf, int count);
+    public static native void multiDrawIndexedInterleavedAddr(long drawParamsAddr, int instanceCount, int firstInstance, int drawCount);
+    public static native void multiDrawIndexedSeparateAddr(long firstIndexOffsetsAddr, long indexCountsAddr, long vertexOffsetsAddr, int indexByteSize, int drawCount);
+    public static native void multiDrawInterleavedAddr(long drawParamsAddr, int instanceCount, int firstInstance, int drawCount);
+    public static native void multiDrawSeparateAddr(long firstVerticesAddr, long vertexCountsAddr, int drawCount);
     public static native void endRenderPass();
     public static native int submitEncoder();
     public static native int pollCompletedReadbacks(int[] outCallbackIds, int maxOut);

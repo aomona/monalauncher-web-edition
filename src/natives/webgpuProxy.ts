@@ -4,7 +4,27 @@ import {
   type MineWebCanvasHost,
   type NativeRegistry,
 } from './contracts';
-import { requestBestWebGpuAdapter, requestWebGpuDeviceSafe } from './webgpu';
+import {
+  OP_MULTI_DRAW,
+  OP_MULTI_DRAW_INDEXED,
+  requestBestWebGpuAdapter,
+  requestWebGpuDeviceSafe,
+  SAB_OP_BLIT_SURFACE_FROM_TEXTURE,
+  SAB_OP_CLEAR_STENCIL_TEXTURE,
+  SAB_OP_CONFIGURE_SURFACE,
+  SAB_OP_CREATE_QUERY_POOL,
+  SAB_OP_DESTROY_BUFFER,
+  SAB_OP_DESTROY_PIPELINE,
+  SAB_OP_DESTROY_QUERY_POOL,
+  SAB_OP_DESTROY_SAMPLER,
+  SAB_OP_DESTROY_TEXTURE,
+  SAB_OP_DESTROY_TEXTURE_VIEW,
+  SAB_OP_END_RENDER_PASS,
+  SAB_OP_SUBMIT_ENCODER,
+  SAB_OP_WRITE_TIMESTAMP,
+  WEBGPU_SAB_TOTAL_BYTES,
+  WebGpuSabWriter,
+} from './webgpu';
 import type {
   RenderWorkerOp,
   RenderWorkerReq,
@@ -45,6 +65,18 @@ function getArenaTargetView(memAddr: Long, byteLength: number): Uint8Array {
     throw new Error(`Invalid MemoryArena address in WebGPU proxy: ${big.toString()}`);
   }
   return new Uint8Array(slab.buffer, slab.byteOffset + offset, byteLength);
+}
+
+function getArenaInt32OrDataView(
+  memAddr: Long,
+  intCount: number,
+): { i32: Int32Array | null; dv: DataView | null } {
+  if (intCount <= 0) return { i32: null, dv: null };
+  const slice = getArenaTargetView(memAddr, intCount * 4);
+  if ((slice.byteOffset & 3) === 0) {
+    return { i32: new Int32Array(slice.buffer, slice.byteOffset, intCount), dv: null };
+  }
+  return { i32: null, dv: new DataView(slice.buffer, slice.byteOffset, slice.byteLength) };
 }
 
 function copyInt8Range(arr: Int8Array | null, offset: number, length: number): ArrayBuffer {
@@ -168,6 +200,26 @@ export async function initWebGpuRenderWorker(
     }
   };
 
+  let sabCandidate: SharedArrayBuffer | null = null;
+  let sabWriter: WebGpuSabWriter | null = null;
+  const coiAllowed =
+    typeof (globalThis as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated === 'boolean'
+      ? Boolean((globalThis as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated)
+      : true;
+  if (
+    coiAllowed &&
+    typeof SharedArrayBuffer !== 'undefined' &&
+    typeof Atomics !== 'undefined' &&
+    typeof Atomics.wait === 'function' &&
+    typeof document === 'undefined'
+  ) {
+    try {
+      sabCandidate = new SharedArrayBuffer(WEBGPU_SAB_TOTAL_BYTES);
+    } catch {
+      sabCandidate = null;
+    }
+  }
+
   const flushBatch = (): void => {
     if (pendingOps.length === 0) return;
     const ops = pendingOps;
@@ -175,7 +227,8 @@ export async function initWebGpuRenderWorker(
     pendingOps = [];
     pendingTransfers = [];
     stagedBytes = 0;
-    postReq({ type: 'batch', ops }, xfer);
+    const sabBarrier = sabWriter ? sabWriter.writeBarrier() : false;
+    postReq({ type: 'batch', ops, sabBarrier }, xfer);
   };
 
   const pushOp = (op: RenderWorkerOp, transfer?: ArrayBuffer | null): void => {
@@ -184,13 +237,13 @@ export async function initWebGpuRenderWorker(
       pendingTransfers.push(transfer);
       stagedBytes += transfer.byteLength;
     }
-    if (stagedBytes >= BATCH_MAX_STAGED_BYTES) {
+    if (sabWriter || stagedBytes >= BATCH_MAX_STAGED_BYTES) {
       flushBatch();
     }
   };
 
   type InitOutcome =
-    | { ok: true; caps: WebGpuCapsSnapshot }
+    | { ok: true; caps: WebGpuCapsSnapshot; sabActive: boolean }
     | { ok: false; error: string; returnedCanvas: OffscreenCanvas | null; canvasNeedsReplacement: boolean };
 
   const initOutcome = await new Promise<InitOutcome>((resolve) => {
@@ -216,7 +269,7 @@ export async function initWebGpuRenderWorker(
             settled = true;
             globalThis.clearTimeout(timer);
             if (msg.ok) {
-              resolve({ ok: true, caps: msg.caps });
+              resolve({ ok: true, caps: msg.caps, sabActive: Boolean(msg.sabActive) });
             } else {
               resolve({
                 ok: false,
@@ -228,6 +281,9 @@ export async function initWebGpuRenderWorker(
           }
           break;
         case 'frameDone':
+          if (msg.frameTris > 0) {
+            lastFrameTris = msg.frameTris;
+          }
           if (msg.frameSeq > lastCompletedFrameSeq) {
             lastCompletedFrameSeq = msg.frameSeq;
           }
@@ -285,6 +341,7 @@ export async function initWebGpuRenderWorker(
     };
 
     worker.onerror = (ev) => {
+      sabWriter?.markClosed();
       if (!settled) {
         settled = true;
         globalThis.clearTimeout(timer);
@@ -297,7 +354,15 @@ export async function initWebGpuRenderWorker(
       }
     };
 
-    postReq({ type: 'init', canvas, allowFallbackAdapter: options?.allowFallbackAdapter }, [canvas]);
+    try {
+      postReq(
+        { type: 'init', canvas, allowFallbackAdapter: options?.allowFallbackAdapter, sab: sabCandidate },
+        [canvas],
+      );
+    } catch {
+      sabCandidate = null;
+      postReq({ type: 'init', canvas, allowFallbackAdapter: options?.allowFallbackAdapter, sab: null }, [canvas]);
+    }
   });
 
   if (!initOutcome.ok) {
@@ -310,6 +375,9 @@ export async function initWebGpuRenderWorker(
     };
   }
   const caps = initOutcome.caps;
+  if (initOutcome.sabActive && sabCandidate) {
+    sabWriter = new WebGpuSabWriter(sabCandidate, () => postReq({ type: 'sabDrain' }));
+  }
 
   (globalThis as unknown as { __mwRenderWorkerActive?: boolean }).__mwRenderWorkerActive = true;
 
@@ -336,12 +404,22 @@ export async function initWebGpuRenderWorker(
       if (usage & USAGE_MAP_READ) {
         mapReadShadows.set(id, new Uint8Array(Math.max(4, (sz + 3) & ~3)));
       }
+      if (sabWriter && sabWriter.writeCreateBuffer(id, usage, sz)) return id;
       pushOp({ op: 'createBuffer', id, usage, size: sz });
       return id;
     },
 
     createBufferFromAddr(_lib: unknown, usage: number, memAddr: Long, length: number): number {
       const id = nextId++;
+      if (sabWriter && length <= sabWriter.maxInlineData) {
+        const src = getArenaTargetView(memAddr, length);
+        if (usage & USAGE_MAP_READ) {
+          const shadow = new Uint8Array(Math.max(4, (length + 3) & ~3));
+          shadow.set(src);
+          mapReadShadows.set(id, shadow);
+        }
+        if (sabWriter.writeCreateBufferBytes(id, usage, src)) return id;
+      }
       const copy = getArenaSliceCopy(memAddr, length);
       if (usage & USAGE_MAP_READ) {
         const shadow = new Uint8Array(Math.max(4, (length + 3) & ~3));
@@ -354,6 +432,15 @@ export async function initWebGpuRenderWorker(
 
     createBufferFromBytes(_lib: unknown, usage: number, data: Int8Array, offset: number, length: number): number {
       const id = nextId++;
+      if (sabWriter && length <= sabWriter.maxInlineData) {
+        const src = data && length > 0 ? new Uint8Array(data.buffer, data.byteOffset + offset, length) : new Uint8Array(0);
+        if (usage & USAGE_MAP_READ) {
+          const shadow = new Uint8Array(Math.max(4, (length + 3) & ~3));
+          shadow.set(src);
+          mapReadShadows.set(id, shadow);
+        }
+        if (sabWriter.writeCreateBufferBytes(id, usage, src)) return id;
+      }
       const ab = copyInt8Range(data, offset, length);
       if (usage & USAGE_MAP_READ) {
         const shadow = new Uint8Array(Math.max(4, (length + 3) & ~3));
@@ -367,6 +454,12 @@ export async function initWebGpuRenderWorker(
     writeBufferAddr(_lib: unknown, bufId: number, dstOffset: Long, memAddr: Long, length: number): void {
       if (length <= 0) return;
       const off = asLongNumber(dstOffset);
+      if (sabWriter && length <= sabWriter.maxInlineData) {
+        const src = getArenaTargetView(memAddr, length);
+        const shadow = mapReadShadows.get(bufId);
+        if (shadow && off + length <= shadow.byteLength) shadow.set(src, off);
+        if (sabWriter.writeBuffer(bufId, off, src)) return;
+      }
       const copy = getArenaSliceCopy(memAddr, length);
       const shadow = mapReadShadows.get(bufId);
       if (shadow && off + length <= shadow.byteLength) shadow.set(copy, off);
@@ -383,6 +476,12 @@ export async function initWebGpuRenderWorker(
     ): void {
       if (length <= 0 || !data) return;
       const off = asLongNumber(dstOffset);
+      if (sabWriter && length <= sabWriter.maxInlineData) {
+        const src = new Uint8Array(data.buffer, data.byteOffset + srcOffset, length);
+        const shadow = mapReadShadows.get(bufId);
+        if (shadow && off + length <= shadow.byteLength) shadow.set(src, off);
+        if (sabWriter.writeBuffer(bufId, off, src)) return;
+      }
       const ab = copyInt8Range(data, srcOffset, length);
       const shadow = mapReadShadows.get(bufId);
       if (shadow && off + length <= shadow.byteLength) shadow.set(new Uint8Array(ab), off);
@@ -399,6 +498,7 @@ export async function initWebGpuRenderWorker(
       if (ss && ds && doff + len <= ds.byteLength && so + len <= ss.byteLength) {
         ds.set(ss.subarray(so, so + len), doff);
       }
+      if (sabWriter && sabWriter.writeCopyBufferToBuffer(srcId, so, dstId, doff, len)) return;
       pushOp({ op: 'copyBufferToBuffer', srcId, srcOff: so, dstId, dstOff: doff, size: len });
     },
 
@@ -420,6 +520,7 @@ export async function initWebGpuRenderWorker(
 
     destroyBuffer(_lib: unknown, bufId: number): void {
       mapReadShadows.delete(bufId);
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_DESTROY_BUFFER, bufId)) return;
       pushOp({ op: 'destroyBuffer', bufId });
     },
 
@@ -434,6 +535,12 @@ export async function initWebGpuRenderWorker(
       mipLevels: number,
     ): number {
       const id = nextId++;
+      if (
+        sabWriter &&
+        sabWriter.writeCreateTexture(id, label, usage, formatOrd, width, height, depthOrLayers, mipLevels)
+      ) {
+        return id;
+      }
       pushOp({
         op: 'createTexture',
         id,
@@ -449,16 +556,19 @@ export async function initWebGpuRenderWorker(
     },
 
     destroyTexture(_lib: unknown, texId: number): void {
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_DESTROY_TEXTURE, texId)) return;
       pushOp({ op: 'destroyTexture', texId });
     },
 
     createTextureView(_lib: unknown, texId: number, baseMipLevel: number, mipLevels: number): number {
       const id = nextId++;
+      if (sabWriter && sabWriter.writeCreateTextureView(id, texId, baseMipLevel, mipLevels)) return id;
       pushOp({ op: 'createTextureView', id, texId, baseMipLevel, mipLevels });
       return id;
     },
 
     destroyTextureView(_lib: unknown, viewId: number): void {
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_DESTROY_TEXTURE_VIEW, viewId)) return;
       pushOp({ op: 'destroyTextureView', viewId });
     },
 
@@ -472,6 +582,9 @@ export async function initWebGpuRenderWorker(
       maxLod: number,
     ): number {
       const id = nextId++;
+      if (sabWriter && sabWriter.writeCreateSampler(id, addrU, addrV, minFilter, magFilter, maxAnisotropy, maxLod)) {
+        return id;
+      }
       pushOp({
         op: 'createSampler',
         id,
@@ -486,6 +599,7 @@ export async function initWebGpuRenderWorker(
     },
 
     destroySampler(_lib: unknown, samplerId: number): void {
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_DESTROY_SAMPLER, samplerId)) return;
       pushOp({ op: 'destroySampler', samplerId });
     },
 
@@ -504,6 +618,10 @@ export async function initWebGpuRenderWorker(
       byteLen: number,
     ): void {
       if (w <= 0 || h <= 0) return;
+      if (sabWriter && byteLen <= sabWriter.maxInlineData) {
+        const src = getArenaTargetView(memAddr, byteLen);
+        if (sabWriter.writeTexture(texId, mipLevel, x, y, z, w, h, srcStride, formatOrd, src)) return;
+      }
       const copy = getArenaSliceCopy(memAddr, byteLen);
       pushOp(
         {
@@ -539,6 +657,10 @@ export async function initWebGpuRenderWorker(
       byteLen: number,
     ): void {
       if (!data || w <= 0 || h <= 0) return;
+      if (sabWriter && byteLen <= sabWriter.maxInlineData) {
+        const src = byteLen > 0 ? new Uint8Array(data.buffer, data.byteOffset + srcOffset, byteLen) : new Uint8Array(0);
+        if (sabWriter.writeTexture(texId, mipLevel, x, y, z, w, h, srcStride, formatOrd, src)) return;
+      }
       const ab = copyInt8Range(data, srcOffset, byteLen);
       pushOp({ op: 'writeTexture', texId, mipLevel, x, y, z, w, h, srcStride, formatOrd, data: ab }, ab);
     },
@@ -559,10 +681,17 @@ export async function initWebGpuRenderWorker(
       depth: number,
     ): void {
       if (width <= 0 || height <= 0) return;
+      const off = asLongNumber(offset);
+      if (
+        sabWriter &&
+        sabWriter.writeCopyBufferToTexture(bufId, off, bufStride, bufHeight, texId, mipLevel, x, y, z, width, height, depth)
+      ) {
+        return;
+      }
       pushOp({
         op: 'copyBufferToTexture',
         bufId,
-        offset: asLongNumber(offset),
+        offset: off,
         bufStride,
         bufHeight,
         texId,
@@ -590,6 +719,10 @@ export async function initWebGpuRenderWorker(
       dstOffset: Long,
       callbackId: number,
     ): void {
+      const off = asLongNumber(dstOffset);
+      if (sabWriter && sabWriter.writeCopyTextureToBuffer(texId, mipLevel, x, y, z, w, h, d, dstBufId, off, callbackId)) {
+        return;
+      }
       pushOp({
         op: 'copyTextureToBuffer',
         texId,
@@ -601,7 +734,7 @@ export async function initWebGpuRenderWorker(
         h,
         d,
         dstBufId,
-        dstOffset: asLongNumber(dstOffset),
+        dstOffset: off,
         callbackId,
       });
     },
@@ -620,6 +753,9 @@ export async function initWebGpuRenderWorker(
       h: number,
     ): void {
       if (w <= 0 || h <= 0) return;
+      if (sabWriter && sabWriter.writeCopyTextureToTexture(srcTexId, srcMip, srcX, srcY, dstTexId, dstMip, dstX, dstY, w, h)) {
+        return;
+      }
       pushOp({ op: 'copyTextureToTexture', srcTexId, srcMip, srcX, srcY, dstTexId, dstMip, dstX, dstY, w, h });
     },
 
@@ -706,18 +842,22 @@ export async function initWebGpuRenderWorker(
     },
 
     destroyPipeline(_lib: unknown, pipeId: number): void {
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_DESTROY_PIPELINE, pipeId)) return;
       pushOp({ op: 'destroyPipeline', pipeId });
     },
 
     clearColorTexture(_lib: unknown, texId: number, r: number, g: number, b: number, a: number): void {
+      if (sabWriter && sabWriter.writeClearColorTexture(texId, r, g, b, a)) return;
       pushOp({ op: 'clearColorTexture', texId, r, g, b, a });
     },
 
     clearDepthTexture(_lib: unknown, texId: number, depth: number): void {
+      if (sabWriter && sabWriter.writeClearDepthTexture(texId, depth)) return;
       pushOp({ op: 'clearDepthTexture', texId, depth });
     },
 
     clearStencilTexture(_lib: unknown, texId: number, stencil: number): void {
+      if (sabWriter && sabWriter.writeSimple2(SAB_OP_CLEAR_STENCIL_TEXTURE, texId, stencil)) return;
       pushOp({ op: 'clearStencilTexture', texId, stencil });
     },
 
@@ -736,6 +876,9 @@ export async function initWebGpuRenderWorker(
       h: number,
       mipLevel = 0,
     ): void {
+      if (sabWriter && sabWriter.writeClearColorAndDepth(colorTexId, r, g, b, a, depthTexId, depth, x, y, w, h, mipLevel)) {
+        return;
+      }
       pushOp({ op: 'clearColorAndDepth', colorTexId, r, g, b, a, depthTexId, depth, x, y, w, h, mipLevel });
     },
 
@@ -756,6 +899,27 @@ export async function initWebGpuRenderWorker(
       areaW: number,
       areaH: number,
     ): number {
+      if (
+        sabWriter &&
+        sabWriter.writeBeginRenderPass(
+          label,
+          colorCount,
+          colorViewIds,
+          hasColorClear,
+          colorClears,
+          depthViewId,
+          hasDepthClear,
+          depthClear,
+          hasStencilClear,
+          stencilClear,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+        )
+      ) {
+        return 1;
+      }
       const cIds = copyInt32Range(colorViewIds, colorCount);
       const hClr = copyInt32Range(hasColorClear, colorCount);
       const cClrs = copyFloat32Range(colorClears, colorCount * 4);
@@ -782,6 +946,7 @@ export async function initWebGpuRenderWorker(
           stagedBytes += ab.byteLength;
         }
       }
+      if (sabWriter) flushBatch();
       return 1;
     },
 
@@ -822,15 +987,202 @@ export async function initWebGpuRenderWorker(
 
     flushRenderPassCommands(_lib: unknown, cmdBuf: Int32Array, count: number): void {
       if (!cmdBuf || count <= 0) return;
+      if (sabWriter && count * 4 <= sabWriter.maxInlineData && sabWriter.writeFlushRenderPassCommands(cmdBuf, count)) {
+        return;
+      }
       const ab = copyInt32Range(cmdBuf, count);
       pushOp({ op: 'flushRenderPassCommands', cmdBuf: ab, count }, ab);
     },
 
+    multiDrawIndexedInterleavedAddr(
+      _lib: unknown,
+      drawParamsAddr: Long,
+      instanceCount: number,
+      firstInstance: number,
+      drawCount: number,
+    ): void {
+      if (drawCount <= 0 || instanceCount <= 0) return;
+      const { i32, dv } = getArenaInt32OrDataView(drawParamsAddr, drawCount * 3);
+      const maxChunk = 65536;
+      for (let off = 0; off < drawCount; off += maxChunk) {
+        const chunk = Math.min(maxChunk, drawCount - off);
+        const totalInts = 4 + chunk * 3;
+        if (
+          sabWriter &&
+          sabWriter.writeFlushRenderPassCommandsDirect(totalInts, (dst, base) => {
+            dst[base] = OP_MULTI_DRAW_INDEXED;
+            dst[base + 1] = chunk;
+            dst[base + 2] = instanceCount;
+            dst[base + 3] = firstInstance;
+            if (i32) {
+              dst.set(i32.subarray(off * 3, (off + chunk) * 3), base + 4);
+            } else if (dv) {
+              for (let i = 0; i < chunk * 3; i++) {
+                dst[base + 4 + i] = dv.getInt32((off * 3 + i) * 4, true);
+              }
+            }
+          })
+        ) {
+          continue;
+        }
+        const out = new Int32Array(totalInts);
+        out[0] = OP_MULTI_DRAW_INDEXED;
+        out[1] = chunk;
+        out[2] = instanceCount;
+        out[3] = firstInstance;
+        if (i32) {
+          out.set(i32.subarray(off * 3, (off + chunk) * 3), 4);
+        } else if (dv) {
+          for (let i = 0; i < chunk * 3; i++) {
+            out[4 + i] = dv.getInt32((off * 3 + i) * 4, true);
+          }
+        }
+        pushOp({ op: 'flushRenderPassCommands', cmdBuf: out.buffer, count: totalInts }, out.buffer);
+      }
+    },
+
+    multiDrawIndexedSeparateAddr(
+      _lib: unknown,
+      firstIndexOffsetsAddr: Long,
+      indexCountsAddr: Long,
+      vertexOffsetsAddr: Long,
+      indexByteSize: number,
+      drawCount: number,
+    ): void {
+      if (drawCount <= 0) return;
+      const idxDiv = indexByteSize > 0 ? indexByteSize : 4;
+      const fView = getArenaInt32OrDataView(firstIndexOffsetsAddr, drawCount * 2);
+      const cView = getArenaInt32OrDataView(indexCountsAddr, drawCount);
+      const hasVertOff = asLongNumber(vertexOffsetsAddr) !== 0;
+      const vView = hasVertOff ? getArenaInt32OrDataView(vertexOffsetsAddr, drawCount) : null;
+      const fI32 = fView.i32;
+      const fDv = fView.dv;
+      const cI32 = cView.i32;
+      const cDv = cView.dv;
+      const vI32 = vView?.i32 ?? null;
+      const vDv = vView?.dv ?? null;
+      const maxChunk = 65536;
+      const fillChunk = (dst: Int32Array, base: number, off: number, chunk: number): void => {
+        dst[base] = OP_MULTI_DRAW_INDEXED;
+        dst[base + 1] = chunk;
+        dst[base + 2] = 1;
+        dst[base + 3] = 0;
+        let outIdx = base + 4;
+        for (let i = 0; i < chunk; i++) {
+          const d = off + i;
+          const lo = fI32 ? (fI32[d * 2] >>> 0) : fDv!.getUint32(d * 8, true);
+          const hi = fI32 ? fI32[d * 2 + 1] : fDv!.getInt32(d * 8 + 4, true);
+          const byteOff = hi === 0 ? lo : lo + hi * 4294967296;
+          dst[outIdx++] = Math.floor(byteOff / idxDiv);
+          dst[outIdx++] = cI32 ? cI32[d] : cDv!.getInt32(d * 4, true);
+          dst[outIdx++] = vI32 ? vI32[d] : vDv ? vDv.getInt32(d * 4, true) : 0;
+        }
+      };
+      for (let off = 0; off < drawCount; off += maxChunk) {
+        const chunk = Math.min(maxChunk, drawCount - off);
+        const totalInts = 4 + chunk * 3;
+        if (
+          sabWriter &&
+          sabWriter.writeFlushRenderPassCommandsDirect(totalInts, (dst, base) => fillChunk(dst, base, off, chunk))
+        ) {
+          continue;
+        }
+        const out = new Int32Array(totalInts);
+        fillChunk(out, 0, off, chunk);
+        pushOp({ op: 'flushRenderPassCommands', cmdBuf: out.buffer, count: totalInts }, out.buffer);
+      }
+    },
+
+    multiDrawInterleavedAddr(
+      _lib: unknown,
+      drawParamsAddr: Long,
+      instanceCount: number,
+      firstInstance: number,
+      drawCount: number,
+    ): void {
+      if (drawCount <= 0 || instanceCount <= 0) return;
+      const { i32, dv } = getArenaInt32OrDataView(drawParamsAddr, drawCount * 2);
+      const maxChunk = 65536;
+      for (let off = 0; off < drawCount; off += maxChunk) {
+        const chunk = Math.min(maxChunk, drawCount - off);
+        const totalInts = 4 + chunk * 2;
+        if (
+          sabWriter &&
+          sabWriter.writeFlushRenderPassCommandsDirect(totalInts, (dst, base) => {
+            dst[base] = OP_MULTI_DRAW;
+            dst[base + 1] = chunk;
+            dst[base + 2] = instanceCount;
+            dst[base + 3] = firstInstance;
+            if (i32) {
+              dst.set(i32.subarray(off * 2, (off + chunk) * 2), base + 4);
+            } else if (dv) {
+              for (let i = 0; i < chunk * 2; i++) {
+                dst[base + 4 + i] = dv.getInt32((off * 2 + i) * 4, true);
+              }
+            }
+          })
+        ) {
+          continue;
+        }
+        const out = new Int32Array(totalInts);
+        out[0] = OP_MULTI_DRAW;
+        out[1] = chunk;
+        out[2] = instanceCount;
+        out[3] = firstInstance;
+        if (i32) {
+          out.set(i32.subarray(off * 2, (off + chunk) * 2), 4);
+        } else if (dv) {
+          for (let i = 0; i < chunk * 2; i++) {
+            out[4 + i] = dv.getInt32((off * 2 + i) * 4, true);
+          }
+        }
+        pushOp({ op: 'flushRenderPassCommands', cmdBuf: out.buffer, count: totalInts }, out.buffer);
+      }
+    },
+
+    multiDrawSeparateAddr(_lib: unknown, firstVerticesAddr: Long, vertexCountsAddr: Long, drawCount: number): void {
+      if (drawCount <= 0) return;
+      const fvView = getArenaInt32OrDataView(firstVerticesAddr, drawCount);
+      const vcView = getArenaInt32OrDataView(vertexCountsAddr, drawCount);
+      const fvI32 = fvView.i32;
+      const fvDv = fvView.dv;
+      const vcI32 = vcView.i32;
+      const vcDv = vcView.dv;
+      const maxChunk = 65536;
+      const fillChunk = (dst: Int32Array, base: number, off: number, chunk: number): void => {
+        dst[base] = OP_MULTI_DRAW;
+        dst[base + 1] = chunk;
+        dst[base + 2] = 1;
+        dst[base + 3] = 0;
+        let outIdx = base + 4;
+        for (let i = 0; i < chunk; i++) {
+          const d = off + i;
+          dst[outIdx++] = fvI32 ? fvI32[d] : fvDv!.getInt32(d * 4, true);
+          dst[outIdx++] = vcI32 ? vcI32[d] : vcDv!.getInt32(d * 4, true);
+        }
+      };
+      for (let off = 0; off < drawCount; off += maxChunk) {
+        const chunk = Math.min(maxChunk, drawCount - off);
+        const totalInts = 4 + chunk * 2;
+        if (
+          sabWriter &&
+          sabWriter.writeFlushRenderPassCommandsDirect(totalInts, (dst, base) => fillChunk(dst, base, off, chunk))
+        ) {
+          continue;
+        }
+        const out = new Int32Array(totalInts);
+        fillChunk(out, 0, off, chunk);
+        pushOp({ op: 'flushRenderPassCommands', cmdBuf: out.buffer, count: totalInts }, out.buffer);
+      }
+    },
+
     endRenderPass(): void {
+      if (sabWriter && sabWriter.writeSimple0(SAB_OP_END_RENDER_PASS)) return;
       pushOp({ op: 'endRenderPass' });
     },
 
     submitEncoder(): number {
+      if (sabWriter && sabWriter.writeSimple0(SAB_OP_SUBMIT_ENCODER, true)) return 1;
       pushOp({ op: 'submitEncoder' });
       flushBatch();
       return 1;
@@ -845,11 +1197,13 @@ export async function initWebGpuRenderWorker(
     },
 
     configureSurface(_lib: unknown, width: number, height: number): void {
+      if (sabWriter && sabWriter.writeSimple2(SAB_OP_CONFIGURE_SURFACE, width, height, true)) return;
       pushOp({ op: 'configureSurface', width, height });
       flushBatch();
     },
 
     blitSurfaceFromTexture(_lib: unknown, srcViewId: number): void {
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_BLIT_SURFACE_FROM_TEXTURE, srcViewId, true)) return;
       pushOp({ op: 'blitSurfaceFromTexture', srcViewId });
       flushBatch();
     },
@@ -871,7 +1225,8 @@ export async function initWebGpuRenderWorker(
       const worldLoading = Boolean((globalThis as unknown as { __mwIsWorldLoading?: boolean }).__mwIsWorldLoading);
       const visible = host.inputBridge ? host.inputBridge.getMetrics().visible : true;
       const seq = ++frameSeqCounter;
-      postReq({ type: 'present', frameSeq: seq, visible, worldLoading });
+      const sabBarrier = sabWriter ? sabWriter.writeBarrier() : false;
+      postReq({ type: 'present', frameSeq: seq, visible, worldLoading, sabBarrier });
 
       const waitSeq = worldLoading ? seq : seq - 1;
       if (waitSeq > 0 && lastCompletedFrameSeq < waitSeq) {
@@ -888,6 +1243,7 @@ export async function initWebGpuRenderWorker(
       }
       if (worldLoading) {
         // Give worldgen/chunk workers ~90ms per loading-screen frame (~8 FPS progress UI, ~90% CPU to chunkgen).
+        // renderWorker skips its own 65ms sleep via hostedInRenderWorker=true so we only sleep once here.
         await new Promise<void>((resolve) => setTimeout(resolve, 90));
       }
 
@@ -900,16 +1256,19 @@ export async function initWebGpuRenderWorker(
       const count = Math.max(1, size | 0);
       const id = nextId++;
       queryPoolCache.set(id, { values: new BigInt64Array(count), valid: new Uint8Array(count) });
+      if (sabWriter && sabWriter.writeSimple2(SAB_OP_CREATE_QUERY_POOL, id, count)) return id;
       pushOp({ op: 'createQueryPool', id, size: count });
       return id;
     },
 
     destroyQueryPool(_lib: unknown, poolId: number): void {
       queryPoolCache.delete(poolId);
+      if (sabWriter && sabWriter.writeSimple1(SAB_OP_DESTROY_QUERY_POOL, poolId)) return;
       pushOp({ op: 'destroyQueryPool', poolId });
     },
 
     writeTimestamp(_lib: unknown, poolId: number, index: number): void {
+      if (sabWriter && sabWriter.writeSimple2(SAB_OP_WRITE_TIMESTAMP, poolId, index)) return;
       pushOp({ op: 'writeTimestamp', poolId, index });
     },
 
@@ -951,6 +1310,7 @@ export async function initWebGpuRenderWorker(
       caps,
       terminate() {
         (globalThis as unknown as { __mwRenderWorkerActive?: boolean }).__mwRenderWorkerActive = false;
+        sabWriter?.markClosed();
         for (const wake of frameWaiters.values()) wake();
         frameWaiters.clear();
         try {

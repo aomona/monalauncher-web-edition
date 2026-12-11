@@ -8,6 +8,7 @@ import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.backend.api.RenderPassBackend;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
 import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.webgpu.WebGpuBridge;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -29,6 +30,9 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     private static final int OP_DRAW_INDIRECT = 12;
     private static final int OP_DRAW_INDEXED_INDIRECT = 13;
     private static final int OP_PUSH_CONSTANTS = 14;
+    private static final int OP_MULTI_DRAW_INDEXED = 15;
+    private static final int OP_MULTI_DRAW = 16;
+    private static final boolean NATIVE_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
     private static final int CAP = 8192;
 
@@ -72,9 +76,21 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     }
 
     private void flush() {
+        encoder.flushTransientUploads();
         if (count > 0) {
             WebGpuBridge.flushRenderPassCommands(cmdBuf, count);
             count = 0;
+        }
+    }
+
+    private static long tryIntBufferAddr(IntBuffer buf) {
+        if (buf == null || buf.hasArray() || !NATIVE_LITTLE_ENDIAN || buf.order() != ByteOrder.LITTLE_ENDIAN) {
+            return 0L;
+        }
+        try {
+            return MemoryUtil.memAddress(buf);
+        } catch (IllegalArgumentException ignored) {
+            return 0L;
         }
     }
 
@@ -276,11 +292,47 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     public void multiDrawIndexed(IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
         if (drawParameters == null || drawCount <= 0) return;
         int base = drawParameters.position();
-        for (int i = 0; i < drawCount; i++) {
-            int firstIndex = drawParameters.get(base + i * 3);
-            int indexCount = drawParameters.get(base + i * 3 + 1);
-            int vertexOffset = drawParameters.get(base + i * 3 + 2);
-            drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+        if (drawCount == 1) {
+            drawIndexed(
+                drawParameters.get(base + 1),
+                instanceCount,
+                drawParameters.get(base),
+                drawParameters.get(base + 2),
+                firstInstance
+            );
+            return;
+        }
+        long paramsAddr = tryIntBufferAddr(drawParameters);
+        if (paramsAddr != 0L) {
+            flush();
+            WebGpuBridge.multiDrawIndexedInterleavedAddr(paramsAddr, instanceCount, firstInstance, drawCount);
+            return;
+        }
+        final int maxChunk = (CAP - 4) / 3;
+        final boolean hasArr = drawParameters.hasArray();
+        final int[] arr = hasArr ? drawParameters.array() : null;
+        final int arrOff = hasArr ? drawParameters.arrayOffset() + base : 0;
+        int offset = 0;
+        while (offset < drawCount) {
+            int chunk = Math.min(maxChunk, drawCount - offset);
+            int intsNeeded = 4 + chunk * 3;
+            ensureRoom(intsNeeded);
+            cmdBuf[count++] = OP_MULTI_DRAW_INDEXED;
+            cmdBuf[count++] = chunk;
+            cmdBuf[count++] = instanceCount;
+            cmdBuf[count++] = firstInstance;
+            if (hasArr) {
+                System.arraycopy(arr, arrOff + offset * 3, cmdBuf, count, chunk * 3);
+                count += chunk * 3;
+            } else {
+                for (int i = 0; i < chunk; i++) {
+                    int p = base + (offset + i) * 3;
+                    cmdBuf[count++] = drawParameters.get(p);
+                    cmdBuf[count++] = drawParameters.get(p + 1);
+                    cmdBuf[count++] = drawParameters.get(p + 2);
+                }
+            }
+            offset += chunk;
         }
     }
 
@@ -291,11 +343,37 @@ public final class WebGpuRenderPass implements RenderPassBackend {
         int fOff = firstIndexOffsets.position();
         int cOff = indexCounts.position();
         int vOff = vertexOffsets != null ? vertexOffsets.position() : 0;
-        for (int i = 0; i < drawCount; i++) {
-            int firstIndex = (int) (firstIndexOffsets.get(fOff + i) / idxBytes);
-            int indexCount = indexCounts.get(cOff + i);
-            int vertexOffset = vertexOffsets != null ? vertexOffsets.get(vOff + i) : 0;
+        if (drawCount == 1) {
+            int firstIndex = (int) (firstIndexOffsets.get(fOff) / idxBytes);
+            int indexCount = indexCounts.get(cOff);
+            int vertexOffset = vertexOffsets != null ? vertexOffsets.get(vOff) : 0;
             drawIndexed(indexCount, 1, firstIndex, vertexOffset, 0);
+            return;
+        }
+        long fAddr = NATIVE_LITTLE_ENDIAN ? firstIndexOffsets.address() : 0L;
+        long cAddr = tryIntBufferAddr(indexCounts);
+        long vAddr = vertexOffsets != null ? tryIntBufferAddr(vertexOffsets) : 0L;
+        if (fAddr != 0L && cAddr != 0L && (vertexOffsets == null || vAddr != 0L)) {
+            flush();
+            WebGpuBridge.multiDrawIndexedSeparateAddr(fAddr, cAddr, vAddr, idxBytes, drawCount);
+            return;
+        }
+        final int maxChunk = (CAP - 4) / 3;
+        int offset = 0;
+        while (offset < drawCount) {
+            int chunk = Math.min(maxChunk, drawCount - offset);
+            ensureRoom(4 + chunk * 3);
+            cmdBuf[count++] = OP_MULTI_DRAW_INDEXED;
+            cmdBuf[count++] = chunk;
+            cmdBuf[count++] = 1;
+            cmdBuf[count++] = 0;
+            for (int i = 0; i < chunk; i++) {
+                int idx = offset + i;
+                cmdBuf[count++] = (int) (firstIndexOffsets.get(fOff + idx) / idxBytes);
+                cmdBuf[count++] = indexCounts.get(cOff + idx);
+                cmdBuf[count++] = vertexOffsets != null ? vertexOffsets.get(vOff + idx) : 0;
+            }
+            offset += chunk;
         }
     }
 
@@ -323,10 +401,39 @@ public final class WebGpuRenderPass implements RenderPassBackend {
     public void multiDraw(IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
         if (drawParameters == null || drawCount <= 0) return;
         int base = drawParameters.position();
-        for (int i = 0; i < drawCount; i++) {
-            int firstVertex = drawParameters.get(base + i * 2);
-            int vertexCount = drawParameters.get(base + i * 2 + 1);
-            draw(vertexCount, instanceCount, firstVertex, firstInstance);
+        if (drawCount == 1) {
+            draw(drawParameters.get(base + 1), instanceCount, drawParameters.get(base), firstInstance);
+            return;
+        }
+        long paramsAddr = tryIntBufferAddr(drawParameters);
+        if (paramsAddr != 0L) {
+            flush();
+            WebGpuBridge.multiDrawInterleavedAddr(paramsAddr, instanceCount, firstInstance, drawCount);
+            return;
+        }
+        final int maxChunk = (CAP - 4) / 2;
+        final boolean hasArr = drawParameters.hasArray();
+        final int[] arr = hasArr ? drawParameters.array() : null;
+        final int arrOff = hasArr ? drawParameters.arrayOffset() + base : 0;
+        int offset = 0;
+        while (offset < drawCount) {
+            int chunk = Math.min(maxChunk, drawCount - offset);
+            ensureRoom(4 + chunk * 2);
+            cmdBuf[count++] = OP_MULTI_DRAW;
+            cmdBuf[count++] = chunk;
+            cmdBuf[count++] = instanceCount;
+            cmdBuf[count++] = firstInstance;
+            if (hasArr) {
+                System.arraycopy(arr, arrOff + offset * 2, cmdBuf, count, chunk * 2);
+                count += chunk * 2;
+            } else {
+                for (int i = 0; i < chunk; i++) {
+                    int p = base + (offset + i) * 2;
+                    cmdBuf[count++] = drawParameters.get(p);
+                    cmdBuf[count++] = drawParameters.get(p + 1);
+                }
+            }
+            offset += chunk;
         }
     }
 
@@ -335,8 +442,32 @@ public final class WebGpuRenderPass implements RenderPassBackend {
         if (firstVertices == null || vertexCounts == null || drawCount <= 0) return;
         int vOff = firstVertices.position();
         int cOff = vertexCounts.position();
-        for (int i = 0; i < drawCount; i++) {
-            draw(vertexCounts.get(cOff + i), 1, firstVertices.get(vOff + i), 0);
+        if (drawCount == 1) {
+            draw(vertexCounts.get(cOff), 1, firstVertices.get(vOff), 0);
+            return;
+        }
+        long fvAddr = tryIntBufferAddr(firstVertices);
+        long vcAddr = tryIntBufferAddr(vertexCounts);
+        if (fvAddr != 0L && vcAddr != 0L) {
+            flush();
+            WebGpuBridge.multiDrawSeparateAddr(fvAddr, vcAddr, drawCount);
+            return;
+        }
+        final int maxChunk = (CAP - 4) / 2;
+        int offset = 0;
+        while (offset < drawCount) {
+            int chunk = Math.min(maxChunk, drawCount - offset);
+            ensureRoom(4 + chunk * 2);
+            cmdBuf[count++] = OP_MULTI_DRAW;
+            cmdBuf[count++] = chunk;
+            cmdBuf[count++] = 1;
+            cmdBuf[count++] = 0;
+            for (int i = 0; i < chunk; i++) {
+                int idx = offset + i;
+                cmdBuf[count++] = firstVertices.get(vOff + idx);
+                cmdBuf[count++] = vertexCounts.get(cOff + idx);
+            }
+            offset += chunk;
         }
     }
 
