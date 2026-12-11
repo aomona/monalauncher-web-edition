@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import {
   buildExtensionFetchResponse,
   normalizeBodyBytes,
@@ -18,7 +19,11 @@ import type {
   WorkerInputEvent,
 } from '../natives/contracts';
 import { isOpfsKnownReady } from '../storage/opfs';
-import { terminateNetWorker } from '../natives/net';
+import {
+  attachLoopbackClientPort,
+  detachLoopbackClientPort,
+  terminateNetWorker,
+} from '../natives/net';
 import { createComputePool, type ComputePool } from './computePool';
 import {
   AUDIO_SAB_SLOTS,
@@ -27,6 +32,23 @@ import {
   type WorkerLaunchConfig,
   type WorkerToMainMessage,
 } from './protocol';
+
+interface OptionalKernelsModule {
+  installGlobalComputeKernels?: (pool?: ComputePool) => unknown;
+}
+
+interface OptionalOpfsVfsModule {
+  flushOpfsFilesMount?: () => Promise<void>;
+}
+
+const optionalKernelsModules = import.meta.glob('../wasm/kernels.ts') as Record<
+  string,
+  () => Promise<OptionalKernelsModule>
+>;
+const optionalOpfsVfsModules = import.meta.glob('../storage/opfsVfs.ts') as Record<
+  string,
+  () => Promise<OptionalOpfsVfsModule>
+>;
 
 let launched = false;
 let activeVfsBridge: VfsBridge | null = null;
@@ -185,6 +207,20 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
 
   let computePool: ComputePool | undefined;
   let diagTimer: ReturnType<typeof setInterval> | null = null;
+  let opfsFlushed = false;
+
+  const flushOpfsFiles = async (): Promise<void> => {
+    if (opfsFlushed) return;
+    opfsFlushed = true;
+    const opfsLoader = optionalOpfsVfsModules['../storage/opfsVfs.ts'];
+    if (!opfsLoader) return;
+    try {
+      const mod = await opfsLoader();
+      await mod.flushOpfsFilesMount?.();
+    } catch {
+      // Ignore OPFS flush failure on shutdown
+    }
+  };
 
   const detachConsole = installConsoleLogCapture((entry) => {
     postToMain({ type: 'log', entry });
@@ -196,6 +232,7 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
     const gDiag = g as unknown as {
       __mwRenderWorkerActive?: boolean;
       __mwNetWorkerActive?: boolean;
+      __mwLoopbackActive?: boolean;
     };
     const diag: Partial<WorkerDiagnostics> = {
       webGpuErrors: g.__mwWebGpuErrors ?? 0,
@@ -207,9 +244,11 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       shadersTranslatedInPool: poolStats?.shadersTranslated ?? 0,
       renderWorkerActive: Boolean(gDiag.__mwRenderWorkerActive),
       netWorkerActive: Boolean(gDiag.__mwNetWorkerActive),
+      dualJvmActive: Boolean(config.dualJvmEnabled),
+      loopbackActive: Boolean(gDiag.__mwLoopbackActive),
       ...partial,
     };
-    const key = `${diag.webGpuErrors}|${diag.webGpuErrorLogs?.length ?? 0}|${diag.opfsEnabled}|${diag.computeWorkers}|${diag.sabReady}|${diag.imagesDecodedInPool}|${diag.shadersTranslatedInPool}|${diag.renderWorkerActive}|${diag.netWorkerActive}|${diag.glBatchFlushes ?? ''}|${diag.memFast ?? ''}|${diag.chunkFast ?? ''}|${diag.noiseFast ?? ''}|${diag.fastIntrinsics ?? ''}`;
+    const key = `${diag.webGpuErrors}|${diag.webGpuErrorLogs?.length ?? 0}|${diag.opfsEnabled}|${diag.computeWorkers}|${diag.sabReady}|${diag.imagesDecodedInPool}|${diag.shadersTranslatedInPool}|${diag.renderWorkerActive}|${diag.netWorkerActive}|${diag.dualJvmActive}|${diag.loopbackActive}|${diag.glBatchFlushes ?? ''}|${diag.memFast ?? ''}|${diag.chunkFast ?? ''}|${diag.noiseFast ?? ''}|${diag.fastIntrinsics ?? ''}`;
     if (!force && !partial && key === lastDiagKey) return;
     lastDiagKey = key;
     postToMain({ type: 'diagnostics', diag });
@@ -218,10 +257,30 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
   try {
     await ensureStorageReady().catch(() => 'IndexedDB' as const);
 
+    if (config.dualJvmEnabled && config.loopbackPort) {
+      attachLoopbackClientPort(config.loopbackPort, config.loopbackServerPort);
+    }
+
     try {
-      computePool = createComputePool({ workerCount: 2, enableSab: false });
+      const enableSab = Boolean(
+        (globalThis as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated &&
+          typeof SharedArrayBuffer !== 'undefined',
+      );
+      const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+      const workerCount = Math.max(2, Math.min(4, hw >= 8 ? 3 : 2));
+      computePool = createComputePool({ workerCount, enableSab });
     } catch {
       computePool = undefined;
+    }
+
+    const kernelsLoader = optionalKernelsModules['../wasm/kernels.ts'];
+    if (kernelsLoader) {
+      try {
+        const kernelsMod = await kernelsLoader();
+        kernelsMod.installGlobalComputeKernels?.(computePool);
+      } catch {
+        // Wasm SIMD kernels are optional; JS fast paths remain active
+      }
     }
 
     const inputBridge: WorkerInputBridge = {
@@ -331,11 +390,13 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
 
     flushAudioBatch();
     emitDiagnostics();
-    // Allow any asynchronous CheerpOS /files/ IndexedDB close/flush to settle before termination
+    // Flush OPFS /files/ writeback cache and allow any CheerpOS IndexedDB flush to settle before termination
+    await flushOpfsFiles();
     await new Promise<void>((r) => globalThis.setTimeout(r, 60));
     postToMain({ type: 'exited', exitCode });
   } catch (err) {
     emitDiagnostics();
+    await flushOpfsFiles();
     const message = err instanceof Error ? err.stack || err.message : String(err);
     postToMain({ type: 'error', message });
   } finally {
@@ -343,7 +404,9 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       globalThis.clearInterval(diagTimer);
       diagTimer = null;
     }
+    await flushOpfsFiles();
     detachConsole();
+    detachLoopbackClientPort();
     terminateNetWorker();
     computePool?.terminate();
   }

@@ -181,6 +181,9 @@ export interface WorkerDiagnostics {
   shadersTranslatedInPool: number;
   renderWorkerActive?: boolean;
   netWorkerActive?: boolean;
+  dualJvmActive?: boolean;
+  serverWorkerReady?: boolean;
+  loopbackActive?: boolean;
 }
 
 export interface MineWebCanvasHost {

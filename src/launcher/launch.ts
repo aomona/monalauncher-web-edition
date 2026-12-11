@@ -15,16 +15,24 @@ import { isEulaAccepted } from '../ui/eula';
 import { getStoredGraphicsBackend, type GraphicsBackendPreference } from '../ui/graphicsBackend';
 import { getEffectiveDpr } from '../ui/renderScale';
 import {
+  getStoredDualJvmEnabled,
   getStoredExecutionMode,
+  isDualJvmSupported,
   isGameWorkerSupported,
   type ExecutionModePreference,
 } from '../ui/workerMode';
+import { LOOPBACK_DEFAULT_PORT } from '../natives/loopbackNet';
 import {
   attachMainInputHost,
   createMainAudioHost,
   getCanvasMetricsSnapshot,
 } from '../workers/mainBridge';
-import type { WorkerToMainMessage } from '../workers/protocol';
+import type {
+  MainToServerWorkerMessage,
+  ServerWorkerJarEntry,
+  ServerWorkerToMainMessage,
+  WorkerToMainMessage,
+} from '../workers/protocol';
 import type { BootStage, LogEntry } from './logCapture';
 
 export interface BootCallbacks {
@@ -45,6 +53,7 @@ export interface LaunchOptions {
   loader?: ModLoaderType;
   graphicsBackend?: GraphicsBackendPreference;
   executionMode?: ExecutionModePreference;
+  dualJvm?: boolean;
   fabric?: FabricDownloadBundle | null;
   mods?: MountedModJar[];
   auth: AuthProfile;
@@ -166,6 +175,31 @@ export async function launchMinecraft263(
   }
 
   const useWorker = (execPref === 'auto' || execPref === 'worker') && workerSupported;
+  const dualJvmRequested = options.dualJvm ?? getStoredDualJvmEnabled();
+  const dualJvmSupported = isDualJvmSupported();
+  let useDualJvm = useWorker && dualJvmRequested && dualJvmSupported;
+  if (dualJvmRequested && !useDualJvm) {
+    callbacks?.onLog?.({
+      timestamp: Date.now(),
+      level: 'warn',
+      source: 'launcher',
+      message: L(
+        '[Dual-JVM] Dedicated Worker と Cross-Origin Isolation (SharedArrayBuffer) が必要なため Single-JVM で起動します。',
+        '[Dual-JVM] Requires Dedicated Worker and Cross-Origin Isolation (SharedArrayBuffer); falling back to Single-JVM.',
+      ),
+    });
+  } else if (useDualJvm && options.auth.mode === 'demo') {
+    useDualJvm = false;
+    callbacks?.onLog?.({
+      timestamp: Date.now(),
+      level: 'warn',
+      source: 'launcher',
+      message: L(
+        '[Dual-JVM] デモモードではマルチプレイ接続が無効なため、通常の Single-JVM で起動します（Offline または Microsoft アカウントで有効）。',
+        '[Dual-JVM] Demo mode disables multiplayer connections; launching in standard Single-JVM mode (use Offline or Microsoft account for Dual-JVM).',
+      ),
+    });
+  }
   const g = globalThis as unknown as {
     __mwExecutionMode?: string;
     __mwWorkerDiag?: Partial<WorkerDiagnostics>;
@@ -214,13 +248,18 @@ export async function launchMinecraft263(
   }
 
   activeSessionRunning = true;
-  g.__mwExecutionMode = 'worker';
+  g.__mwExecutionMode = useDualJvm ? 'dual-jvm' : 'worker';
   callbacks?.onStage?.(
     'loading-runtime',
-    L(
-      'Dedicated Game Worker (OffscreenCanvas) を起動中...',
-      'Starting Dedicated Game Worker (OffscreenCanvas)...',
-    ),
+    useDualJvm
+      ? L(
+          'Dual-JVM (Client Worker + Dedicated Server Worker) を起動中...',
+          'Starting Dual-JVM (Client Worker + Dedicated Server Worker)...',
+        )
+      : L(
+          'Dedicated Game Worker (OffscreenCanvas) を起動中...',
+          'Starting Dedicated Game Worker (OffscreenCanvas)...',
+        ),
   );
 
   let activeDomCanvas = canvas;
@@ -230,6 +269,112 @@ export async function launchMinecraft263(
   });
   const offscreenCanvas = activeDomCanvas.transferControlToOffscreen();
   options.onCanvasTransferred?.();
+
+  let serverWorker: Worker | null = null;
+  let loopbackChannel: MessageChannel | null = null;
+  let serverExitResolved = false;
+  let resolveServerExit: (() => void) | null = null;
+  const serverExitPromise = new Promise<void>((resolve) => {
+    resolveServerExit = () => {
+      if (!serverExitResolved) {
+        serverExitResolved = true;
+        resolve();
+      }
+    };
+  });
+
+  if (useDualJvm) {
+    // Clone only the server-required JARs (~55MB) BEFORE gameWorker zero-copy transfer detaches bundle buffers.
+    const serverClientJarBytes = options.bundle.clientJar.bytes.slice();
+    const serverLibraries: ServerWorkerJarEntry[] = [];
+    const serverTransferables: Transferable[] = [serverClientJarBytes.buffer];
+    for (const lib of options.bundle.libraries) {
+      if (lib.name.startsWith('org.lwjgl:')) continue;
+      const copy = lib.bytes.slice();
+      serverLibraries.push({ name: lib.name, vfsName: lib.vfsName, bytes: copy });
+      serverTransferables.push(copy.buffer);
+    }
+
+    loopbackChannel = new MessageChannel();
+    serverTransferables.push(loopbackChannel.port2);
+
+    serverWorker = new Worker(new URL('../workers/serverWorker.ts', import.meta.url), {
+      type: 'module',
+      name: 'mineweb-server',
+    });
+
+    serverWorker.onmessage = (ev: MessageEvent<ServerWorkerToMainMessage>) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      switch (msg.type) {
+        case 'log':
+          callbacks?.onLog?.(msg.entry);
+          break;
+        case 'status': {
+          const isReady = msg.state === 'listening' || msg.state === 'ready';
+          g.__mwWorkerDiag = {
+            ...(g.__mwWorkerDiag ?? {}),
+            dualJvmActive: true,
+            serverWorkerReady: isReady,
+          };
+          callbacks?.onDiagnostics?.({ dualJvmActive: true, serverWorkerReady: isReady });
+          callbacks?.onLog?.({
+            timestamp: Date.now(),
+            level: msg.state === 'error' ? 'error' : 'info',
+            source: 'launcher',
+            message: `[Dual-JVM] ${msg.detail}`,
+          });
+          break;
+        }
+        case 'error':
+          callbacks?.onLog?.({
+            timestamp: Date.now(),
+            level: 'error',
+            source: 'launcher',
+            message: `[Dual-JVM Server Error] ${msg.message}`,
+          });
+          resolveServerExit?.();
+          break;
+        case 'exited':
+          callbacks?.onLog?.({
+            timestamp: Date.now(),
+            level: 'info',
+            source: 'launcher',
+            message: `[Dual-JVM] Dedicated Server exited (code=${msg.exitCode})`,
+          });
+          resolveServerExit?.();
+          break;
+      }
+    };
+
+    serverWorker.onerror = (err) => {
+      callbacks?.onLog?.({
+        timestamp: Date.now(),
+        level: 'error',
+        source: 'launcher',
+        message: `[Dual-JVM Server Worker Error] ${err.message || 'unknown'}`,
+      });
+      resolveServerExit?.();
+    };
+
+    const startMsg: MainToServerWorkerMessage = {
+      type: 'start',
+      config: {
+        versionId: options.bundle.versionId,
+        clientJarBytes: serverClientJarBytes,
+        libraries: serverLibraries,
+        serverPort: LOOPBACK_DEFAULT_PORT,
+        worldDir: '/files/.minecraft/local-server',
+        levelName: 'world',
+        viewDistance: 6,
+        simulationDistance: 6,
+        loopbackPort: loopbackChannel.port2,
+        pageOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+        locale: getLocale(),
+      },
+    };
+    serverWorker.postMessage(startMsg, serverTransferables);
+  }
 
   const worker = new Worker(new URL('../workers/gameWorker.ts', import.meta.url), {
     type: 'module',
@@ -456,6 +601,19 @@ export async function launchMinecraft263(
         options.fabric,
         options.mods,
       );
+      if (loopbackChannel) {
+        transferables.push(loopbackChannel.port1);
+      }
+
+      const effectiveNetwork: NetworkSettings | undefined = useDualJvm
+        ? {
+            proxyMode: options.network?.proxyMode ?? 'direct',
+            proxyUrl: options.network?.proxyUrl ?? '',
+            proxyToken: options.network?.proxyToken ?? '',
+            serverAddress:
+              options.network?.serverAddress?.trim() || `127.0.0.1:${LOOPBACK_DEFAULT_PORT}`,
+          }
+        : options.network;
 
       worker.postMessage(
         {
@@ -467,7 +625,7 @@ export async function launchMinecraft263(
             fabric: options.fabric,
             mods: options.mods,
             auth: options.auth,
-            network: options.network,
+            network: effectiveNetwork,
             width: launchWidth,
             height: launchHeight,
             offscreenCanvas,
@@ -477,6 +635,9 @@ export async function launchMinecraft263(
             pageOrigin: typeof window !== 'undefined' ? window.location.origin : '',
             devicePixelRatio: dpr,
             locale: getLocale(),
+            dualJvmEnabled: useDualJvm,
+            loopbackPort: loopbackChannel ? loopbackChannel.port1 : null,
+            loopbackServerPort: LOOPBACK_DEFAULT_PORT,
           },
         },
         transferables,
@@ -491,6 +652,24 @@ export async function launchMinecraft263(
     inputHost.dispose();
     audioHost.dispose();
     worker.terminate();
+    if (serverWorker) {
+      try {
+        serverWorker.postMessage({ type: 'stop' } satisfies MainToServerWorkerMessage);
+      } catch {
+        // Ignore postMessage failure if worker already exited
+      }
+      // Give Dedicated Server up to 5s to save chunks & flush OPFS cleanly before hard terminate
+      await Promise.race([
+        serverExitPromise,
+        new Promise<void>((resolve) => globalThis.setTimeout(resolve, 5000)),
+      ]);
+      try {
+        serverWorker.terminate();
+      } catch {
+        // Ignore terminate error
+      }
+      serverWorker = null;
+    }
     activeSessionRunning = false;
   }
 }

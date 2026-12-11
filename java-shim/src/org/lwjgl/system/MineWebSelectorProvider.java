@@ -1,24 +1,29 @@
 package org.lwjgl.system;
 
 import java.io.IOException;
+import java.net.BindException;
 import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ProtocolFamily;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketException;
 import java.net.SocketImpl;
 import java.net.SocketOption;
+import java.net.SocketTimeoutException;
 import java.net.StandardSocketOptions;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.nio.channels.AlreadyBoundException;
 import java.nio.channels.AlreadyConnectedException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.ClosedSelectorException;
 import java.nio.channels.ConnectionPendingException;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.NoConnectionPendingException;
+import java.nio.channels.NotYetBoundException;
 import java.nio.channels.NotYetConnectedException;
 import java.nio.channels.Pipe;
 import java.nio.channels.SelectableChannel;
@@ -69,12 +74,13 @@ public final class MineWebSelectorProvider extends SelectorProvider {
 
     @Override
     public ServerSocketChannel openServerSocketChannel() throws IOException {
-        throw new UnsupportedOperationException("TCP ServerSocketChannel listen is not supported in browser");
+        return new MineWebServerSocketChannel(this);
     }
 
     @Override
     public ServerSocketChannel openServerSocketChannel(ProtocolFamily family) throws IOException {
-        throw new UnsupportedOperationException("TCP ServerSocketChannel listen is not supported in browser");
+        Objects.requireNonNull(family, "family");
+        return openServerSocketChannel();
     }
 
     @Override
@@ -88,21 +94,27 @@ public final class MineWebSelectorProvider extends SelectorProvider {
         return openSocketChannel();
     }
 
+    interface MineWebSelectable {
+        int mwChId();
+    }
+
     static final class MineWebSelectionKey extends AbstractSelectionKey {
-        private final MineWebSocketChannel channel;
+        private final AbstractSelectableChannel channel;
+        private final int chId;
         private final MineWebSelector selector;
         private volatile int interestOps;
         private volatile int readyOps;
 
-        MineWebSelectionKey(MineWebSocketChannel channel, MineWebSelector selector, int ops, Object attachment) {
+        MineWebSelectionKey(AbstractSelectableChannel channel, int chId, MineWebSelector selector, int ops, Object attachment) {
             this.channel = channel;
+            this.chId = chId;
             this.selector = selector;
             this.interestOps = ops;
             attach(attachment);
         }
 
-        MineWebSocketChannel mwChannel() {
-            return channel;
+        int mwChId() {
+            return chId;
         }
 
         void setReadyOpsDirect(int ops) {
@@ -172,25 +184,26 @@ public final class MineWebSelectorProvider extends SelectorProvider {
 
         void updateInterest(MineWebSelectionKey key, int ops) {
             if (isOpen() && key.isValid()) {
-                MineWebNetBridge.selectorSetInterest(selectorId, key.mwChannel().chId, ops);
+                MineWebNetBridge.selectorSetInterest(selectorId, key.mwChId(), ops);
             }
         }
 
         @Override
         protected SelectionKey register(AbstractSelectableChannel ch, int ops, Object att) {
             ensureOpen();
-            if (!(ch instanceof MineWebSocketChannel mwCh)) {
+            if (!(ch instanceof MineWebSelectable mwCh)) {
                 throw new IllegalArgumentException("Unsupported channel: " + ch);
             }
             if ((ops & ~ch.validOps()) != 0) {
                 throw new IllegalArgumentException("Invalid interestOps: " + ops);
             }
-            MineWebSelectionKey key = new MineWebSelectionKey(mwCh, this, ops, att);
+            int chId = mwCh.mwChId();
+            MineWebSelectionKey key = new MineWebSelectionKey(ch, chId, this, ops, att);
             synchronized (keysLock) {
                 ensureOpen();
                 keys.add(key);
-                keysByChId.put(mwCh.chId, key);
-                MineWebNetBridge.selectorSetInterest(selectorId, mwCh.chId, ops);
+                keysByChId.put(chId, key);
+                MineWebNetBridge.selectorSetInterest(selectorId, chId, ops);
             }
             return key;
         }
@@ -203,16 +216,16 @@ public final class MineWebSelectorProvider extends SelectorProvider {
                 }
                 for (SelectionKey k : cancelled) {
                     if (k instanceof MineWebSelectionKey mwKey) {
+                        int chId = mwKey.mwChId();
                         synchronized (keysLock) {
                             keys.remove(mwKey);
                             selectedKeys.remove(mwKey);
-                            MineWebSocketChannel ch = mwKey.mwChannel();
-                            if (keysByChId.get(ch.chId) == mwKey) {
-                                keysByChId.remove(ch.chId);
+                            if (keysByChId.get(chId) == mwKey) {
+                                keysByChId.remove(chId);
                             }
                         }
                         if (isOpen()) {
-                            MineWebNetBridge.selectorSetInterest(selectorId, mwKey.mwChannel().chId, 0);
+                            MineWebNetBridge.selectorSetInterest(selectorId, chId, 0);
                         }
                         deregister(mwKey);
                     }
@@ -338,7 +351,7 @@ public final class MineWebSelectorProvider extends SelectorProvider {
         }
     }
 
-    static final class MineWebSocketChannel extends SocketChannel {
+    static final class MineWebSocketChannel extends SocketChannel implements MineWebSelectable {
         private static final Set<SocketOption<?>> SUPPORTED_OPTIONS = Set.of(
             StandardSocketOptions.SO_KEEPALIVE,
             StandardSocketOptions.SO_RCVBUF,
@@ -366,6 +379,25 @@ public final class MineWebSelectorProvider extends SelectorProvider {
         MineWebSocketChannel(SelectorProvider provider) {
             super(provider);
             this.chId = MineWebNetBridge.socketCreate();
+            initDefaultOptions();
+        }
+
+        MineWebSocketChannel(
+            SelectorProvider provider,
+            int acceptedChId,
+            InetSocketAddress localAddress,
+            InetSocketAddress remoteAddress
+        ) {
+            super(provider);
+            this.chId = acceptedChId;
+            this.connected = true;
+            this.connectionPending = false;
+            this.localAddress = localAddress;
+            this.remoteAddress = remoteAddress;
+            initDefaultOptions();
+        }
+
+        private void initDefaultOptions() {
             options.put(StandardSocketOptions.TCP_NODELAY, Boolean.TRUE);
             options.put(StandardSocketOptions.SO_KEEPALIVE, Boolean.FALSE);
             options.put(StandardSocketOptions.SO_REUSEADDR, Boolean.TRUE);
@@ -373,6 +405,11 @@ public final class MineWebSelectorProvider extends SelectorProvider {
             options.put(StandardSocketOptions.SO_SNDBUF, Integer.valueOf(65536));
             options.put(StandardSocketOptions.SO_LINGER, Integer.valueOf(-1));
             options.put(StandardSocketOptions.IP_TOS, Integer.valueOf(0));
+        }
+
+        @Override
+        public int mwChId() {
+            return chId;
         }
 
         private String lastErrorMessage() {
@@ -1006,6 +1043,316 @@ public final class MineWebSelectorProvider extends SelectorProvider {
             SocketException se = new SocketException(e.getMessage());
             se.initCause(e);
             return se;
+        }
+    }
+
+    static final class MineWebServerSocketChannel extends ServerSocketChannel implements MineWebSelectable {
+        private static final Set<SocketOption<?>> SUPPORTED_OPTIONS = Set.of(
+            StandardSocketOptions.SO_RCVBUF,
+            StandardSocketOptions.SO_REUSEADDR
+        );
+
+        final int chId;
+        private final Object stateLock = new Object();
+        private final Map<SocketOption<?>, Object> options = new HashMap<>();
+
+        private volatile boolean bound;
+        private volatile int soTimeoutMs;
+        private InetSocketAddress localAddress;
+        private MineWebServerSocketAdapter socketAdapter;
+
+        MineWebServerSocketChannel(SelectorProvider provider) {
+            super(provider);
+            this.chId = MineWebNetBridge.serverSocketCreate();
+            options.put(StandardSocketOptions.SO_RCVBUF, Integer.valueOf(65536));
+            options.put(StandardSocketOptions.SO_REUSEADDR, Boolean.TRUE);
+        }
+
+        @Override
+        public int mwChId() {
+            return chId;
+        }
+
+        private static InetAddress loopbackAddr() {
+            try {
+                return InetAddress.getByAddress("127.0.0.1", new byte[] {127, 0, 0, 1});
+            } catch (UnknownHostException e) {
+                return InetAddress.getLoopbackAddress();
+            }
+        }
+
+        @Override
+        public ServerSocketChannel bind(SocketAddress local, int backlog) throws IOException {
+            synchronized (stateLock) {
+                if (!isOpen()) {
+                    throw new ClosedChannelException();
+                }
+                if (bound) {
+                    throw new AlreadyBoundException();
+                }
+                InetSocketAddress isa;
+                if (local == null) {
+                    isa = new InetSocketAddress(loopbackAddr(), 0);
+                } else if (local instanceof InetSocketAddress inet) {
+                    isa = inet;
+                } else {
+                    throw new UnsupportedAddressTypeException();
+                }
+
+                String host = isa.getAddress() != null
+                    ? isa.getAddress().getHostAddress()
+                    : isa.getHostString();
+                if (host == null || host.isEmpty()) {
+                    host = "127.0.0.1";
+                }
+                int reqPort = Math.max(0, isa.getPort());
+                int effectiveBacklog = backlog < 1 ? 50 : backlog;
+                int boundPort = MineWebNetBridge.serverSocketBind(
+                    chId,
+                    host.getBytes(StandardCharsets.UTF_8),
+                    reqPort,
+                    effectiveBacklog
+                );
+                if (boundPort < 0) {
+                    throw new BindException("Failed to bind local loopback server on " + host + ":" + reqPort);
+                }
+                InetAddress addr = isa.getAddress() != null ? isa.getAddress() : loopbackAddr();
+                this.localAddress = new InetSocketAddress(addr, boundPort);
+                this.bound = true;
+                return this;
+            }
+        }
+
+        @Override
+        public <T> ServerSocketChannel setOption(SocketOption<T> name, T value) throws IOException {
+            Objects.requireNonNull(name, "name");
+            if (!SUPPORTED_OPTIONS.contains(name)) {
+                throw new UnsupportedOperationException("Unsupported option: " + name);
+            }
+            if (!isOpen()) {
+                throw new ClosedChannelException();
+            }
+            options.put(name, value);
+            return this;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getOption(SocketOption<T> name) throws IOException {
+            Objects.requireNonNull(name, "name");
+            if (!SUPPORTED_OPTIONS.contains(name)) {
+                throw new UnsupportedOperationException("Unsupported option: " + name);
+            }
+            if (!isOpen()) {
+                throw new ClosedChannelException();
+            }
+            return (T) options.get(name);
+        }
+
+        @Override
+        public Set<SocketOption<?>> supportedOptions() {
+            return SUPPORTED_OPTIONS;
+        }
+
+        @Override
+        public ServerSocket socket() {
+            synchronized (stateLock) {
+                if (socketAdapter == null) {
+                    socketAdapter = new MineWebServerSocketAdapter(this);
+                }
+                return socketAdapter;
+            }
+        }
+
+        private MineWebSocketChannel wrapAccepted(int childChId) {
+            int localPort = localAddress != null ? localAddress.getPort() : MineWebNetBridge.serverSocketLocalPort(chId);
+            InetSocketAddress local = localAddress != null
+                ? localAddress
+                : new InetSocketAddress(loopbackAddr(), localPort);
+            int peerPort = 49152 + (childChId & 0x3fff);
+            InetSocketAddress remote = new InetSocketAddress(loopbackAddr(), peerPort);
+            return new MineWebSocketChannel(provider(), childChId, local, remote);
+        }
+
+        @Override
+        public SocketChannel accept() throws IOException {
+            if (!isOpen()) {
+                throw new ClosedChannelException();
+            }
+            if (!bound) {
+                throw new NotYetBoundException();
+            }
+
+            if (!isBlocking()) {
+                int childChId = MineWebNetBridge.serverSocketAccept(chId);
+                if (childChId == 0) {
+                    return null;
+                }
+                if (childChId < 0) {
+                    throw new ClosedChannelException();
+                }
+                return wrapAccepted(childChId);
+            }
+
+            int selId = MineWebNetBridge.selectorCreate();
+            try {
+                MineWebNetBridge.selectorSetInterest(selId, chId, SelectionKey.OP_ACCEPT);
+                long deadline = soTimeoutMs > 0 ? System.currentTimeMillis() + soTimeoutMs : 0L;
+                while (isOpen()) {
+                    int childChId = MineWebNetBridge.serverSocketAccept(chId);
+                    if (childChId > 0) {
+                        return wrapAccepted(childChId);
+                    }
+                    if (childChId < 0) {
+                        throw new ClosedChannelException();
+                    }
+                    long waitMs = -1L;
+                    if (soTimeoutMs > 0) {
+                        waitMs = deadline - System.currentTimeMillis();
+                        if (waitMs <= 0L) {
+                            throw new SocketTimeoutException("Accept timed out");
+                        }
+                    }
+                    MineWebNetBridge.selectorWait(selId, waitMs);
+                }
+                throw new ClosedChannelException();
+            } finally {
+                MineWebNetBridge.selectorClose(selId);
+            }
+        }
+
+        @Override
+        public SocketAddress getLocalAddress() throws IOException {
+            if (!isOpen()) {
+                throw new ClosedChannelException();
+            }
+            return localAddress;
+        }
+
+        @Override
+        protected void implCloseSelectableChannel() throws IOException {
+            bound = false;
+            MineWebNetBridge.serverSocketClose(chId);
+        }
+
+        @Override
+        protected void implConfigureBlocking(boolean block) throws IOException {
+            // AbstractSelectableChannel tracks blocking mode; accept() checks isBlocking().
+        }
+    }
+
+    static final class MineWebServerSocketAdapter extends ServerSocket {
+        private final MineWebServerSocketChannel ch;
+
+        MineWebServerSocketAdapter(MineWebServerSocketChannel ch) {
+            super((SocketImpl) null);
+            this.ch = ch;
+        }
+
+        @Override
+        public ServerSocketChannel getChannel() {
+            return ch;
+        }
+
+        @Override
+        public void bind(SocketAddress endpoint) throws IOException {
+            ch.bind(endpoint, 50);
+        }
+
+        @Override
+        public void bind(SocketAddress endpoint, int backlog) throws IOException {
+            ch.bind(endpoint, backlog);
+        }
+
+        @Override
+        public InetAddress getInetAddress() {
+            InetSocketAddress local = ch.localAddress;
+            return local != null ? local.getAddress() : null;
+        }
+
+        @Override
+        public int getLocalPort() {
+            InetSocketAddress local = ch.localAddress;
+            return local != null ? local.getPort() : -1;
+        }
+
+        @Override
+        public SocketAddress getLocalSocketAddress() {
+            return ch.localAddress;
+        }
+
+        @Override
+        public Socket accept() throws IOException {
+            SocketChannel accepted = ch.accept();
+            if (accepted == null) {
+                throw new java.nio.channels.IllegalBlockingModeException();
+            }
+            return accepted.socket();
+        }
+
+        @Override
+        public void close() throws IOException {
+            ch.close();
+        }
+
+        @Override
+        public boolean isBound() {
+            return ch.bound && ch.isOpen();
+        }
+
+        @Override
+        public boolean isClosed() {
+            return !ch.isOpen();
+        }
+
+        @Override
+        public void setSoTimeout(int timeout) throws SocketException {
+            if (timeout < 0) {
+                throw new IllegalArgumentException("timeout can't be negative");
+            }
+            ch.soTimeoutMs = timeout;
+        }
+
+        @Override
+        public int getSoTimeout() throws IOException {
+            return ch.soTimeoutMs;
+        }
+
+        @Override
+        public void setReuseAddress(boolean on) throws SocketException {
+            try {
+                ch.setOption(StandardSocketOptions.SO_REUSEADDR, on);
+            } catch (IOException e) {
+                throw MineWebSocketAdapter.toSocketException(e);
+            }
+        }
+
+        @Override
+        public boolean getReuseAddress() throws SocketException {
+            try {
+                return Boolean.TRUE.equals(ch.getOption(StandardSocketOptions.SO_REUSEADDR));
+            } catch (IOException e) {
+                throw MineWebSocketAdapter.toSocketException(e);
+            }
+        }
+
+        @Override
+        public void setReceiveBufferSize(int size) throws SocketException {
+            try {
+                ch.setOption(StandardSocketOptions.SO_RCVBUF, Math.max(1, size));
+            } catch (IOException e) {
+                throw MineWebSocketAdapter.toSocketException(e);
+            }
+        }
+
+        @Override
+        public int getReceiveBufferSize() throws SocketException {
+            try {
+                Integer v = ch.getOption(StandardSocketOptions.SO_RCVBUF);
+                return v != null ? v.intValue() : 65536;
+            } catch (IOException e) {
+                throw MineWebSocketAdapter.toSocketException(e);
+            }
         }
     }
 }
