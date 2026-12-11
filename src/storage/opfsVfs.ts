@@ -260,6 +260,7 @@ interface OpenHandleEntry {
   sync: SyncAccessHandleLike;
   needsSyncFlush: boolean;
   pinned: number;
+  closed: boolean;
 }
 
 interface PersistedMetaV1 {
@@ -1077,14 +1078,21 @@ class OpfsVfsInstance {
     }
   }
 
+  private nodeNeedsFlush(node: VfsFileNode): boolean {
+    return node.dirtyPages.size > 0 || node.pendingTruncate || node.diskValidSize !== node.size;
+  }
+
   private truncateNode(node: VfsFileNode, newSize: number): void {
     const target = Math.max(0, newSize | 0);
+    const hadPendingTruncate = node.pendingTruncate;
+    const prevTruncatedSize = node.truncatedSize;
+
     node.size = target;
     node.lastModified = nowSec();
     if (target < node.diskValidSize) {
       node.diskValidSize = target;
     }
-    if (target < node.truncatedSize) {
+    if (!hadPendingTruncate || target < prevTruncatedSize) {
       node.truncatedSize = target;
     }
     node.pendingTruncate = true;
@@ -1110,8 +1118,12 @@ class OpfsVfsInstance {
     }
 
     const open = this.openHandles.get(node.inodeId);
-    if (open) {
+    if (open && !open.closed) {
       try {
+        if (hadPendingTruncate && prevTruncatedSize < target) {
+          // Apply deferred smaller truncation first so stale bytes in [prevTruncatedSize..target) are wiped.
+          open.sync.truncate(prevTruncatedSize);
+        }
         open.sync.truncate(target);
         node.pendingTruncate = false;
         node.truncatedSize = target;
@@ -1129,11 +1141,32 @@ class OpfsVfsInstance {
 
   private getOpenHandleSync(node: VfsFileNode): OpenHandleEntry | null {
     const entry = this.openHandles.get(node.inodeId);
-    if (!entry) return null;
+    if (!entry || entry.closed) return null;
     // Touch MRU position
     this.openHandles.delete(node.inodeId);
     this.openHandles.set(node.inodeId, entry);
     return entry;
+  }
+
+  private closeEntrySync(entry: OpenHandleEntry, flushBeforeClose: boolean): void {
+    if (this.openHandles.get(entry.inodeId) === entry) {
+      this.openHandles.delete(entry.inodeId);
+    }
+    if (entry.closed) return;
+    try {
+      if (flushBeforeClose && !entry.node.removed) {
+        this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
+      }
+    } catch (err) {
+      this.log('warn', `[OPFS VFS] Flush failed while closing handle for ${entry.node.path}: ${String(err)}`);
+    } finally {
+      entry.closed = true;
+      try {
+        entry.sync.close();
+      } catch {
+        // ignore close errors
+      }
+    }
   }
 
   private flushNodeToSyncHandle(entry: OpenHandleEntry, doSyncFlush: boolean): void {
@@ -1189,21 +1222,10 @@ class OpfsVfsInstance {
   }
 
   private evictOneLruHandleSync(): boolean {
-    for (const [inodeId, entry] of this.openHandles.entries()) {
+    for (const entry of this.openHandles.values()) {
       if (entry.pinned > 0) continue;
       // Remove immediately before flushing/closing (atomic, zero awaits).
-      this.openHandles.delete(inodeId);
-      try {
-        this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
-      } catch (err) {
-        this.log('warn', `[OPFS VFS] Flush failed during LRU eviction for ${entry.node.path}: ${String(err)}`);
-      } finally {
-        try {
-          entry.sync.close();
-        } catch {
-          // ignore close errors during eviction
-        }
-      }
+      this.closeEntrySync(entry, /*flushBeforeClose*/ true);
       return true;
     }
     return false;
@@ -1224,14 +1246,28 @@ class OpfsVfsInstance {
 
     const promise = (async (): Promise<OpenHandleEntry> => {
       try {
+        if (node.removed) {
+          throw Object.assign(new Error(`File removed: ${node.path}`), { name: 'NotFoundError' });
+        }
         this.ensureFreeHandleSlotsSync(1);
         const sync = await openSyncHandleWithRetry(node.fileHandle);
+        if (node.removed) {
+          try {
+            sync.close();
+          } catch {
+            // ignore
+          }
+          throw Object.assign(new Error(`File removed during open: ${node.path}`), {
+            name: 'NotFoundError',
+          });
+        }
         const entry: OpenHandleEntry = {
           inodeId: node.inodeId,
           node,
           sync,
           needsSyncFlush: false,
           pinned: 0,
+          closed: false,
         };
         // Ensure capacity after await in case concurrent opens completed.
         while (this.openHandles.size >= this.maxOpenHandles) {
@@ -1248,6 +1284,32 @@ class OpfsVfsInstance {
     return promise;
   }
 
+  private async withHandleAsync<T>(
+    node: VfsFileNode,
+    fn: (entry: OpenHandleEntry) => T,
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (node.removed) {
+        throw Object.assign(new Error(`File removed: ${node.path}`), { name: 'NotFoundError' });
+      }
+      const entry = await this.acquireHandleAsync(node);
+      if (node.removed) {
+        throw Object.assign(new Error(`File removed: ${node.path}`), { name: 'NotFoundError' });
+      }
+      if (entry.closed) {
+        // Evicted or closed between acquireHandleAsync() resolution and continuation; re-acquire.
+        continue;
+      }
+      entry.pinned++;
+      try {
+        return fn(entry);
+      } finally {
+        entry.pinned--;
+      }
+    }
+    throw new Error(`Unable to acquire live SyncAccessHandle for ${node.path}`);
+  }
+
   private async closeHandleForNode(node: VfsFileNode, flushBeforeClose: boolean): Promise<void> {
     const inFlight = this.openingHandles.get(node.inodeId);
     if (inFlight) {
@@ -1260,30 +1322,11 @@ class OpfsVfsInstance {
 
     const entry = this.openHandles.get(node.inodeId);
     if (entry) {
-      this.openHandles.delete(node.inodeId);
-      try {
-        if (flushBeforeClose) {
-          this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
-        }
-      } finally {
-        try {
-          entry.sync.close();
-        } catch {
-          // ignore
-        }
-      }
-    } else if (flushBeforeClose && (node.dirtyPages.size > 0 || node.pendingTruncate)) {
-      const opened = await this.acquireHandleAsync(node);
-      this.openHandles.delete(node.inodeId);
-      try {
-        this.flushNodeToSyncHandle(opened, /*doSyncFlush*/ true);
-      } finally {
-        try {
-          opened.sync.close();
-        } catch {
-          // ignore
-        }
-      }
+      this.closeEntrySync(entry, flushBeforeClose);
+    } else if (flushBeforeClose && !node.removed && this.nodeNeedsFlush(node)) {
+      await this.withHandleAsync(node, (opened) => {
+        this.closeEntrySync(opened, /*flushBeforeClose*/ true);
+      });
     }
   }
 
@@ -1308,10 +1351,10 @@ class OpfsVfsInstance {
   private hasAnyDirtyOrUnflushedWork(): boolean {
     if (this.totalDirtyPages > 0 || this.metaDirty) return true;
     for (const entry of this.openHandles.values()) {
-      if (entry.needsSyncFlush || entry.node.pendingTruncate) return true;
+      if (!entry.closed && (entry.needsSyncFlush || this.nodeNeedsFlush(entry.node))) return true;
     }
     for (const node of this.nodes.values()) {
-      if (node.kind === 'file' && (node.dirtyPages.size > 0 || node.pendingTruncate)) {
+      if (node.kind === 'file' && !node.removed && this.nodeNeedsFlush(node)) {
         return true;
       }
     }
@@ -1322,7 +1365,8 @@ class OpfsVfsInstance {
     if (this.totalDirtyPages < MAX_DIRTY_PAGES) return;
     // Fast synchronous drain of dirty pages for files whose SyncAccessHandle is already open.
     for (const entry of this.openHandles.values()) {
-      if (entry.node.dirtyPages.size > 0 || entry.node.pendingTruncate) {
+      if (entry.closed || entry.node.removed) continue;
+      if (this.nodeNeedsFlush(entry.node)) {
         try {
           this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ false);
         } catch (err) {
@@ -1377,8 +1421,8 @@ class OpfsVfsInstance {
 
       // 1. Flush all currently open handles.
       for (const entry of Array.from(this.openHandles.values())) {
-        if (entry.node.removed) continue;
-        if (entry.node.dirtyPages.size > 0 || entry.node.pendingTruncate || entry.needsSyncFlush) {
+        if (entry.closed || entry.node.removed) continue;
+        if (this.nodeNeedsFlush(entry.node) || entry.needsSyncFlush) {
           try {
             this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
           } catch (err) {
@@ -1387,13 +1431,14 @@ class OpfsVfsInstance {
         }
       }
 
-      // 2. Flush any dirty / truncated files whose handles were previously evicted.
+      // 2. Flush any dirty / truncated / size-extended files whose handles were previously evicted.
       for (const node of Array.from(this.nodes.values())) {
         if (node.kind !== 'file' || node.removed) continue;
-        if (node.dirtyPages.size === 0 && !node.pendingTruncate) continue;
+        if (!this.nodeNeedsFlush(node)) continue;
         try {
-          const entry = await this.acquireHandleAsync(node);
-          this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
+          await this.withHandleAsync(node, (entry) => {
+            this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
+          });
         } catch (err) {
           this.log('warn', `[OPFS VFS] Deferred flush error on ${node.path}: ${String(err)}`);
         }
@@ -1408,21 +1453,8 @@ class OpfsVfsInstance {
 
       // 4. On explicit shutdown flush, release all open SyncAccessHandles cleanly.
       if (closeHandles) {
-        for (const [inodeId, entry] of Array.from(this.openHandles.entries())) {
-          this.openHandles.delete(inodeId);
-          try {
-            if (!entry.node.removed && (entry.node.dirtyPages.size > 0 || entry.node.pendingTruncate || entry.needsSyncFlush)) {
-              this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ true);
-            }
-          } catch {
-            // ignore
-          } finally {
-            try {
-              entry.sync.close();
-            } catch {
-              // ignore
-            }
-          }
+        for (const entry of Array.from(this.openHandles.values())) {
+          this.closeEntrySync(entry, /*flushBeforeClose*/ true);
         }
       }
     });
@@ -1452,7 +1484,8 @@ class OpfsVfsInstance {
       const { parentPath } = splitParent(curPath);
       curPath = normalizeRelativeTarget(parentPath, node.target);
     }
-    return { path: curPath, node: undefined };
+    // Symlink cycle / ELOOP: return empty path so write-open fails with null instead of clobbering.
+    return { path: '', node: undefined };
   }
 
   // ---- CheerpJFileData Construction & Cached Truncate Hook ----
@@ -1488,7 +1521,7 @@ class OpfsVfsInstance {
           storedChunks = val;
         },
       });
-      // Keep fileData.length live with node.size and catch direct truncation assignments.
+      // Keep fileData.length live with node.size and catch direct truncation/extension assignments.
       Object.defineProperty(fd, 'length', {
         configurable: true,
         enumerable: true,
@@ -1499,6 +1532,9 @@ class OpfsVfsInstance {
             this.truncateNode(node, nextLen);
           } else if (nextLen > node.size) {
             node.size = nextLen;
+            node.lastModified = nowSec();
+            fd.dirty = 1;
+            this.scheduleIdleFlush();
           }
         },
       });
@@ -2091,17 +2127,10 @@ class OpfsVfsInstance {
 
           try {
             if (srcNode.kind === 'file') {
-              // Flush & release open handles before OPFS move/overwrite.
+              // Flush & release open handles before OPFS move/overwrite without mutating dst metadata yet.
               await this.closeHandleForNode(srcNode, /*flushBeforeClose*/ true);
               if (dstNode && dstNode.kind === 'file') {
-                dstNode.removed = true;
-                this.clearAllDirtyPages(dstNode);
-                this.clearAllCleanPages(dstNode);
                 await this.closeHandleForNode(dstNode, /*flushBeforeClose*/ false);
-                this.nodesByInode.delete(dstNode.inodeId);
-              } else if (dstNode && (dstNode.kind === 'symlink' || dstNode.kind === 'special')) {
-                this.nodesByInode.delete(dstNode.inodeId);
-                this.metaDirty = true;
               }
 
               const newHandle = await this.moveSingleFileOpfs(
@@ -2111,6 +2140,17 @@ class OpfsVfsInstance {
                 dstParent,
                 encodeSegment(dstName),
               );
+
+              if (dstNode && dstNode.kind === 'file') {
+                dstNode.removed = true;
+                this.clearAllDirtyPages(dstNode);
+                this.clearAllCleanPages(dstNode);
+                this.nodesByInode.delete(dstNode.inodeId);
+              } else if (dstNode && (dstNode.kind === 'symlink' || dstNode.kind === 'special')) {
+                this.nodesByInode.delete(dstNode.inodeId);
+                this.metaDirty = true;
+                this.scheduleIdleFlush();
+              }
 
               srcParent.children.delete(srcName);
               this.nodes.delete(srcPath);
@@ -2412,26 +2452,20 @@ class OpfsVfsInstance {
           return;
         }
 
-        void this.acquireHandleAsync(node).then(
-          (entry) => {
-            entry.pinned++;
-            try {
-              const clamped = Math.min(toRead, Math.max(0, fileData.length - fileOffset));
-              if (clamped <= 0) {
-                cb(0);
-                return;
-              }
-              const bytesRead = this.performRead(node, entry, fileOffset, buf, off, clamped);
-              cb(bytesRead);
-            } catch (err) {
-              this.log('warn', `[OPFS VFS] async read failed on ${node.path}: ${String(err)}`);
-              cb(-5);
-            } finally {
-              entry.pinned--;
-            }
-          },
+        void this.withHandleAsync(node, (entry) => {
+          const clamped = Math.min(toRead, Math.max(0, fileData.length - fileOffset));
+          if (clamped <= 0) {
+            return 0;
+          }
+          return this.performRead(node, entry, fileOffset, buf, off, clamped);
+        }).then(
+          (bytesRead) => cb(bytesRead),
           (err) => {
-            this.log('warn', `[OPFS VFS] handle open failed during read on ${node.path}: ${String(err)}`);
+            if (node.removed) {
+              cb(0);
+              return;
+            }
+            this.log('warn', `[OPFS VFS] async read failed on ${node.path}: ${String(err)}`);
             cb(-5);
           },
         );
@@ -2465,21 +2499,16 @@ class OpfsVfsInstance {
           return;
         }
 
-        void this.acquireHandleAsync(node).then(
-          (entry) => {
-            entry.pinned++;
-            try {
-              const written = this.performWrite(fileData, node, entry, fileOffset, buf, off, len);
-              cb(written);
-            } catch (err) {
-              this.log('warn', `[OPFS VFS] async write failed on ${node.path}: ${String(err)}`);
-              cb(-5);
-            } finally {
-              entry.pinned--;
-            }
-          },
+        void this.withHandleAsync(node, (entry) => {
+          return this.performWrite(fileData, node, entry, fileOffset, buf, off, len);
+        }).then(
+          (written) => cb(written),
           (err) => {
-            this.log('warn', `[OPFS VFS] handle open failed during write on ${node.path}: ${String(err)}`);
+            if (node.removed) {
+              cb(-1);
+              return;
+            }
+            this.log('warn', `[OPFS VFS] async write failed on ${node.path}: ${String(err)}`);
             cb(-5);
           },
         );
@@ -2518,7 +2547,7 @@ class OpfsVfsInstance {
           return;
         }
 
-        if (node.removed || (!fileData.dirty && node.dirtyPages.size === 0 && !node.pendingTruncate)) {
+        if (node.removed || (!fileData.dirty && !this.nodeNeedsFlush(node))) {
           fileData.dirty = 0;
           cb();
           return;
@@ -2543,23 +2572,20 @@ class OpfsVfsInstance {
           return;
         }
 
-        void this.acquireHandleAsync(node).then(
-          (entry) => {
-            entry.pinned++;
-            try {
-              this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ false);
-              fileData.dirty = 0;
-              this.scheduleIdleFlush();
-              notifyWatch();
-            } catch (err) {
-              this.log('warn', `[OPFS VFS] async close writeback failed on ${node.path}: ${String(err)}`);
-            } finally {
-              entry.pinned--;
-            }
-            cb();
-          },
+        void this.withHandleAsync(node, (entry) => {
+          this.flushNodeToSyncHandle(entry, /*doSyncFlush*/ false);
+          fileData.dirty = 0;
+          this.scheduleIdleFlush();
+          notifyWatch();
+        }).then(
+          () => cb(),
           (err) => {
-            this.log('warn', `[OPFS VFS] handle open failed on close for ${node.path}: ${String(err)}`);
+            if (node.removed) {
+              fileData.dirty = 0;
+              cb();
+              return;
+            }
+            this.log('warn', `[OPFS VFS] async close writeback failed on ${node.path}: ${String(err)}`);
             cb();
           },
         );
