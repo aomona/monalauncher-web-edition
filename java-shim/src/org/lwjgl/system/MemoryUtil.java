@@ -8,17 +8,21 @@ import java.nio.*;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
 
 public final class MemoryUtil {
     public static final long NULL = 0;
-    private static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+    private static final ByteOrder NATIVE_ORDER = ByteOrder.nativeOrder();
+    private static final boolean LITTLE_ENDIAN = NATIVE_ORDER == ByteOrder.LITTLE_ENDIAN;
     public static final int ARRAY_TLC_SIZE = Configuration.ARRAY_TLC_SIZE.get(8192);
     static final ThreadLocal<byte[]> ARRAY_TLC_BYTE = ThreadLocal.withInitial(() -> new byte[ARRAY_TLC_SIZE]);
     static final ThreadLocal<char[]> ARRAY_TLC_CHAR = ThreadLocal.withInitial(() -> new char[ARRAY_TLC_SIZE]);
     private static final ReferenceQueue<Buffer> COLLECTED = new ReferenceQueue<>();
-    private static final Map<BufferKey, Long> VIEWS = new HashMap<>();
+    private static final BufferKey TOMBSTONE = new BufferKey(null, null, 0, 0L);
+    private static BufferKey[] viewTable = new BufferKey[64];
+    private static int viewMask = 63;
+    private static int viewSize = 0;
+    private static int viewOccupied = 0;
+    private static volatile int VIEWS_COUNT = 0;
     private static final MemoryAllocator ALLOCATOR = new MemoryAllocator() {
         public long malloc(long size) { return nmemAlloc(size); }
         public long calloc(long count, long size) { return nmemCalloc(count, size); }
@@ -43,50 +47,114 @@ public final class MemoryUtil {
         default void aligned_free(long ptr) { free(ptr); }
     }
 
-    // Buffer.equals/hashCode depend on mutable contents and position, so use weak identity keys.
+    // Buffer.equals/hashCode depend on mutable contents and position, so use weak identity keys
+    // storing the primitive native address directly to avoid Long boxing and HashMap$Node churn.
     private static final class BufferKey extends WeakReference<Buffer> {
-        private final int hash;
+        final int hash;
+        final long addr;
 
-        BufferKey(Buffer buffer, ReferenceQueue<Buffer> queue) {
+        BufferKey(Buffer buffer, ReferenceQueue<Buffer> queue, int hash, long addr) {
             super(buffer, queue);
-            hash = System.identityHashCode(buffer);
-        }
-
-        @Override public int hashCode() { return hash; }
-        @Override public boolean equals(Object other) {
-            if (other == this) return true;
-            Buffer self = get();
-            if (self == null) return false;
-            if (other instanceof BufferKey key) return self == key.get();
-            if (other instanceof LookupKey lookup) return self == lookup.target;
-            return false;
+            this.hash = hash;
+            this.addr = addr;
         }
     }
 
-    private static final class LookupKey {
-        Buffer target;
-        int hash;
-
-        @Override public int hashCode() { return hash; }
-        @Override public boolean equals(Object other) {
-            if (other instanceof BufferKey key) return key.get() == target;
-            if (other instanceof LookupKey lookup) return lookup.target == target;
-            return other == this;
-        }
+    private static int mixIdentityHash(int h) {
+        h ^= h >>> 16;
+        h *= 0x7feb352d;
+        h ^= h >>> 15;
+        return h;
     }
-
-    private static final LookupKey LOOKUP_KEY = new LookupKey();
 
     private static synchronized <T extends Buffer> T register(T view, long addr) {
         expungeViews();
-        VIEWS.put(new BufferKey(view, COLLECTED), addr);
-        return view;
+        if ((viewOccupied + 1) * 10 >= viewTable.length * 7) {
+            rehashViews();
+        }
+        int h = mixIdentityHash(System.identityHashCode(view));
+        BufferKey[] table = viewTable;
+        int mask = viewMask;
+        int idx = h & mask;
+        int firstSlot = -1;
+        while (true) {
+            BufferKey k = table[idx];
+            if (k == null) {
+                int target = firstSlot >= 0 ? firstSlot : idx;
+                if (firstSlot < 0) viewOccupied++;
+                table[target] = new BufferKey(view, COLLECTED, h, addr);
+                viewSize++;
+                VIEWS_COUNT = viewSize;
+                return view;
+            }
+            if (k == TOMBSTONE) {
+                if (firstSlot < 0) firstSlot = idx;
+            } else {
+                Buffer ref = k.get();
+                if (ref == view) {
+                    table[idx] = new BufferKey(view, COLLECTED, h, addr);
+                    return view;
+                }
+                if (ref == null) {
+                    table[idx] = TOMBSTONE;
+                    viewSize--;
+                    VIEWS_COUNT = viewSize;
+                    if (firstSlot < 0) firstSlot = idx;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     private static void expungeViews() {
-        for (var key = COLLECTED.poll(); key != null; key = COLLECTED.poll()) {
-            VIEWS.remove(key);
+        BufferKey dead;
+        while ((dead = (BufferKey) COLLECTED.poll()) != null) {
+            BufferKey[] table = viewTable;
+            int mask = viewMask;
+            int idx = dead.hash & mask;
+            while (true) {
+                BufferKey k = table[idx];
+                if (k == null) break;
+                if (k == dead) {
+                    table[idx] = TOMBSTONE;
+                    viewSize--;
+                    VIEWS_COUNT = viewSize;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
         }
+    }
+
+    private static void rehashViews() {
+        BufferKey[] old = viewTable;
+        int live = 0;
+        for (int i = 0; i < old.length; i++) {
+            BufferKey k = old[i];
+            if (k != null && k != TOMBSTONE && k.get() != null) {
+                live++;
+            }
+        }
+        int newCap = Math.max(64, Integer.highestOneBit(Math.max(32, live * 2) - 1) << 2);
+        BufferKey[] next = new BufferKey[newCap];
+        int nextMask = newCap - 1;
+        int nextSize = 0;
+        for (int i = 0; i < old.length; i++) {
+            BufferKey k = old[i];
+            if (k != null && k != TOMBSTONE && k.get() != null) {
+                int idx = k.hash & nextMask;
+                while (next[idx] != null) {
+                    idx = (idx + 1) & nextMask;
+                }
+                next[idx] = k;
+                nextSize++;
+            }
+        }
+        viewTable = next;
+        viewMask = nextMask;
+        viewSize = nextSize;
+        viewOccupied = nextSize;
+        VIEWS_COUNT = nextSize;
     }
 
     private static long baseAddress(Buffer view) {
@@ -99,19 +167,35 @@ public final class MemoryUtil {
         return baseAddressFromViews(view);
     }
 
-    private static synchronized long baseAddressFromViewsOrZero(Buffer view) {
+    private static long baseAddressFromViewsOrZero(Buffer view) {
+        if (VIEWS_COUNT == 0) {
+            return 0L;
+        }
+        return baseAddressFromViewsOrZeroLocked(view);
+    }
+
+    private static synchronized long baseAddressFromViewsOrZeroLocked(Buffer view) {
         expungeViews();
-        LOOKUP_KEY.target = view;
-        LOOKUP_KEY.hash = System.identityHashCode(view);
-        try {
-            Long addr = VIEWS.get(LOOKUP_KEY);
-            return addr != null ? addr : 0L;
-        } finally {
-            LOOKUP_KEY.target = null;
+        if (viewSize == 0) {
+            return 0L;
+        }
+        int h = mixIdentityHash(System.identityHashCode(view));
+        BufferKey[] table = viewTable;
+        int mask = viewMask;
+        int idx = h & mask;
+        while (true) {
+            BufferKey k = table[idx];
+            if (k == null) {
+                return 0L;
+            }
+            if (k != TOMBSTONE && k.hash == h && k.get() == view) {
+                return k.addr;
+            }
+            idx = (idx + 1) & mask;
         }
     }
 
-    private static synchronized long baseAddressFromViews(Buffer view) {
+    private static long baseAddressFromViews(Buffer view) {
         long addr = baseAddressFromViewsOrZero(view);
         if (addr == 0L) {
             throw new IllegalArgumentException("Buffer is not backed by the native arena");
@@ -124,11 +208,18 @@ public final class MemoryUtil {
         long base;
         if (view.hasArray()) {
             base = MemoryArena.addressOf(view.array(), view.arrayOffset());
-            if (base == 0L) {
-                base = baseAddressFromViewsOrZero(view);
+            if (base != 0L) {
+                return base + view.position();
             }
+            if (VIEWS_COUNT == 0) {
+                return 0L;
+            }
+            base = baseAddressFromViewsOrZeroLocked(view);
         } else {
-            base = baseAddressFromViewsOrZero(view);
+            if (VIEWS_COUNT == 0) {
+                return 0L;
+            }
+            base = baseAddressFromViewsOrZeroLocked(view);
         }
         return base == 0L ? 0L : base + view.position();
     }
@@ -155,8 +246,7 @@ public final class MemoryUtil {
     public static void nmemFree(long addr) { MemoryArena.free(addr); }
 
     public static ByteBuffer memByteBuffer(long addr, int capacity) {
-        return ByteBuffer.wrap(MemoryArena.slab(addr), MemoryArena.offset(addr), capacity)
-            .slice().order(ByteOrder.nativeOrder());
+        return MemoryArena.slabBuffer(addr).slice(MemoryArena.offset(addr), capacity).order(NATIVE_ORDER);
     }
     public static ByteBuffer memByteBuffer(IntBuffer buffer) {
         return memByteBuffer(memAddress(buffer), Math.multiplyExact(buffer.remaining(), Integer.BYTES));
@@ -271,6 +361,17 @@ public final class MemoryUtil {
             MemoryArena.slab(dst), MemoryArena.offset(dst), Math.toIntExact(size));
     }
     public static void memCopy(ByteBuffer src, ByteBuffer dst) {
+        if (src.hasArray() && dst.hasArray()) {
+            int len = src.remaining();
+            if (len > dst.remaining()) {
+                throw new BufferOverflowException();
+            }
+            if (len > 0) {
+                System.arraycopy(src.array(), src.arrayOffset() + src.position(),
+                    dst.array(), dst.arrayOffset() + dst.position(), len);
+            }
+            return;
+        }
         dst.duplicate().put(src.duplicate());
     }
     public static void memSet(long addr, int value, long bytes) {
@@ -407,19 +508,51 @@ public final class MemoryUtil {
         return addr == 0 ? null : new String(MemoryArena.slab(addr), MemoryArena.offset(addr), size, charset);
     }
     private static String decode(ByteBuffer buffer, Charset charset) {
-        return buffer == null ? null : charset.decode(buffer.duplicate()).toString();
+        if (buffer == null) return null;
+        if (buffer.hasArray()) {
+            return new String(buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining(), charset);
+        }
+        return charset.decode(buffer.duplicate()).toString();
     }
     private static String decode(ByteBuffer buffer, int length, Charset charset) {
         if (buffer == null) return null;
+        if (buffer.hasArray() && length >= 0 && length <= buffer.remaining()) {
+            return new String(buffer.array(), buffer.arrayOffset() + buffer.position(), length, charset);
+        }
         ByteBuffer slice = buffer.duplicate();
         slice.limit(Math.addExact(slice.position(), length));
         return charset.decode(slice).toString();
     }
     private static ByteBuffer encode(CharSequence text, boolean terminated, Charset charset) {
+        int len = text.length();
+        int extra = terminated ? 1 : 0;
+        if (charset == StandardCharsets.US_ASCII || charset == StandardCharsets.UTF_8) {
+            boolean ascii = true;
+            for (int i = 0; i < len; i++) {
+                if (text.charAt(i) >= 128) {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii) {
+                int total = len + extra;
+                long addr = MemoryArena.alloc(total);
+                byte[] slab = MemoryArena.slab(addr);
+                int off = MemoryArena.offset(addr);
+                for (int i = 0; i < len; i++) {
+                    slab[off + i] = (byte) text.charAt(i);
+                }
+                if (terminated) slab[off + len] = 0;
+                return memByteBuffer(addr, total);
+            }
+        }
         byte[] bytes = text.toString().getBytes(charset);
-        ByteBuffer result = memAlloc(bytes.length + (terminated ? 1 : 0));
-        result.put(bytes);
-        if (terminated) result.put((byte) 0);
-        return result.flip();
+        int total = bytes.length + extra;
+        long addr = MemoryArena.alloc(total);
+        byte[] slab = MemoryArena.slab(addr);
+        int off = MemoryArena.offset(addr);
+        System.arraycopy(bytes, 0, slab, off, bytes.length);
+        if (terminated) slab[off + bytes.length] = 0;
+        return memByteBuffer(addr, total);
     }
 }
