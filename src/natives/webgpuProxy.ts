@@ -836,6 +836,10 @@ export async function initWebGpuRenderWorker(
         // Yield cleanly to macrotask queue without triggering 4ms setTimeout timer clamping.
         await fastYieldMacrotask();
       }
+      if (worldLoading) {
+        // Give worldgen/chunk workers ~90ms per loading-screen frame (~8 FPS progress UI, ~90% CPU to chunkgen).
+        await new Promise<void>((resolve) => setTimeout(resolve, 90));
+      }
 
       maybeFinishWorldLoading(lastFrameTris);
       setWantRender?.(true);
