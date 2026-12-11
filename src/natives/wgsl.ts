@@ -40,7 +40,7 @@ export interface WgslTranslateOptions {
   uniformBindingMap?: Map<string, number>;
 }
 
-const WGSL_TRANSLATION_VERSION = 'wgsl-v5';
+const WGSL_TRANSLATION_VERSION = 'wgsl-v6';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
 
 const REL_OP_MAP: Record<string, string> = {
@@ -252,6 +252,11 @@ interface HelperFlags {
   needsModVec2: boolean;
   needsModVec3: boolean;
   needsModVec4: boolean;
+  needsSmoothstepF32: boolean;
+  needsSmoothstepVec2: boolean;
+  needsSmoothstepVec3: boolean;
+  needsSmoothstepVec4: boolean;
+  needsMatEq: Set<string>;
   needsMat2Diag: boolean;
   needsMat3Diag: boolean;
   needsMat4Diag: boolean;
@@ -372,6 +377,11 @@ function translateBody(
     needsModVec2: false,
     needsModVec3: false,
     needsModVec4: false,
+    needsSmoothstepF32: false,
+    needsSmoothstepVec2: false,
+    needsSmoothstepVec3: false,
+    needsSmoothstepVec4: false,
+    needsMatEq: new Set<string>(),
     needsMat2Diag: false,
     needsMat3Diag: false,
     needsMat4Diag: false,
@@ -934,6 +944,25 @@ function translateBody(
       helpers.needsModF32 = true;
       return withPre({ code: `_mw_mod_f32(${ac}, ${bc})`, type: 'float' });
     }
+    if (fnName === 'smoothstep' && args.length === 3) {
+      const vecArg = args.find((a) => /vec[234]/.test(a.type ?? ''));
+      const t = vecArg
+        ? (FLOATING_TYPE_RE.test(vecArg.type!) ? vecArg.type! : floatTypeOf(vecArg.type!))
+        : 'float';
+      const convArgs = args.map((a) => {
+        const want = a.type && INTEGER_TYPE_RE.test(a.type) ? floatTypeOf(a.type) : (a.type ?? 'float');
+        const c = coerceExprText(a.code, a.type, want);
+        if (/vec[234]/.test(t) && laneCount(c.type) === 1) {
+          return `${glslScalarTypeToWgsl(t)}(${c.code})`;
+        }
+        return c.code;
+      });
+      if (t === 'vec2') { helpers.needsSmoothstepVec2 = true; return withPre({ code: `_mw_smoothstep_v2f(${convArgs.join(', ')})`, type: 'vec2' }); }
+      if (t === 'vec3') { helpers.needsSmoothstepVec3 = true; return withPre({ code: `_mw_smoothstep_v3f(${convArgs.join(', ')})`, type: 'vec3' }); }
+      if (t === 'vec4') { helpers.needsSmoothstepVec4 = true; return withPre({ code: `_mw_smoothstep_v4f(${convArgs.join(', ')})`, type: 'vec4' }); }
+      helpers.needsSmoothstepF32 = true;
+      return withPre({ code: `_mw_smoothstep_f32(${convArgs.join(', ')})`, type: 'float' });
+    }
     if (fnName === 'inversesqrt') {
       const a = coerceExprText(args[0].code, args[0].type, floatTypeOf(args[0].type ?? 'float'));
       return withPre({ code: `inverseSqrt(${a.code})`, type: a.type, isConstExpr: allArgsConst });
@@ -1447,6 +1476,22 @@ function translateBody(
       } else if (op === '*' && left.type?.startsWith('vec') && right.type?.startsWith('mat')) {
         resType = 'vec' + right.type[3];
       } else if (op === '==' || op === '!=' || op === '<' || op === '<=' || op === '>' || op === '>=') {
+        if ((op === '==' || op === '!=') && (left.type?.startsWith('mat') || right.type?.startsWith('mat'))) {
+          const matT = left.type?.startsWith('mat') ? left.type : right.type!;
+          const m = /^mat([234])(?:x([234]))?$/.exec(matT);
+          const cols = m ? m[1] : '4';
+          const rows = m ? (m[2] ?? m[1]) : '4';
+          const key = `${cols}x${rows}`;
+          helpers.needsMatEq.add(key);
+          const eqCall = `_mw_mat_eq_${key}(${lCode}, ${rCode})`;
+          left = {
+            code: op === '==' ? eqCall : `!(${eqCall})`,
+            type: 'bool',
+            isConstExpr: false,
+            preStmts: combinedPre,
+          };
+          continue;
+        }
         if (FLOATING_TYPE_RE.test(left.type ?? '') && INTEGER_TYPE_RE.test(right.type ?? '')) {
           rCode = coerceExprText(rCode, right.type, floatTypeOf(right.type!)).code;
         } else if (FLOATING_TYPE_RE.test(right.type ?? '') && INTEGER_TYPE_RE.test(left.type ?? '')) {
@@ -2314,6 +2359,49 @@ function translateBody(
   if (helpers.needsModVec2) helperDefs.push('fn _mw_mod_v2f(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> { return x - y * floor(x / y); }');
   if (helpers.needsModVec3) helperDefs.push('fn _mw_mod_v3f(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> { return x - y * floor(x / y); }');
   if (helpers.needsModVec4) helperDefs.push('fn _mw_mod_v4f(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> { return x - y * floor(x / y); }');
+  if (helpers.needsSmoothstepF32) {
+    helperDefs.push(
+      'fn _mw_smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {\n' +
+      '  let d = e1 - e0;\n' +
+      '  let t = clamp((x - e0) / select(d, 1.0, d == 0.0), 0.0, 1.0);\n' +
+      '  return t * t * (3.0 - 2.0 * t);\n' +
+      '}',
+    );
+  }
+  if (helpers.needsSmoothstepVec2) {
+    helperDefs.push(
+      'fn _mw_smoothstep_v2f(e0: vec2<f32>, e1: vec2<f32>, x: vec2<f32>) -> vec2<f32> {\n' +
+      '  let d = e1 - e0;\n' +
+      '  let t = clamp((x - e0) / select(d, vec2<f32>(1.0), d == vec2<f32>(0.0)), vec2<f32>(0.0), vec2<f32>(1.0));\n' +
+      '  return t * t * (3.0 - 2.0 * t);\n' +
+      '}',
+    );
+  }
+  if (helpers.needsSmoothstepVec3) {
+    helperDefs.push(
+      'fn _mw_smoothstep_v3f(e0: vec3<f32>, e1: vec3<f32>, x: vec3<f32>) -> vec3<f32> {\n' +
+      '  let d = e1 - e0;\n' +
+      '  let t = clamp((x - e0) / select(d, vec3<f32>(1.0), d == vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(1.0));\n' +
+      '  return t * t * (3.0 - 2.0 * t);\n' +
+      '}',
+    );
+  }
+  if (helpers.needsSmoothstepVec4) {
+    helperDefs.push(
+      'fn _mw_smoothstep_v4f(e0: vec4<f32>, e1: vec4<f32>, x: vec4<f32>) -> vec4<f32> {\n' +
+      '  let d = e1 - e0;\n' +
+      '  let t = clamp((x - e0) / select(d, vec4<f32>(1.0), d == vec4<f32>(0.0)), vec4<f32>(0.0), vec4<f32>(1.0));\n' +
+      '  return t * t * (3.0 - 2.0 * t);\n' +
+      '}',
+    );
+  }
+  for (const key of helpers.needsMatEq) {
+    const cols = Number(key[0]);
+    const wgslMat = `mat${key}<f32>`;
+    const checks: string[] = [];
+    for (let c = 0; c < cols; c++) checks.push(`all(a[${c}] == b[${c}])`);
+    helperDefs.push(`fn _mw_mat_eq_${key}(a: ${wgslMat}, b: ${wgslMat}) -> bool { return ${checks.join(' && ')}; }`);
+  }
   if (helpers.needsMat2Diag) helperDefs.push('fn _mw_mat2_diag(s: f32) -> mat2x2<f32> { return mat2x2<f32>(vec2<f32>(s, 0.0), vec2<f32>(0.0, s)); }');
   if (helpers.needsMat3Diag) helperDefs.push('fn _mw_mat3_diag(s: f32) -> mat3x3<f32> { return mat3x3<f32>(vec3<f32>(s, 0.0, 0.0), vec3<f32>(0.0, s, 0.0), vec3<f32>(0.0, 0.0, s)); }');
   if (helpers.needsMat4Diag) helperDefs.push('fn _mw_mat4_diag(s: f32) -> mat4x4<f32> { return mat4x4<f32>(vec4<f32>(s, 0.0, 0.0, 0.0), vec4<f32>(0.0, s, 0.0, 0.0), vec4<f32>(0.0, 0.0, s, 0.0), vec4<f32>(0.0, 0.0, 0.0, s)); }');
@@ -2487,7 +2575,10 @@ function translateBody(
     );
   }
 
+  const wgslHeader = stage === 1 ? ['diagnostic(off, derivative_uniformity);'] : [];
+
   const wgsl = [
+    ...wgslHeader,
     ...uboDecls,
     ...texDecls,
     ...privStageDecls,
