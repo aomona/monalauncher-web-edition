@@ -40,7 +40,7 @@ export interface WgslTranslateOptions {
   uniformBindingMap?: Map<string, number>;
 }
 
-const WGSL_TRANSLATION_VERSION = 'wgsl-v7';
+const WGSL_TRANSLATION_VERSION = 'wgsl-v8';
 const wgslMemCache = new Map<string, WgslTranslationResult>();
 
 const REL_OP_MAP: Record<string, string> = {
@@ -666,6 +666,8 @@ function translateBody(
     rawIdent?: string;
     isAssign?: boolean;
     assignLhs?: string;
+    swizzleBase?: string;
+    swizzleComps?: string;
     postIncOp?: '++' | '--';
     binOp?: string;
     isConstExpr?: boolean;
@@ -1388,9 +1390,27 @@ function translateBody(
           } else if (base.type && /^[biu]?vec[234]$/.test(base.type) && /^[stpq]{1,4}$/.test(mem)) {
             wgslMem = mem.replace(/[stpq]/g, (c) => (c === 's' ? 'x' : c === 't' ? 'y' : c === 'p' ? 'z' : 'w'));
           }
+          let swizzleBase: string | undefined;
+          let swizzleComps: string | undefined;
+          if (!structMap && (!base.type || /^[biu]?vec[234]$/.test(base.type)) && /^[xyzwrgba]{2,4}$/.test(wgslMem)) {
+            if (base.swizzleBase && base.swizzleComps) {
+              swizzleBase = base.swizzleBase;
+              swizzleComps = [...wgslMem]
+                .map((c) => {
+                  const ci = c === 'x' || c === 'r' ? 0 : c === 'y' || c === 'g' ? 1 : c === 'z' || c === 'b' ? 2 : 3;
+                  return base.swizzleComps![ci] ?? c;
+                })
+                .join('');
+            } else {
+              swizzleBase = base.code;
+              swizzleComps = wgslMem;
+            }
+          }
           expr = {
             code: `${base.code}.${wgslMem}`,
             type: memType,
+            swizzleBase,
+            swizzleComps,
             isConstExpr: base.isConstExpr,
             arrayDims: memArrDims,
             preStmts: base.preStmts,
@@ -1484,6 +1504,35 @@ function translateBody(
           }
         } else {
           rCode = coerceExprText(right.code, right.type, left.type).code;
+        }
+        if (left.swizzleBase && left.swizzleComps && left.swizzleComps.length > 1) {
+          // WGSL strictly forbids swizzle assignments (enforced by Firefox Naga);
+          // evaluate RHS once into a temporary and assign each component individually.
+          const comps = left.swizzleComps;
+          const pre = mergePre(left, right) ?? [];
+          const tmp = `_mw_swz_${tempCounter++}`;
+          const rIsScalar = op !== '=' && op !== '<<=' && op !== '>>=' && Boolean(right.type && laneCount(right.type) === 1);
+          const scalarTarget = rIsScalar ? glslComponentType(left.type) : undefined;
+          const scalarRCode = scalarTarget
+            ? coerceExprText(right.code, right.type, scalarTarget).code
+            : rCode;
+          pre.push(`let ${tmp} = ${rIsScalar ? scalarRCode : rCode};`);
+          const lanes = 'xyzw';
+          for (let ci = 0; ci < comps.length - 1; ci++) {
+            const rhsLane = rIsScalar ? tmp : `${tmp}.${lanes[ci]}`;
+            pre.push(`${left.swizzleBase}.${comps[ci]} ${op} ${rhsLane};`);
+          }
+          const lastIdx = comps.length - 1;
+          const lastRhs = rIsScalar ? tmp : `${tmp}.${lanes[lastIdx]}`;
+          left = {
+            code: `${left.swizzleBase}.${comps[lastIdx]} ${op} ${lastRhs}`,
+            type: left.type,
+            isAssign: true,
+            assignLhs: left.code,
+            preStmts: pre,
+            isConstExpr: false,
+          };
+          continue;
         }
         left = {
           code: `${left.code} ${op} ${rCode}`,
