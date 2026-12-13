@@ -5,6 +5,7 @@ import {
   type NativeRegistry,
   type WebGpuSession,
 } from './contracts';
+import { TexelUploads } from './texelUploads';
 import { hash64, unpackShaderIr } from './shader';
 import { translateIrToWgsl, type WgslTranslationResult } from './wgsl';
 
@@ -1497,12 +1498,12 @@ interface BufferRec {
   usage: number;
   shadow: Uint8Array | null;
   lazyGpuSync: boolean;
-  gpuDirty: boolean;
-  revision: number;
+  gpuDirtyStart: number;
+  gpuDirtyEnd: number;
   tboTex: GPUTexture | null;
   tboView: GPUTextureView | null;
   tboFormatOrd: number;
-  tboRevision: number;
+  tboUploads: TexelUploads | null;
 }
 
 interface TextureRec {
@@ -1978,7 +1979,6 @@ export function createWebGpuCore(
   let currentPushConstOffset = 0;
   const pushConstStaging = new Uint8Array(PUSH_CONST_RING_SIZE);
   const pushConstStagingU32 = new Uint32Array(pushConstStaging.buffer);
-  let tboScratch = new Uint8Array(64 * 1024);
 
   let pendingDestroyBuffers: GPUBuffer[] = [];
   let pendingDestroyTextures: GPUTexture[] = [];
@@ -2123,9 +2123,11 @@ export function createWebGpuCore(
   };
 
   const syncLazyGpuBuffer = (rec: BufferRec): void => {
-    if (!rec.gpuDirty || !rec.shadow) return;
-    dev().queue.writeBuffer(rec.gpuBuffer, 0, rec.shadow, 0, Math.min(rec.size, rec.shadow.byteLength) & ~3);
-    rec.gpuDirty = false;
+    if (!rec.gpuDirtyEnd || !rec.shadow) return;
+    const start = rec.gpuDirtyStart;
+    dev().queue.writeBuffer(rec.gpuBuffer, start, rec.shadow, start, rec.gpuDirtyEnd - start);
+    rec.gpuDirtyStart = rec.size;
+    rec.gpuDirtyEnd = 0;
   };
 
   // RenderPass cached state (flat typed arrays eliminate per-bind object allocations)
@@ -2604,13 +2606,15 @@ struct _ClearParams {
     }
     if (rec.shadow && dstOffset + src.byteLength <= rec.shadow.byteLength) {
       rec.shadow.set(src, dstOffset);
+      rec.tboUploads?.mark(dstOffset, src.byteLength);
     }
-    rec.revision++;
 
     // Pure staging buffers backed by a CPU shadow are consumed directly via queue.writeTexture
     // in copyBufferToTexture; defer GPU buffer upload until a GPU-side copy actually needs it.
     if (rec.lazyGpuSync && rec.shadow) {
-      rec.gpuDirty = true;
+      // Round outwards so partial words retain the other bytes from the shadow.
+      rec.gpuDirtyStart = Math.min(rec.gpuDirtyStart, dstOffset & ~3);
+      rec.gpuDirtyEnd = Math.min(rec.size, Math.max(rec.gpuDirtyEnd, (dstOffset + src.byteLength + 3) & ~3));
       return;
     }
 
@@ -2659,31 +2663,15 @@ struct _ClearParams {
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
       rec.tboView = rec.tboTex.createView();
-      rec.tboFormatOrd = formatOrd;
-      rec.tboRevision = -1;
-    }
-    if (rec.tboRevision !== rec.revision && rec.shadow) {
-      const needed = width * height * spec.bytesPerBlock;
-      let uploadBytes: Uint8Array = rec.shadow;
-      let uploadLen = needed;
-      if (uploadBytes.byteLength < needed) {
-        if (tboScratch.byteLength < needed) {
-          tboScratch = new Uint8Array(Math.max(needed, tboScratch.byteLength * 2));
-        }
-        tboScratch.fill(0, uploadBytes.byteLength, needed);
-        tboScratch.set(uploadBytes);
-        uploadBytes = tboScratch;
-      } else {
-        uploadLen = uploadBytes.byteLength;
+      // New textures and their shadows start at zero. A format change, or a
+      // buffer without prior edit tracking, requires rebuilding all rows.
+      if (rec.shadow && (!rec.tboUploads || rec.tboFormatOrd !== -1)) {
+        rec.tboUploads ??= new TexelUploads(rec.size);
+        rec.tboUploads.mark(0, rec.size);
       }
-      dev().queue.writeTexture(
-        { texture: rec.tboTex },
-        uploadBytes.subarray(0, Math.min(uploadLen, needed)),
-        { bytesPerRow: width * spec.bytesPerBlock, rowsPerImage: height },
-        [width, height, 1],
-      );
-      rec.tboRevision = rec.revision;
+      rec.tboFormatOrd = formatOrd;
     }
+    if (rec.shadow) rec.tboUploads?.flush(dev().queue, rec.tboTex, rec.shadow, width * spec.bytesPerBlock);
     return rec.tboView!;
   }
 
@@ -3113,7 +3101,8 @@ struct _ClearParams {
         idVal = bufRec ? bufRec.id : 0;
         const fmtOrd = u.formatOrd >= 0 ? u.formatOrd : 25;
         if (bufRec) ensureTboView(bufRec, fmtOrd);
-        extraVal = bufRec ? bufRec.tboRevision : 0;
+        // Content updates keep the same view. View replacement invalidates bufBgRefs.
+        extraVal = fmtOrd;
       } else {
         idVal = slot < MAX_UNIFORM_SLOTS ? boundTexViewId[slot] : 0;
         extraVal = u.type === UNI_INPUT_ATTACHMENT ? 0 : (slot < MAX_UNIFORM_SLOTS ? boundTexSampId[slot] : 0);
@@ -3750,12 +3739,12 @@ struct _ClearParams {
       usage,
       shadow: keepShadow ? new Uint8Array(alignedSize) : null,
       lazyGpuSync: isPureCopyStaging,
-      gpuDirty: false,
-      revision: 0,
+      gpuDirtyStart: alignedSize,
+      gpuDirtyEnd: 0,
       tboTex: null,
       tboView: null,
       tboFormatOrd: -1,
-      tboRevision: -1,
+      tboUploads: usage & USAGE_UNIFORM_TEXEL_BUFFER ? new TexelUploads(alignedSize) : null,
     });
     return id;
   }
@@ -3827,8 +3816,8 @@ struct _ClearParams {
       const doff = asLongNumber(dstOff);
       if (d.shadow && s.shadow && doff >= 0 && so >= 0 && doff + len <= d.shadow.byteLength && so + len <= s.shadow.byteLength) {
         d.shadow.set(s.shadow.subarray(so, so + len), doff);
+        d.tboUploads?.mark(doff, len);
       }
-      d.revision++;
       const aSo = so & ~3;
       const aDo = doff & ~3;
       const maxCopy = Math.min(s.size - aSo, d.size - aDo);
@@ -4208,6 +4197,7 @@ struct _ClearParams {
                 const dPos = off + row * tightRow;
                 if (dPos + tightRow <= dstBuf.shadow.byteLength) {
                   dstBuf.shadow.set(slice, dPos);
+                  dstBuf.tboUploads?.mark(dPos, tightRow);
                 }
               }
               if (tightBytes) {
