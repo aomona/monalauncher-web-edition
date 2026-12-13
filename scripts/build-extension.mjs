@@ -331,6 +331,9 @@ function main() {
             required: ['none'],
           },
         },
+        gecko_android: {
+          strict_min_version: '142.0',
+        },
       },
     };
     return `${JSON.stringify(ffManifest, null, 2)}\n`;

@@ -13,9 +13,9 @@
   4. **パッケージ化されていない拡張機能を読み込む** をクリックし、展開したフォルダ（`manifest.json` が入っているフォルダ）を選択します。
   5. MonaLauncher Web Edition のタブに戻り、**「導入済み・再確認」** またはページを再読み込みします。
 
-### Firefox
-- **ストアから導入（推奨）**: [Firefox Add-ons](https://addons.mozilla.org/ja/firefox/addon/monalauncher-web-helper/) から追加してください。
-- **手動 ZIP 導入**:
+### Firefox（PC / Android）
+- **ストアから導入（推奨）**: [Firefox Add-ons](https://addons.mozilla.org/ja/firefox/addon/monalauncher-web-helper/) から追加してください。Android 版 Firefox（142 以降）にも対応しています。
+- **手動 ZIP 導入（PC 版）**:
   1. `monalauncher-web-helper-firefox.zip` をダウンロードします。
   2. `about:debugging#/runtime/this-firefox` を開きます。
   3. **「一時的なアドオンを読み込む」** をクリックし、ダウンロードした ZIP（または展開後の `manifest.json`）を選択します。

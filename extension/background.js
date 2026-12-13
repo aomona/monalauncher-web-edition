@@ -1,6 +1,6 @@
 const extApi = typeof browser !== 'undefined' ? browser : chrome;
 
-const EXT_VERSION = '1.0.0';
+const EXT_VERSION = '1.0.1';
 const SESSION_RULE_ID = 9001;
 
 const ALLOWED_FETCH_ORIGINS = new Set([

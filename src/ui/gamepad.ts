@@ -47,6 +47,7 @@ export function attachGamepadController(
   canvas: HTMLCanvasElement,
   emitInput: (event: WorkerInputEvent) => void,
   onConnectionChange?: (connected: boolean, name?: string) => void,
+  isRelativeMode?: () => boolean,
 ): GamepadControllerHandle {
   if (typeof window === 'undefined' || typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
     return { dispose() {} };
@@ -108,6 +109,10 @@ export function attachGamepadController(
     });
   };
 
+  const isLookMode = (): boolean =>
+    (typeof document !== 'undefined' && document.pointerLockElement === canvas) ||
+    Boolean(isRelativeMode?.());
+
   const setVirtualMouseButton = (button: number, down: boolean): void => {
     const isLeft = button === 0;
     const prev = isLeft ? heldLeftMouse : heldRightMouse;
@@ -122,6 +127,7 @@ export function attachGamepadController(
       clientX: virtualCursorX,
       clientY: virtualCursorY,
       isTargetCanvas: true,
+      relative: isLookMode(),
       ...readRect(),
     });
   };
@@ -187,7 +193,7 @@ export function attachGamepadController(
     const rx = applyCurve(pad.axes[2] ?? 0, STICK_LOOK_DEADZONE);
     const ry = applyCurve(pad.axes[3] ?? 0, STICK_LOOK_DEADZONE);
     if (rx !== 0 || ry !== 0) {
-      const locked = typeof document !== 'undefined' && document.pointerLockElement === canvas;
+      const locked = isLookMode();
       const rect = readRect();
       if (locked) {
         emitInput({
@@ -196,6 +202,7 @@ export function attachGamepadController(
           clientY: rect.rectTop + rect.rectHeight * 0.5,
           movementX: rx * LOOK_SPEED_LOCKED * dt,
           movementY: ry * LOOK_SPEED_LOCKED * dt,
+          relative: true,
           ...rect,
         });
       } else {

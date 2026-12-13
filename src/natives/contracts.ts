@@ -64,6 +64,7 @@ export type WorkerInputEvent =
       isComposing: boolean;
     }
   | { kind: 'composition'; text: string }
+  | { kind: 'textinput'; text: string }
   | { kind: 'paste'; text: string }
   | {
       kind: 'mousemove';
@@ -71,6 +72,7 @@ export type WorkerInputEvent =
       clientY: number;
       movementX: number;
       movementY: number;
+      relative?: boolean;
       rectLeft?: number;
       rectTop?: number;
       rectWidth?: number;
@@ -83,6 +85,7 @@ export type WorkerInputEvent =
       clientX: number;
       clientY: number;
       isTargetCanvas: boolean;
+      relative?: boolean;
       rectLeft?: number;
       rectTop?: number;
       rectWidth?: number;
@@ -195,6 +198,9 @@ export interface MineWebCanvasHost {
   onLog?: (level: 'info' | 'warn' | 'error', msg: string) => void;
   onWindowTitle?: (title: string) => void;
   onPointerLockChange?: (locked: boolean) => void;
+  onRelativeMouseModeChange?: (enabled: boolean) => void;
+  onTextInputChange?: (active: boolean) => void;
+  onInputEmitterReady?: (emit: ((event: WorkerInputEvent) => void) | null) => void;
   onFrameSwapped?: () => void;
   onDiagnostics?: (diag: Partial<WorkerDiagnostics>) => void;
   mountVfsFile?: (fullPath: string, data: Uint8Array) => void;

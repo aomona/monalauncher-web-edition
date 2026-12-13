@@ -72,6 +72,7 @@ export interface WorkerLaunchConfig {
   pageUrlSearch: string;
   pageOrigin: string;
   devicePixelRatio: number;
+  isMobile?: boolean;
   locale?: Locale;
 }
 
@@ -111,6 +112,8 @@ export type WorkerToMainMessage =
   | { type: 'log'; entry: LogEntry }
   | { type: 'windowTitle'; title: string }
   | { type: 'pointerLockChange'; locked: boolean }
+  | { type: 'relativeMouseMode'; enabled: boolean }
+  | { type: 'textInputChange'; active: boolean }
   | { type: 'frameSwapped' }
   | { type: 'diagnostics'; diag: Partial<WorkerDiagnostics> }
   | { type: 'requestPointerLock' }

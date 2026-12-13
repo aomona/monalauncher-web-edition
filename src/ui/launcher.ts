@@ -386,7 +386,7 @@ export function createLauncherView(
     const langToggleLabel = isEnglish() ? '日本語' : 'English';
 
     const renderPrimaryExtCtaHtml = (idAttr: string): string => {
-      if (browserInfo.family === 'firefox') {
+      if (browserInfo.family === 'firefox' || browserInfo.isAndroid) {
         if (hasFirefoxAmo) {
           return `<a
             ${idAttr}
@@ -820,9 +820,10 @@ export function createLauncherView(
                 </div>
                 <div class="ml-setting-control">
                   <select id="ml-scale-select" class="ml-select">
-                    <option value="auto">${L('Auto (最大 2x)', 'Auto (Up to 2x)')}</option>
+                    <option value="auto">${L('Auto (PC最大2x / モバイル1x)', 'Auto (2x Desktop / 1x Mobile)')}</option>
                     <option value="1.5">${L('1.5x (バランス)', '1.5x (Balanced)')}</option>
                     <option value="1">${L('1.0x (高FPS)', '1.0x (High FPS)')}</option>
+                    <option value="0.75">${L('0.75x (軽量 / モバイル向け)', '0.75x (Performance / Mobile)')}</option>
                   </select>
                 </div>
               </div>

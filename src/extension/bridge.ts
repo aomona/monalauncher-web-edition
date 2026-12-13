@@ -42,18 +42,22 @@ export interface BrowserInfo {
   family: BrowserFamily;
   label: string;
   isMobile: boolean;
+  isAndroid: boolean;
+  isIOS: boolean;
   isChromium: boolean;
   isSupported: boolean;
   extensionsUrl: string;
 }
 
-/** Detect current browser family and desktop support for MonaLauncher Web Helper. */
+/** Detect current browser family and platform support for MonaLauncher Web Helper. */
 export function detectBrowserInfo(): BrowserInfo {
   if (typeof navigator === 'undefined') {
     return {
       family: 'other',
       label: L('その他のブラウザ', 'Other browser'),
       isMobile: false,
+      isAndroid: false,
+      isIOS: false,
       isChromium: false,
       isSupported: false,
       extensionsUrl: 'chrome://extensions',
@@ -61,15 +65,19 @@ export function detectBrowserInfo(): BrowserInfo {
   }
 
   const ua = navigator.userAgent || '';
-  const isMobile =
-    /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
+  const isAndroid = /Android/i.test(ua);
+  const isIOS =
+    /iPhone|iPad|iPod/i.test(ua) ||
     (navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua));
+  const isMobile = isAndroid || isIOS || /Mobile/i.test(ua);
 
-  if (/Edg\//i.test(ua)) {
+  if (/EdgA?\//i.test(ua)) {
     return {
       family: 'edge',
-      label: 'Microsoft Edge',
+      label: isMobile ? 'Microsoft Edge (Mobile)' : 'Microsoft Edge',
       isMobile,
+      isAndroid,
+      isIOS,
       isChromium: true,
       isSupported: !isMobile,
       extensionsUrl: 'edge://extensions',
@@ -78,18 +86,22 @@ export function detectBrowserInfo(): BrowserInfo {
   if (/Firefox\//i.test(ua)) {
     return {
       family: 'firefox',
-      label: 'Firefox',
+      label: isAndroid ? 'Firefox for Android' : 'Firefox',
       isMobile,
+      isAndroid,
+      isIOS,
       isChromium: false,
-      isSupported: !isMobile,
-      extensionsUrl: 'about:debugging#/runtime/this-firefox',
+      isSupported: !isMobile || isAndroid,
+      extensionsUrl: isAndroid ? '' : 'about:debugging#/runtime/this-firefox',
     };
   }
   if (/(?:Chrome|Chromium|CriOS)\//i.test(ua)) {
     return {
       family: 'chrome',
-      label: 'Google Chrome',
+      label: isMobile ? 'Google Chrome (Mobile)' : 'Google Chrome',
       isMobile,
+      isAndroid,
+      isIOS,
       isChromium: true,
       isSupported: !isMobile,
       extensionsUrl: 'chrome://extensions',
@@ -98,8 +110,10 @@ export function detectBrowserInfo(): BrowserInfo {
   if (/Safari\//i.test(ua)) {
     return {
       family: 'safari',
-      label: 'Safari',
+      label: isIOS ? 'Safari (iOS)' : 'Safari',
       isMobile,
+      isAndroid,
+      isIOS,
       isChromium: false,
       isSupported: false,
       extensionsUrl: '',
@@ -109,6 +123,8 @@ export function detectBrowserInfo(): BrowserInfo {
     family: 'other',
     label: L('その他のブラウザ', 'Other browser'),
     isMobile,
+    isAndroid,
+    isIOS,
     isChromium: false,
     isSupported: false,
     extensionsUrl: 'chrome://extensions',

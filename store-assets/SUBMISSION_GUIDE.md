@@ -9,7 +9,7 @@
 | ファイル名 | 用途 | 仕様 |
 |---|---|---|
 | `monalauncher-web-helper-chrome-store.zip` | **Chrome Web Store / Edge Add-ons 提出用 ZIP** | MV3・`localhost` 除外済・`_locales` (en/ja) 込 |
-| `monalauncher-web-helper-firefox-amo.zip` | **Firefox Add-ons (AMO) 提出用 ZIP** | MV3 + `background.scripts` + `gecko.id`・`localhost` 除外済 |
+| `monalauncher-web-helper-firefox-amo.zip` | **Firefox Add-ons (AMO) 提出用 ZIP** | MV3 + `background.scripts` + `gecko.id` + `gecko_android`（Android 対応）・`localhost` 除外済 |
 | `store-icon-128.png` | ストア用アイコン | 128×128 PNG（96×96 本体＋周囲 16px 透過余白） |
 | `promo-tile-440x280.png` | 小プロモーションタイル（推奨） | 440×280 PNG（不透明） |
 | `screenshot-1-entry-1280x800.png` | スクリーンショット 1（ランチャー導入・認証画面） | 1280×800 PNG |

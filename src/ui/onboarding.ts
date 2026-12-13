@@ -94,14 +94,28 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function getEnvironmentWarnings(browserInfo: BrowserInfo): string[] {
+function getEnvironmentWarnings(browserInfo: BrowserInfo, extInstalled: boolean): string[] {
   const warnings: string[] = [];
-  if (!browserInfo.isSupported) {
-    if (browserInfo.isMobile) {
+  if (!browserInfo.isSupported && !extInstalled) {
+    if (browserInfo.isAndroid) {
       warnings.push(
         L(
-          'モバイル環境は非対応です。PC 版 Chrome / Edge / Firefox で開いてください。',
-          'Mobile browsers are unsupported. Please use desktop Chrome, Edge, or Firefox.',
+          'Android では Firefox for Android で開くと、Firefox Add-ons から拡張機能を直接追加してプレイできます（Chrome for Android は拡張機能非対応）。',
+          'On Android, open this page in Firefox for Android to install the extension directly from Firefox Add-ons (Chrome for Android does not support extensions).',
+        ),
+      );
+    } else if (browserInfo.isIOS) {
+      warnings.push(
+        L(
+          'iOS / iPadOS ブラウザは公式拡張機能に非対応のため、現在サポート対象外です。Android 版 Firefox または PC 版 Chrome / Edge / Firefox でご利用ください。',
+          'iOS / iPadOS browsers do not support the required browser extension. Please use Firefox for Android or desktop Chrome, Edge, or Firefox.',
+        ),
+      );
+    } else if (browserInfo.isMobile) {
+      warnings.push(
+        L(
+          'モバイル環境では Android 版 Firefox の利用を推奨します（拡張機能対応）。',
+          'On mobile devices, Firefox for Android is recommended for extension support.',
         ),
       );
     } else if (browserInfo.family === 'safari') {
@@ -114,8 +128,8 @@ function getEnvironmentWarnings(browserInfo: BrowserInfo): string[] {
     } else {
       warnings.push(
         L(
-          'PC 版 Chrome / Edge / Firefox の利用を推奨します。',
-          'Desktop Chrome, Edge, or Firefox is recommended.',
+          'PC 版 Chrome / Edge / Firefox、または Android 版 Firefox の利用を推奨します。',
+          'Desktop Chrome, Edge, Firefox, or Firefox for Android is recommended.',
         ),
       );
     }
@@ -238,7 +252,7 @@ function buildChromeInstallBody(chromiumUrl: string, hasPublishedStore: boolean)
   `;
 }
 
-function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
+function buildFirefoxInstallBody(hasPublishedAmo: boolean, isAndroid: boolean): string {
   const amoUrl = escapeHtml(
     isEnglish() ? EXTENSION_FIREFOX_AMO_URL.replace('/ja/', '/en-US/') : EXTENSION_FIREFOX_AMO_URL,
   );
@@ -277,7 +291,13 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
           ${L('Firefox Add-ons で追加', 'Add from Firefox Add-ons')} &#8599;
         </a>
       </div>
-      <details class="ml-onboarding-details">
+      ${
+        isAndroid
+          ? `<p class="ml-muted" style="margin:0;">${L(
+              'Firefox for Android で上記リンクを開き「Firefox に追加」をタップ後、このタブへ戻ってください。',
+              'Open the link above in Firefox for Android, tap "Add to Firefox", then return to this tab.',
+            )}</p>`
+          : `<details class="ml-onboarding-details">
         <summary>${L('手動 ZIP で導入', 'Install manually (ZIP)')}</summary>
         <div class="ml-onboarding-details-body">
           <div style="margin-bottom:10px;">
@@ -291,7 +311,8 @@ function buildFirefoxInstallBody(hasPublishedAmo: boolean): string {
           </div>
           ${manualStepsHtml}
         </div>
-      </details>
+      </details>`
+      }
     `;
   }
 
@@ -317,12 +338,13 @@ export function createOnboardingWidget(
   options: OnboardingWidgetOptions,
 ): OnboardingWidgetController {
   const browserInfo = detectBrowserInfo();
-  const envWarnings = getEnvironmentWarnings(browserInfo);
   const chromiumUrl = browserInfo.family === 'edge' ? 'edge://extensions' : 'chrome://extensions';
 
   let currentStep: OnboardingStep = options.initialStep ?? 1;
-  let activeBrowserTab: BrowserGuideTab = browserInfo.family === 'firefox' ? 'firefox' : 'chromium';
+  let activeBrowserTab: BrowserGuideTab =
+    browserInfo.family === 'firefox' || browserInfo.isAndroid ? 'firefox' : 'chromium';
   let extStatus: ExtensionStatus = { ...options.initialExtStatus };
+  const envWarnings = getEnvironmentWarnings(browserInfo, extStatus.installed);
 
   const isInline = options.variant === 'inline';
 
@@ -362,11 +384,7 @@ export function createOnboardingWidget(
 
       <!-- Step 1: Extension Setup -->
       <section class="ml-onboarding-panel" data-step-panel="1">
-        ${
-          envWarnings.length > 0
-            ? `<div class="ml-notice ml-notice-warning">${envWarnings.map(escapeHtml).join('<br />')}</div>`
-            : ''
-        }
+        <div class="ml-notice ml-notice-warning${envWarnings.length === 0 ? ' is-hidden' : ''}" data-env-warnings>${envWarnings.map(escapeHtml).join('<br />')}</div>
 
         <div class="ml-ext-live-banner" data-ext-banner>
           <div class="ml-ext-live-text">
@@ -384,7 +402,7 @@ export function createOnboardingWidget(
               Chrome / Edge
             </button>
             <button type="button" class="ml-browser-tab" role="tab" data-browser-tab="firefox">
-              Firefox
+              Firefox${browserInfo.isAndroid ? ' (Android)' : ''}
             </button>
           </div>
 
@@ -393,7 +411,7 @@ export function createOnboardingWidget(
           </div>
 
           <div class="ml-browser-pane is-hidden" data-browser-pane="firefox">
-            ${buildFirefoxInstallBody(EXTENSION_FIREFOX_AMO_PUBLISHED)}
+            ${buildFirefoxInstallBody(EXTENSION_FIREFOX_AMO_PUBLISHED, browserInfo.isAndroid)}
           </div>
         </div>
 
@@ -438,8 +456,8 @@ export function createOnboardingWidget(
             </li>
             <li>
               ${L(
-                '<strong>操作・全画面:</strong> クリックで視点ロック。全画面中は <kbd>Ctrl+W</kbd> / <kbd>Esc</kbd> もゲームへ入力されます（<kbd>Esc</kbd> 長押しで解除）。',
-                '<strong>Controls &amp; Fullscreen:</strong> Click to lock pointer. In fullscreen, <kbd>Ctrl+W</kbd> and <kbd>Esc</kbd> go to the game (hold <kbd>Esc</kbd> to exit).',
+                '<strong>操作・全画面:</strong> PC ではクリックで視点ロック（全画面中は <kbd>Esc</kbd> 長押しで解除）。スマホ・タブレットでは仮想スティックと画面ドラッグのタッチ操作（横画面・全画面推奨）に対応しています。',
+                '<strong>Controls &amp; Fullscreen:</strong> On desktop, click to lock pointer (hold <kbd>Esc</kbd> to exit fullscreen). On phones &amp; tablets, touch controls activate automatically (landscape fullscreen recommended).',
               )}
             </li>
             <li>
@@ -468,6 +486,7 @@ export function createOnboardingWidget(
   const browserTabBtns = host.querySelectorAll<HTMLButtonElement>('[data-browser-tab]');
   const browserPanes = host.querySelectorAll<HTMLElement>('[data-browser-pane]');
 
+  const envWarningsEl = host.querySelector<HTMLElement>('[data-env-warnings]')!;
   const extBannerEl = host.querySelector<HTMLElement>('[data-ext-banner]')!;
   const extBannerBadge = host.querySelector<HTMLElement>('[data-ext-banner-badge]')!;
   const extBannerMsg = host.querySelector<HTMLElement>('[data-ext-banner-msg]')!;
@@ -510,11 +529,15 @@ export function createOnboardingWidget(
   };
 
   const syncExtensionUI = (): void => {
+    const nextWarnings = getEnvironmentWarnings(browserInfo, extStatus.installed);
+    envWarningsEl.innerHTML = nextWarnings.map(escapeHtml).join('<br />');
+    envWarningsEl.classList.toggle('is-hidden', nextWarnings.length === 0);
+
     extBannerEl.classList.toggle('is-ready', extStatus.installed);
     bannerRecheckBtn.classList.toggle('is-hidden', extStatus.installed);
 
     if (extStatus.installed) {
-      const ver = extStatus.version ?? '1.0.0';
+      const ver = extStatus.version ?? '1.0.1';
       extBannerBadge.textContent = L(`導入済み v${ver}`, `Installed v${ver}`);
       extBannerBadge.className = 'ml-badge ml-badge-success ml-mono';
       extBannerMsg.textContent = L('準備完了です。', 'Ready to go.');

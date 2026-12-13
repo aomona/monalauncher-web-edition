@@ -1,4 +1,4 @@
-import { extensionFetchRaw } from '../extension/bridge';
+import { detectBrowserInfo, extensionFetchRaw } from '../extension/bridge';
 import { getLocale, L } from '../i18n';
 import type { AuthProfile, NetworkSettings } from '../mojang/auth';
 import type { MinecraftDownloadBundle } from '../mojang/downloader';
@@ -10,6 +10,7 @@ import type {
   VfsEntry,
   VfsOp,
   WorkerDiagnostics,
+  WorkerInputEvent,
 } from '../natives/contracts';
 import { isEulaAccepted } from '../ui/eula';
 import { getStoredGraphicsBackend, type GraphicsBackendPreference } from '../ui/graphicsBackend';
@@ -33,6 +34,9 @@ export interface BootCallbacks {
   onLog?: (entry: LogEntry) => void;
   onWindowTitle?: (title: string) => void;
   onPointerLockChange?: (locked: boolean) => void;
+  onRelativeMouseModeChange?: (enabled: boolean) => void;
+  onTextInputChange?: (active: boolean) => void;
+  onInputEmitterReady?: (emit: ((event: WorkerInputEvent) => void) | null) => void;
   onFrameSwapped?: () => void;
   onDiagnostics?: (diag: Partial<WorkerDiagnostics>) => void;
   onOpenFileManager?: (path: string) => void;
@@ -238,6 +242,13 @@ export async function launchMinecraft263(
     onOpenFileManager: callbacks?.onOpenFileManager,
     onGamepadChange: callbacks?.onGamepadChange,
   });
+  let workerTerminated = false;
+  const emitWorkerInput = (event: WorkerInputEvent): void => {
+    if (!workerTerminated) {
+      worker.postMessage({ type: 'input', event });
+    }
+  };
+  callbacks?.onInputEmitterReady?.(emitWorkerInput);
   const audioHost = createMainAudioHost(worker);
   audioHost.warmUp();
 
@@ -368,6 +379,12 @@ export async function launchMinecraft263(
           case 'pointerLockChange':
             callbacks?.onPointerLockChange?.(msg.locked);
             break;
+          case 'relativeMouseMode':
+            callbacks?.onRelativeMouseModeChange?.(msg.enabled);
+            break;
+          case 'textInputChange':
+            callbacks?.onTextInputChange?.(msg.active);
+            break;
           case 'frameSwapped':
             callbacks?.onFrameSwapped?.();
             break;
@@ -476,6 +493,7 @@ export async function launchMinecraft263(
             pageUrlSearch: typeof window !== 'undefined' ? window.location.search : '',
             pageOrigin: typeof window !== 'undefined' ? window.location.origin : '',
             devicePixelRatio: dpr,
+            isMobile: detectBrowserInfo().isMobile,
             locale: getLocale(),
           },
         },
@@ -484,6 +502,10 @@ export async function launchMinecraft263(
     });
     return { exitCode: res.exitCode, executionMode: 'worker' };
   } finally {
+    workerTerminated = true;
+    callbacks?.onInputEmitterReady?.(null);
+    callbacks?.onRelativeMouseModeChange?.(false);
+    callbacks?.onTextInputChange?.(false);
     for (const [, p] of pendingWorkerVfs) {
       p.reject(new Error('Game session ended'));
     }

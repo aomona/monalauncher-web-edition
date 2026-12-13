@@ -5,6 +5,28 @@ const THEME_STORAGE_KEY = 'monalauncher.theme';
 
 let initialized = false;
 let mediaQuery: MediaQueryList | null = null;
+let themeColorOverride: string | null = null;
+
+function syncThemeColorMeta(resolved: ResolvedTheme): void {
+  if (typeof document === 'undefined') return;
+  const color = themeColorOverride ?? (resolved === 'dark' ? '#000000' : '#ffffff');
+  const metas = document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]');
+  if (metas.length === 0) {
+    const meta = document.createElement('meta');
+    meta.name = 'theme-color';
+    meta.content = color;
+    document.head?.appendChild(meta);
+    return;
+  }
+  for (const meta of metas) {
+    meta.content = color;
+  }
+}
+
+export function setThemeColorOverride(color: string | null): void {
+  themeColorOverride = color;
+  syncThemeColorMeta(resolveTheme(getStoredThemePreference()));
+}
 
 export function parseThemePreference(raw: string | null | undefined): ThemePreference {
   if (raw === 'light' || raw === 'dark') {
@@ -39,6 +61,7 @@ export function applyTheme(pref: ThemePreference): ResolvedTheme {
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = resolved;
     document.documentElement.style.colorScheme = resolved;
+    syncThemeColorMeta(resolved);
   }
   return resolved;
 }

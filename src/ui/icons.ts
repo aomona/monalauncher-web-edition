@@ -126,6 +126,39 @@ export const icoSliders = (size = 13): string =>
     size,
   );
 
+export const icoGamepad = (size = 15): string =>
+  icon(
+    '<rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4"/><circle cx="15.5" cy="11" r="0.75" fill="currentColor"/><circle cx="18" cy="13" r="0.75" fill="currentColor"/>',
+    size,
+  );
+
+export const icoKeyboard = (size = 15): string =>
+  icon(
+    '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 15h10"/>',
+    size,
+  );
+
+export const icoMoreHorizontal = (size = 15): string =>
+  icon(
+    '<circle cx="5" cy="12" r="1.25" fill="currentColor"/><circle cx="12" cy="12" r="1.25" fill="currentColor"/><circle cx="19" cy="12" r="1.25" fill="currentColor"/>',
+    size,
+  );
+
+export const icoChevronLeft = (size = 14): string =>
+  icon('<polyline points="15 18 9 12 15 6"/>', size);
+
+export const icoChevronRight = (size = 14): string =>
+  icon('<polyline points="9 18 15 12 9 6"/>', size);
+
+export const icoCornerDownLeft = (size = 14): string =>
+  icon('<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>', size);
+
+export const icoDelete = (size = 14): string =>
+  icon(
+    '<path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/>',
+    size,
+  );
+
 /**
  * Generates an inline data-URI 8x8 pixel-art Steve/Alex-inspired monochrome/muted head
  * deterministically from a seed string so offline/demo/fallback avatars always look crisp.

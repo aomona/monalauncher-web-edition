@@ -1,18 +1,20 @@
 import { L, onLocaleChange } from '../i18n';
 import type { BootStage, LogEntry } from '../launcher/logCapture';
-import type { MineWebRuntimeStats, VfsBridge } from '../natives/contracts';
+import type { MineWebRuntimeStats, VfsBridge, WorkerInputEvent } from '../natives/contracts';
 import { createFileManagerModal } from './fileManager';
 import {
   brandMarkSvg,
   icoArrowLeft,
   icoCheck,
   icoFolder,
+  icoGamepad,
   icoMaximize,
   icoMinimize,
   icoTerminal,
 } from './icons';
 import { getStoredRenderScale, parseRenderScale, setRenderScale } from './renderScale';
 import { showToast } from './toast';
+import { createTouchControls, isLikelyTouchEnvironment } from './touchControls';
 
 export interface GameShellOptions {
   onBackToLauncher: () => void;
@@ -38,6 +40,9 @@ export interface GameShellController {
   setVfsBridge: (bridge: VfsBridge | null) => void;
   openFileManager: (path?: string) => void;
   setGamepadConnected: (connected: boolean, name?: string) => void;
+  setInputEmitter: (emit: ((event: WorkerInputEvent) => void) | null) => void;
+  setRelativeMouseMode: (enabled: boolean) => void;
+  setTextInputActive: (active: boolean) => void;
   resetForRelaunch: () => void;
 }
 
@@ -68,7 +73,12 @@ export function createGameShell(
             <option value="auto">Scale: Auto</option>
             <option value="1.5">Scale: 1.5x</option>
             <option value="1">Scale: 1.0x</option>
+            <option value="0.75">Scale: 0.75x</option>
           </select>
+          <button id="mw-touch-toggle-btn" type="button" class="mw-hud-btn">
+            ${icoGamepad(14)}
+            <span id="mw-touch-label" class="mw-hud-btn-label"></span>
+          </button>
           <button id="mw-files-btn" type="button" class="mw-hud-btn">
             ${icoFolder(14)}
             <span id="mw-files-label" class="mw-hud-btn-label"></span>
@@ -210,6 +220,8 @@ export function createGameShell(
   const fsToast = root.querySelector<HTMLElement>('#mw-fs-toast')!;
 
   const hudScaleSelect = root.querySelector<HTMLSelectElement>('#mw-hud-scale-select')!;
+  const touchToggleBtn = root.querySelector<HTMLButtonElement>('#mw-touch-toggle-btn')!;
+  const touchLabel = root.querySelector<HTMLElement>('#mw-touch-label')!;
   const filesBtn = root.querySelector<HTMLButtonElement>('#mw-files-btn')!;
   const filesLabel = root.querySelector<HTMLElement>('#mw-files-label')!;
   const fullscreenBtn = root.querySelector<HTMLButtonElement>('#mw-fullscreen-btn')!;
@@ -218,6 +230,24 @@ export function createGameShell(
   const fileManager = createFileManagerModal(shellEl);
   filesBtn.addEventListener('click', () => {
     fileManager.open();
+  });
+
+  const touchControls = createTouchControls({
+    stageEl,
+    getCanvas: () => canvas,
+    onEnabledChange: (on) => {
+      touchToggleBtn.classList.toggle('is-active', on);
+    },
+    onExitFullscreen: () => {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    },
+  });
+  touchToggleBtn.classList.toggle('is-active', touchControls.isEnabled());
+  touchToggleBtn.addEventListener('click', () => {
+    touchControls.toggle();
+    touchToggleBtn.classList.toggle('is-active', touchControls.isEnabled());
   });
   const logsToggleBtn = root.querySelector<HTMLButtonElement>('#mw-logs-toggle-btn')!;
   const logsLabel = root.querySelector<HTMLElement>('#mw-logs-label')!;
@@ -301,6 +331,8 @@ export function createGameShell(
     const scaleLabel = L('描画スケール', 'Render Scale');
     hudScaleSelect.title = scaleLabel;
     hudScaleSelect.setAttribute('aria-label', scaleLabel);
+    touchLabel.textContent = L('タッチ', 'Touch');
+    touchToggleBtn.title = L('タッチ操作を表示/非表示', 'Toggle Touch Controls');
     filesLabel.textContent = L('ファイル', 'Files');
     filesBtn.title = L('ファイルマネージャー', 'File Manager');
     const fsActive = Boolean(document.fullscreenElement);
@@ -517,6 +549,7 @@ export function createGameShell(
 
   document.addEventListener('fullscreenchange', () => {
     const active = Boolean(document.fullscreenElement);
+    touchControls.setFullscreenActive(active);
     fullscreenIco.innerHTML = active ? icoMinimize(14) : icoMaximize(14);
     fullscreenLabel.textContent = active
       ? L('全画面解除', 'Exit')
@@ -527,17 +560,30 @@ export function createGameShell(
     const nav = navigator as Navigator & {
       keyboard?: { lock?: (keyCodes?: string[]) => Promise<void>; unlock?: () => void };
     };
+    const orientationApi = (
+      typeof screen !== 'undefined' ? screen.orientation : undefined
+    ) as (ScreenOrientation & { lock?: (o: string) => Promise<void>; unlock?: () => void }) | undefined;
     if (active) {
       void nav.keyboard?.lock?.().catch(() => {});
+      if (isLikelyTouchEnvironment()) {
+        void orientationApi?.lock?.('landscape').catch(() => {});
+      }
       canvas.focus({ preventScroll: true });
-      fsToast.classList.remove('is-hidden');
-      if (fsToastTimer !== null) window.clearTimeout(fsToastTimer);
-      fsToastTimer = window.setTimeout(() => {
-        fsToast.classList.add('is-hidden');
-        fsToastTimer = null;
-      }, 3500);
+      if (!touchControls.isEnabled()) {
+        fsToast.classList.remove('is-hidden');
+        if (fsToastTimer !== null) window.clearTimeout(fsToastTimer);
+        fsToastTimer = window.setTimeout(() => {
+          fsToast.classList.add('is-hidden');
+          fsToastTimer = null;
+        }, 3500);
+      }
     } else {
       nav.keyboard?.unlock?.();
+      try {
+        orientationApi?.unlock?.();
+      } catch {
+        // Ignore orientation unlock errors
+      }
       fsToast.classList.add('is-hidden');
       if (fsToastTimer !== null) {
         window.clearTimeout(fsToastTimer);
@@ -774,7 +820,17 @@ export function createGameShell(
         gamepadChip.title = `Gamepad: ${name}`;
       }
     },
+    setInputEmitter(emit) {
+      touchControls.setInputEmitter(emit);
+    },
+    setRelativeMouseMode(enabled) {
+      touchControls.setRelativeMouseMode(enabled);
+    },
+    setTextInputActive(active) {
+      touchControls.setTextInputActive(active);
+    },
     resetForRelaunch() {
+      touchControls.reset();
       fileManager.close();
       fileManager.setBridge(null);
 

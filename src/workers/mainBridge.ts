@@ -74,6 +74,7 @@ export function attachMainInputHost(
   options?: MainInputHostOptions,
 ): MainInputHostHandle {
   let disposed = false;
+  let relativeMouseMode = false;
   let lastBufferSize: { width: number; height: number } = {
     width: canvas.width || 854,
     height: canvas.height || 480,
@@ -382,7 +383,12 @@ export function attachMainInputHost(
     }
   }
   const unsubscribeRenderScale = subscribeRenderScale(() => pushMetrics());
-  const gamepadHandle = attachGamepadController(canvas, postInput, options?.onGamepadChange);
+  const gamepadHandle = attachGamepadController(
+    canvas,
+    postInput,
+    options?.onGamepadChange,
+    () => relativeMouseMode,
+  );
 
   const pushAudioDevices = (): void => {
     void enumerateAudioOutputDevices().then((devices) => {
@@ -404,8 +410,15 @@ export function attachMainInputHost(
   return {
     handleControlMessage(msg: WorkerToMainMessage): boolean {
       switch (msg.type) {
+        case 'relativeMouseMode':
+          relativeMouseMode = msg.enabled;
+          return false;
         case 'requestPointerLock':
-          if (typeof document !== 'undefined' && document.pointerLockElement !== canvas) {
+          if (
+            typeof document !== 'undefined' &&
+            document.pointerLockElement !== canvas &&
+            typeof canvas.requestPointerLock === 'function'
+          ) {
             try {
               const res = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
               res?.catch?.(() => {});

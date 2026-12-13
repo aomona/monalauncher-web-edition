@@ -679,7 +679,14 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       return;
     }
     const canvas = host.canvas;
-    if (!isDomCanvas(canvas) || typeof document === 'undefined' || document.pointerLockElement === canvas) return;
+    if (
+      !isDomCanvas(canvas) ||
+      typeof document === 'undefined' ||
+      document.pointerLockElement === canvas ||
+      typeof canvas.requestPointerLock !== 'function'
+    ) {
+      return;
+    }
     try {
       const maybePromise = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
       if (maybePromise && typeof maybePromise.catch === 'function') {
@@ -756,9 +763,10 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     movementY: number;
     domButtons?: number;
     isTargetCanvas: boolean;
+    relative?: boolean;
   }): void {
     const win = visibleWindowId ? windows.get(visibleWindowId) : undefined;
-    if (pointerLocked) {
+    if (pointerLocked || (ev.relative && desiredRelativeMode)) {
       const dx = ev.movementX || 0;
       const dy = ev.movementY || 0;
       if (dx === 0 && dy === 0) return;
@@ -807,16 +815,17 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     clientX: number;
     clientY: number;
     isTargetCanvas: boolean;
+    relative?: boolean;
   }): void {
     const sdlButton = mapDomButtonToSdl(ev.button);
     if (sdlButton === 0) return;
     const bit = 1 << (sdlButton - 1);
 
     if (ev.down) {
-      if (desiredRelativeMode && !pointerLocked) {
+      if (desiredRelativeMode && !pointerLocked && !ev.relative) {
         tryRequestPointerLock();
       }
-      if (!pointerLocked) {
+      if (!pointerLocked && !ev.relative) {
         const coords = clientToCanvasCoordsFromClient(ev.clientX, ev.clientY);
         const dx = coords.x - mouseX;
         const dy = coords.y - mouseY;
@@ -843,7 +852,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     }
 
     if ((mouseButtonMask & bit) === 0 && !ev.isTargetCanvas) return;
-    if (!pointerLocked && ev.isTargetCanvas) {
+    if (!pointerLocked && !ev.relative && ev.isTargetCanvas) {
       const coords = clientToCanvasCoordsFromClient(ev.clientX, ev.clientY);
       mouseX = coords.x;
       mouseY = coords.y;
@@ -935,6 +944,13 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
         }
         break;
       }
+      case 'textinput': {
+        const win = visibleWindowId ? windows.get(visibleWindowId) : undefined;
+        if (win && ev.text) {
+          pushEvent({ type: SDL_EVENT_TEXT_INPUT, windowId: win.id, text: ev.text });
+        }
+        break;
+      }
       case 'paste':
       case 'clipboard':
         clipboardMirror = ev.text;
@@ -945,6 +961,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
           clientY: ev.clientY,
           movementX: ev.movementX,
           movementY: ev.movementY,
+          relative: ev.relative,
           isTargetCanvas: true,
         });
         break;
@@ -956,6 +973,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
           clientX: ev.clientX,
           clientY: ev.clientY,
           isTargetCanvas: ev.isTargetCanvas,
+          relative: ev.relative,
         });
         break;
       case 'wheel':
@@ -1384,8 +1402,14 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       });
     }
     if (!domGamepadHandle) {
-      domGamepadHandle = attachGamepadController(canvas, handleWorkerInputEvent, host.onGamepadChange);
+      domGamepadHandle = attachGamepadController(
+        canvas,
+        handleWorkerInputEvent,
+        host.onGamepadChange,
+        () => desiredRelativeMode,
+      );
     }
+    host.onInputEmitterReady?.(handleWorkerInputEvent);
   }
 
   function removeListeners(): void {
@@ -1440,6 +1464,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       domGamepadHandle.dispose();
       domGamepadHandle = null;
     }
+    host.onInputEmitterReady?.(null);
   }
 
   return {
@@ -1453,6 +1478,8 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
     Java_org_lwjgl_sdl_SdlBridge_quit(_lib: unknown): void {
       initialized = false;
       desiredRelativeMode = false;
+      host.onRelativeMouseModeChange?.(false);
+      host.onTextInputChange?.(false);
       tryExitPointerLock();
       if (host.inputBridge) {
         host.inputBridge.setFullscreen(false);
@@ -1975,6 +2002,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       } else {
         tryExitPointerLock();
       }
+      host.onRelativeMouseModeChange?.(enabled);
       return true;
     },
 
@@ -2099,6 +2127,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       if (record) {
         record.textInputActive = true;
       }
+      host.onTextInputChange?.(true);
     },
 
     Java_org_lwjgl_sdl_SdlBridge_stopTextInput(_lib: unknown, win: Long): void {
@@ -2106,6 +2135,7 @@ export function createSdlNatives(host: MineWebCanvasHost): NativeRegistry {
       if (record) {
         record.textInputActive = false;
       }
+      host.onTextInputChange?.(false);
     },
 
     Java_org_lwjgl_sdl_SdlBridge_clearComposition(_lib: unknown, _win: Long): void {

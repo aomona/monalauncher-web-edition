@@ -240,14 +240,15 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
           typeof SharedArrayBuffer !== 'undefined',
       );
       const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-      const workerCount = Math.max(2, Math.min(4, hw >= 8 ? 3 : 2));
+      const workerCount = config.isMobile ? 1 : Math.max(2, Math.min(4, hw >= 8 ? 3 : 2));
+      const sabWorkerCount = config.isMobile ? Math.min(2, Math.max(1, hw - 2)) : undefined;
       const unpack = enableSab && new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
         ? await extractZipEntry(config.bundle.clientJar.bytes, STORAGE_CLASS + '.class')
             .then(bytes => bytes && compileUnpack(bytes))
             .catch(() => null)
         : null;
       computePool = createComputePool({
-        workerCount, enableSab, unpack: unpack?.module,
+        workerCount, sabWorkerCount, enableSab, unpack: unpack?.module,
         enableVisibility: config.loader === 'fabric' && Boolean(config.fabric) &&
           new URLSearchParams(config.pageUrlSearch).get('sectionVisibility') === '1',
       });
@@ -352,6 +353,8 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
         onLog: (entry) => postToMain({ type: 'log', entry }),
         onWindowTitle: (title) => postToMain({ type: 'windowTitle', title }),
         onPointerLockChange: (locked) => postToMain({ type: 'pointerLockChange', locked }),
+        onRelativeMouseModeChange: (enabled) => postToMain({ type: 'relativeMouseMode', enabled }),
+        onTextInputChange: (active) => postToMain({ type: 'textInputChange', active }),
         onFrameSwapped: () => {
           flushAudioBatch();
           if (!firstFrameDispatched) {

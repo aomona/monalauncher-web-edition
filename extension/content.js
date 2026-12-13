@@ -1,5 +1,5 @@
 (() => {
-  const EXT_VERSION = '1.0.0';
+  const EXT_VERSION = '1.0.1';
 
   if (document.documentElement) {
     document.documentElement.dataset.monalauncherExtVersion = EXT_VERSION;

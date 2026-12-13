@@ -12,7 +12,7 @@ import type { MountedModJar } from './mods/store';
 import { getEulaAcceptance, isEulaAccepted } from './ui/eula';
 import { createGameShell } from './ui/gameShell';
 import { createLauncherView, type LaunchRequest, type ResolutionPreset } from './ui/launcher';
-import { initTheme } from './ui/theme';
+import { initTheme, setThemeColorOverride } from './ui/theme';
 
 type AppView = 'launcher' | 'game';
 
@@ -31,8 +31,8 @@ function resolveCanvasResolution(
   }
   if (preset === 'auto') {
     const rect = stageEl?.getBoundingClientRect();
-    const w = rect && rect.width > 100 ? Math.floor(rect.width) : Math.max(640, window.innerWidth - 48);
-    const h = rect && rect.height > 100 ? Math.floor(rect.height) : Math.max(400, window.innerHeight - 130);
+    const w = rect && rect.width > 100 ? Math.floor(rect.width) : Math.max(320, window.innerWidth - 24);
+    const h = rect && rect.height > 100 ? Math.floor(rect.height) : Math.max(240, window.innerHeight - 80);
     return { width: w, height: h };
   }
   return { width: 854, height: 480 };
@@ -72,6 +72,7 @@ function bootstrapApp(): void {
   const showView = (view: AppView): void => {
     launcherViewEl.classList.toggle('is-hidden', view !== 'launcher');
     gameViewEl.classList.toggle('is-hidden', view !== 'game');
+    setThemeColorOverride(view === 'game' ? '#0a0a0a' : null);
   };
 
   const gameShell = createGameShell(gameViewEl, {
@@ -221,6 +222,15 @@ function bootstrapApp(): void {
           },
           onPointerLockChange: (locked) => {
             gameShell.setPointerLocked(locked);
+          },
+          onRelativeMouseModeChange: (enabled) => {
+            gameShell.setRelativeMouseMode(enabled);
+          },
+          onTextInputChange: (active) => {
+            gameShell.setTextInputActive(active);
+          },
+          onInputEmitterReady: (emit) => {
+            gameShell.setInputEmitter(emit);
           },
           onFrameSwapped: () => {
             if (!firstFrameSeen) {
