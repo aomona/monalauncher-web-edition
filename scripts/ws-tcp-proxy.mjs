@@ -1,45 +1,81 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency RFC 6455 WebSocket-to-TCP proxy for MineWeb.
- * Run directly next to any Minecraft server with Node >= 18:
- *   node scripts/ws-tcp-proxy.mjs --target 127.0.0.1:25565 --port 25566
+ * Zero-dependency RFC 6455 WebSocket-to-TCP (+ HTTP resource-pack) proxy for MonaLauncher Web Edition.
+ *
+ * Quick start (Node >= 18):
+ *   node scripts/ws-tcp-proxy.mjs                     # Local proxy for any server (ws://127.0.0.1:25566/mc-tcp)
+ *   node scripts/ws-tcp-proxy.mjs --tunnel            # Public wss:// via Cloudflare Quick Tunnel + auto token
+ *   node scripts/ws-tcp-proxy.mjs --target 127.0.0.1:25565
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { resolveSrv } from 'node:dns/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { lookup, resolveSrv } from 'node:dns/promises';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+const PROXY_VERSION = '0.2.0';
+const DEFAULT_APP_URL = 'https://monalauncher-web.lolipop-now.app';
+const DEFAULT_ORIGINS =
+  'https://monalauncher-web.lolipop-now.app,http://localhost:*,http://127.0.0.1:*,https://localhost:*,https://127.0.0.1:*';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_MS = 25_000;
 const CONNECT_TIMEOUT_MS = 10_000;
 const SRV_TIMEOUT_MS = 2_000;
+const TUNNEL_STARTUP_TIMEOUT_MS = 30_000;
+const MAX_HTTP_PROXY_BYTES = 265 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS = 5;
 
 function printHelp() {
-  console.log(`MineWeb Standalone WS<->TCP Proxy (zero dependencies)
+  console.log(`MonaLauncher Web WS<->TCP Proxy v${PROXY_VERSION} (zero dependencies)
 
 Usage:
-  node scripts/ws-tcp-proxy.mjs [options]
+  monalauncher-proxy [target|allowlist] [options]
+
+Quick Start:
+  monalauncher-proxy                         Local proxy for any Minecraft server (127.0.0.1:25566)
+  monalauncher-proxy --tunnel                Public wss:// via Cloudflare Quick Tunnel (+ auto token)
+  monalauncher-proxy play.example.com:25565  Fixed-target proxy for a specific server
 
 Options:
-  --target <host:port>   Fixed upstream Minecraft TCP target (default: 127.0.0.1:25565)
-  --allow <list>         Allowlist mode (overrides --target), e.g. "127.0.0.1:25565,*.local:25565" or "*"
-  --port <port>          Listening port (default: 25566, or PORT env)
-  --host <bindHost>      Bind address (default: 127.0.0.1)
+  --allow <list>         Allowlist mode (default: "*"), e.g. "hypixel.net:25565,*.hypixel.net:25565"
+  --target <host:port>   Fixed upstream Minecraft TCP target (overrides default allowlist)
+  --port <port>          Listening port (default: 25566, or MINEWEB_PROXY_PORT / PORT env)
+  --host <bindHost>      Bind address (default: 127.0.0.1, or MINEWEB_PROXY_HOST env)
   --path <wsPath>        WebSocket path (default: /mc-tcp; fixed target also accepts /)
-  --token <secret>       Require ?token=<secret> query param (or MINEWEB_PROXY_TOKEN env)
+  --token <secret>       Require ?token=<secret> ("auto" generates a random token; auto-on for --tunnel)
+  --no-token             Disable token authentication even with --tunnel or non-loopback --host
+  --origin <list>        Allowed browser Origin patterns (default: MonaLauncher Web + localhost, or "*")
+  --tunnel               Expose publicly as wss:// via Cloudflare Quick Tunnel (auto-downloads cloudflared)
+  --allow-private-http   Allow /http-proxy to fetch loopback/private LAN addresses in --tunnel mode
+  --app-url <url>        MonaLauncher Web URL for printed quick-open link (default: ${DEFAULT_APP_URL})
+  --open                 Open the ready-to-use MonaLauncher Web link in your default browser
   --max-conns <n>        Max concurrent connections (default: 64)
+  -v, --version          Show version
   -h, --help             Show this help message
-
-HTTPS/WSS Reverse Proxy Examples (for public HTTPS MineWeb):
-  Cloudflare Tunnel:
-    cloudflared tunnel --url http://127.0.0.1:25566 --no-autoupdate
-  Caddy:
-    mc-ws.example.com {
-      reverse_proxy 127.0.0.1:25566
-    }
 `);
+}
+
+function isTruthyEnv(val) {
+  if (!val) return false;
+  const s = String(val).trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'yes' || s === 'on';
+}
+
+function generateToken() {
+  return `ml_${randomBytes(18).toString('base64url')}`;
+}
+
+function isLoopbackHost(host) {
+  const lower = String(host || '').trim().toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1';
 }
 
 function isValidTargetHost(host) {
@@ -83,7 +119,13 @@ function parseAllowedServers(raw) {
       continue;
     }
     const colonIdx = entry.lastIndexOf(':');
-    if (colonIdx <= 0 || colonIdx === entry.length - 1) continue;
+    if (colonIdx === -1) {
+      const hostPart = entry.toLowerCase();
+      if (!isValidAllowedHostPattern(hostPart)) continue;
+      rules.push({ host: hostPart, port: 25565 });
+      continue;
+    }
+    if (colonIdx === 0 || colonIdx === entry.length - 1) continue;
     const hostPart = entry.slice(0, colonIdx).trim().toLowerCase();
     const portPart = entry.slice(colonIdx + 1).trim();
     if (!isValidAllowedHostPattern(hostPart)) continue;
@@ -99,8 +141,139 @@ function parseAllowedServers(raw) {
   return rules;
 }
 
+function parseOriginRules(raw) {
+  const rules = [];
+  for (const part of String(raw || '').split(',')) {
+    const entry = part.trim();
+    if (!entry) continue;
+    if (entry === '*') {
+      rules.push({ any: true });
+      continue;
+    }
+    // Support trailing :* port wildcard such as http://localhost:*
+    const wildcardPort = entry.endsWith(':*');
+    const parseTarget = wildcardPort ? `${entry.slice(0, -2)}:80` : entry;
+    try {
+      const u = new URL(parseTarget);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      rules.push({
+        any: false,
+        protocol: u.protocol,
+        hostname: u.hostname.toLowerCase(),
+        port: wildcardPort ? '*' : u.port || (u.protocol === 'https:' ? '443' : '80'),
+      });
+    } catch {
+      // Ignore malformed rule
+    }
+  }
+  return rules;
+}
+
+function isOriginAllowed(originHeader, rules) {
+  if (!originHeader || typeof originHeader !== 'string') {
+    return true;
+  }
+  if (rules.some((r) => r.any)) {
+    return true;
+  }
+  let parsed;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  const proto = parsed.protocol;
+  const host = parsed.hostname.toLowerCase();
+  const port = parsed.port || (proto === 'https:' ? '443' : '80');
+  for (const r of rules) {
+    if (r.protocol !== proto) continue;
+    if (r.hostname !== host) continue;
+    if (r.port !== '*' && r.port !== port) continue;
+    return true;
+  }
+  return false;
+}
+
 function isIpLiteral(host) {
   return net.isIP(host) !== 0;
+}
+
+function isLinkLocalOrMetadataIp(ip) {
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 169 && parts[1] === 254) return true; // link-local / cloud metadata
+    return false;
+  }
+  if (version === 6) {
+    const lower = ip.toLowerCase();
+    if (lower.startsWith('::ffff:')) {
+      return isLinkLocalOrMetadataIp(lower.slice(7));
+    }
+    if (/^fe[89ab][0-9a-f]:/.test(lower)) return true; // fe80::/10
+    if (lower === 'fd00:ec2::254') return true; // AWS IPv6 IMDS
+    return false;
+  }
+  return false;
+}
+
+function isPrivateOrLoopbackIp(ip) {
+  if (isLinkLocalOrMetadataIp(ip)) return true;
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  if (version === 6) {
+    const lower = ip.toLowerCase();
+    if (lower.startsWith('::ffff:')) {
+      return isPrivateOrLoopbackIp(lower.slice(7));
+    }
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA fc00::/7
+    return false;
+  }
+  return false;
+}
+
+async function checkHttpProxyTargetSafety(urlObj, blockPrivate) {
+  const hostname = urlObj.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    hostname === 'metadata.google.internal' ||
+    hostname === 'metadata.goog' ||
+    hostname === 'instance-data'
+  ) {
+    return 'Blocked metadata host';
+  }
+  if (blockPrivate && (hostname === 'localhost' || hostname.endsWith('.localhost'))) {
+    return 'Blocked local/private HTTP proxy host';
+  }
+  if (isIpLiteral(hostname)) {
+    if (isLinkLocalOrMetadataIp(hostname)) return 'Blocked link-local/metadata IP';
+    if (blockPrivate && isPrivateOrLoopbackIp(hostname)) {
+      return 'Blocked private/loopback IP in public proxy mode';
+    }
+    return null;
+  }
+  let addresses;
+  try {
+    addresses = await lookup(hostname, { all: true });
+  } catch {
+    return null; // Let fetch report DNS failure naturally
+  }
+  for (const entry of addresses) {
+    if (isLinkLocalOrMetadataIp(entry.address)) {
+      return 'Blocked link-local/metadata IP';
+    }
+    if (blockPrivate && isPrivateOrLoopbackIp(entry.address)) {
+      return 'Blocked private/loopback IP in public proxy mode';
+    }
+  }
+  return null;
 }
 
 async function resolveMinecraftSrv(host, port) {
@@ -171,49 +344,114 @@ function isTargetAllowed(host, port, rules) {
   return false;
 }
 
+function normalizeAppUrl(raw) {
+  const trimmed = String(raw || DEFAULT_APP_URL).trim();
+  return trimmed.replace(/\/+$/, '') || DEFAULT_APP_URL;
+}
+
 function parseArgs(argv) {
   const opts = {
-    target: '127.0.0.1:25565',
-    allow: null,
-    port: Number(process.env.PORT || 25566),
-    host: '127.0.0.1',
-    path: '/mc-tcp',
+    target: process.env.MINEWEB_PROXY_TARGET || null,
+    allow: process.env.MINEWEB_PROXY_ALLOW || null,
+    port: Number(process.env.MINEWEB_PROXY_PORT || process.env.PORT || 25566),
+    host: process.env.MINEWEB_PROXY_HOST || '127.0.0.1',
+    path: process.env.MINEWEB_PROXY_PATH || '/mc-tcp',
     token: process.env.MINEWEB_PROXY_TOKEN || '',
+    noToken: isTruthyEnv(process.env.MINEWEB_PROXY_NO_TOKEN),
+    origin: process.env.MINEWEB_PROXY_ORIGIN || DEFAULT_ORIGINS,
+    tunnel: isTruthyEnv(process.env.MINEWEB_PROXY_TUNNEL),
+    allowPrivateHttp: isTruthyEnv(process.env.MINEWEB_PROXY_ALLOW_PRIVATE_HTTP),
+    appUrl: normalizeAppUrl(process.env.MINEWEB_APP_URL || DEFAULT_APP_URL),
+    open: false,
     maxConns: 64,
     help: false,
+    version: false,
   };
 
+  let positionalUsed = false;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '-h' || arg === '--help') {
+    const rawArg = argv[i];
+    if (rawArg === '-h' || rawArg === '--help') {
       opts.help = true;
       return opts;
     }
-    const next = argv[i + 1];
-    if (arg === '--target' && next !== undefined) {
-      opts.target = next;
-      i++;
-    } else if (arg === '--allow' && next !== undefined) {
-      opts.allow = next;
-      i++;
-    } else if (arg === '--port' && next !== undefined) {
-      opts.port = Number(next);
-      i++;
-    } else if (arg === '--host' && next !== undefined) {
-      opts.host = next;
-      i++;
-    } else if (arg === '--path' && next !== undefined) {
-      opts.path = next.startsWith('/') ? next : `/${next}`;
-      i++;
-    } else if (arg === '--token' && next !== undefined) {
-      opts.token = next;
-      i++;
-    } else if (arg === '--max-conns' && next !== undefined) {
-      opts.maxConns = Number(next);
-      i++;
-    } else {
-      throw new Error(`Unknown or incomplete argument: ${arg}`);
+    if (rawArg === '-v' || rawArg === '--version') {
+      opts.version = true;
+      return opts;
     }
+    if (rawArg === '--tunnel') {
+      opts.tunnel = true;
+      continue;
+    }
+    if (rawArg === '--no-token') {
+      opts.noToken = true;
+      continue;
+    }
+    if (rawArg === '--allow-private-http') {
+      opts.allowPrivateHttp = true;
+      continue;
+    }
+    if (rawArg === '--open') {
+      opts.open = true;
+      continue;
+    }
+
+    let flag = rawArg;
+    let value;
+    const eqIdx = rawArg.startsWith('--') ? rawArg.indexOf('=') : -1;
+    if (eqIdx !== -1) {
+      flag = rawArg.slice(0, eqIdx);
+      value = rawArg.slice(eqIdx + 1);
+    }
+
+    const consumeValue = () => {
+      if (value !== undefined) return value;
+      const next = argv[i + 1];
+      if (next === undefined) {
+        throw new Error(`Missing value for argument: ${flag}`);
+      }
+      i++;
+      return next;
+    };
+
+    if (flag === '--target') {
+      opts.target = consumeValue();
+      opts.allow = null;
+    } else if (flag === '--allow') {
+      opts.allow = consumeValue();
+      opts.target = null;
+    } else if (flag === '--port') {
+      opts.port = Number(consumeValue());
+    } else if (flag === '--host') {
+      opts.host = consumeValue();
+    } else if (flag === '--path') {
+      const p = consumeValue();
+      opts.path = p.startsWith('/') ? p : `/${p}`;
+    } else if (flag === '--token') {
+      opts.token = consumeValue();
+      opts.noToken = false;
+    } else if (flag === '--origin') {
+      opts.origin = consumeValue();
+    } else if (flag === '--app-url') {
+      opts.appUrl = normalizeAppUrl(consumeValue());
+    } else if (flag === '--max-conns') {
+      opts.maxConns = Number(consumeValue());
+    } else if (!rawArg.startsWith('-') && !positionalUsed) {
+      positionalUsed = true;
+      if (rawArg.includes('*') || rawArg.includes(',')) {
+        opts.allow = rawArg;
+        opts.target = null;
+      } else {
+        opts.target = rawArg;
+        opts.allow = null;
+      }
+    } else {
+      throw new Error(`Unknown or unexpected argument: ${rawArg}`);
+    }
+  }
+
+  if (!opts.path.startsWith('/')) {
+    opts.path = `/${opts.path}`;
   }
 
   return opts;
@@ -268,25 +506,296 @@ function buildCloseFrame(code) {
   return buildWsFrame(0x8, payload);
 }
 
+function getCacheBinDir() {
+  if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'monalauncher-proxy', 'bin');
+  }
+  const base = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+  return path.join(base, 'monalauncher-proxy', 'bin');
+}
+
+function getCloudflaredReleaseInfo() {
+  const { platform, arch } = process;
+  if (platform === 'darwin') {
+    if (arch === 'arm64') return { asset: 'cloudflared-darwin-arm64.tgz', isTgz: true, binName: 'cloudflared' };
+    if (arch === 'x64') return { asset: 'cloudflared-darwin-amd64.tgz', isTgz: true, binName: 'cloudflared' };
+  } else if (platform === 'linux') {
+    if (arch === 'x64') return { asset: 'cloudflared-linux-amd64', isTgz: false, binName: 'cloudflared' };
+    if (arch === 'arm64') return { asset: 'cloudflared-linux-arm64', isTgz: false, binName: 'cloudflared' };
+  } else if (platform === 'win32') {
+    if (arch === 'ia32') return { asset: 'cloudflared-windows-386.exe', isTgz: false, binName: 'cloudflared.exe' };
+    return { asset: 'cloudflared-windows-amd64.exe', isTgz: false, binName: 'cloudflared.exe' };
+  }
+  return null;
+}
+
+function isExecutableAvailable(cmd) {
+  try {
+    execFileSync(cmd, ['--version'], { stdio: 'ignore', timeout: 5_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveCloudflaredBinary() {
+  if (process.env.CLOUDFLARED_PATH) {
+    const custom = process.env.CLOUDFLARED_PATH.trim();
+    if (existsSync(custom)) return custom;
+    throw new Error(`CLOUDFLARED_PATH does not exist: ${custom}`);
+  }
+
+  const defaultCmd = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+  if (isExecutableAvailable(defaultCmd)) {
+    return defaultCmd;
+  }
+
+  const release = getCloudflaredReleaseInfo();
+  if (!release) {
+    throw new Error(
+      `Unsupported platform for automatic cloudflared download (${process.platform}/${process.arch}). ` +
+        'Please install cloudflared manually: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/',
+    );
+  }
+
+  const binDir = getCacheBinDir();
+  const cachedBin = path.join(binDir, release.binName);
+  if (existsSync(cachedBin) && isExecutableAvailable(cachedBin)) {
+    return cachedBin;
+  }
+
+  mkdirSync(binDir, { recursive: true });
+  const downloadUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/${release.asset}`;
+  console.log(`[MonaLauncher Proxy] cloudflared not found; downloading ${release.asset}...`);
+
+  const tmpPath = path.join(binDir, `${release.asset}.tmp.${process.pid}`);
+  try {
+    const res = await fetch(downloadUrl, { redirect: 'follow' });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status} downloading ${downloadUrl}`);
+    }
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(tmpPath));
+
+    if (release.isTgz) {
+      const extractDir = path.join(binDir, `extract-${process.pid}`);
+      mkdirSync(extractDir, { recursive: true });
+      try {
+        execFileSync('tar', ['-xzf', tmpPath, '-C', extractDir], { stdio: 'pipe' });
+        const extractedBin = path.join(extractDir, release.binName);
+        if (!existsSync(extractedBin)) {
+          throw new Error(`Expected ${release.binName} inside ${release.asset}`);
+        }
+        chmodSync(extractedBin, 0o755);
+        renameSync(extractedBin, cachedBin);
+      } finally {
+        rmSync(extractDir, { recursive: true, force: true });
+      }
+      rmSync(tmpPath, { force: true });
+    } else {
+      if (process.platform !== 'win32') {
+        chmodSync(tmpPath, 0o755);
+      }
+      renameSync(tmpPath, cachedBin);
+    }
+
+    console.log(`[MonaLauncher Proxy] Downloaded cloudflared -> ${cachedBin}`);
+    return cachedBin;
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw new Error(
+      `Failed to download cloudflared automatically: ${err instanceof Error ? err.message : String(err)}\n` +
+        'Install cloudflared manually (macOS: brew install cloudflared, Windows: winget install Cloudflare.cloudflared) and re-run.',
+    );
+  }
+}
+
+function startCloudflareTunnel(cloudflaredBin, localHttpUrl) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cloudflaredBin, ['tunnel', '--url', localHttpUrl, '--no-autoupdate'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let settled = false;
+    let foundUrl = null;
+    let settleDelayTimer = null;
+    const recentLogs = [];
+
+    const finishSuccess = () => {
+      if (settled || !foundUrl) return;
+      settled = true;
+      clearTimeout(startupTimer);
+      if (settleDelayTimer) clearTimeout(settleDelayTimer);
+      resolve({ child, httpsUrl: foundUrl });
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(startupTimer);
+      if (settleDelayTimer) clearTimeout(settleDelayTimer);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
+    const startupTimer = setTimeout(() => {
+      const tail = recentLogs.slice(-6).join('\n');
+      fail(new Error(`Timed out waiting for Cloudflare Quick Tunnel URL.${tail ? `\n${tail}` : ''}`));
+    }, TUNNEL_STARTUP_TIMEOUT_MS);
+    startupTimer.unref?.();
+
+    const handleChunk = (chunk) => {
+      const text = chunk.toString('utf8');
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        recentLogs.push(trimmed);
+        if (recentLogs.length > 20) recentLogs.shift();
+
+        if (!foundUrl) {
+          const match = trimmed.match(/https:\/\/([a-zA-Z0-9-]+\.trycloudflare\.com)/);
+          if (match) {
+            foundUrl = `https://${match[1]}`;
+            // Give cloudflared a short moment for edge connection registration
+            settleDelayTimer = setTimeout(finishSuccess, 4_000);
+            settleDelayTimer.unref?.();
+          }
+        }
+        if (foundUrl && /Registered tunnel connection/i.test(trimmed)) {
+          finishSuccess();
+        }
+      }
+    };
+
+    child.stdout?.on('data', handleChunk);
+    child.stderr?.on('data', handleChunk);
+
+    child.once('error', (err) => {
+      fail(new Error(`Failed to launch cloudflared: ${err.message}`));
+    });
+
+    child.once('exit', (code, signal) => {
+      if (!settled) {
+        const tail = recentLogs.slice(-6).join('\n');
+        fail(
+          new Error(
+            `cloudflared exited before tunnel was ready (code=${code ?? 'null'}, signal=${signal ?? 'none'}).` +
+              (tail ? `\n${tail}` : ''),
+          ),
+        );
+      }
+    });
+  });
+}
+
+function openBrowserUrl(url) {
+  try {
+    let child;
+    if (process.platform === 'darwin') {
+      child = spawn('open', [url], { detached: true, stdio: 'ignore' });
+    } else if (process.platform === 'win32') {
+      child = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
+    } else {
+      child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+    }
+    child.unref();
+  } catch {
+    // Non-fatal
+  }
+}
+
+function buildLauncherOpenUrl(appUrl, proxyWsUrl, token) {
+  const u = new URL(appUrl);
+  u.searchParams.set('proxy', proxyWsUrl);
+  if (token) {
+    u.searchParams.set('token', token);
+  }
+  return u.toString();
+}
+
+function printReadyBanner({ modeDesc, localWsUrl, publicWsUrl, token, tokenGenerated, originDesc, launchUrl }) {
+  const lines = [
+    '',
+    '========================================================================',
+    `  MonaLauncher Web WS<->TCP Proxy v${PROXY_VERSION} is ready!`,
+    '========================================================================',
+    `  Mode:        ${modeDesc}`,
+    `  Local URL:   ${localWsUrl}`,
+  ];
+  if (publicWsUrl) {
+    lines.push(`  Public URL:  ${publicWsUrl}`);
+  }
+  if (token) {
+    lines.push(`  Token:       ${token}${tokenGenerated ? '  (auto-generated)' : ''}`);
+  } else {
+    lines.push('  Token:       (none)');
+  }
+  lines.push(`  Origins:     ${originDesc}`);
+  lines.push('');
+  lines.push('  Open in browser (auto-configures custom proxy):');
+  lines.push(`    ${launchUrl}`);
+  lines.push('');
+  lines.push('  Press Ctrl+C to stop.');
+  lines.push('========================================================================');
+  lines.push('');
+  console.log(lines.join('\n'));
+}
+
 const config = parseArgs(process.argv.slice(2));
 if (config.help) {
   printHelp();
   process.exit(0);
 }
+if (config.version) {
+  console.log(PROXY_VERSION);
+  process.exit(0);
+}
 
-if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
+if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) {
   throw new Error(`Invalid --port: ${config.port}`);
 }
 if (!Number.isInteger(config.maxConns) || config.maxConns < 1) {
   throw new Error(`Invalid --max-conns: ${config.maxConns}`);
 }
 
-const allowRules = config.allow !== null ? parseAllowedServers(config.allow) : null;
-const fixedTarget = allowRules === null ? parseHostPort(config.target, 25565) : null;
-if (allowRules === null && !fixedTarget) {
+const originRules = parseOriginRules(config.origin);
+if (!process.env.MINEWEB_PROXY_ORIGIN && config.origin === DEFAULT_ORIGINS) {
+  try {
+    const appOrigin = new URL(config.appUrl).origin;
+    if (!isOriginAllowed(appOrigin, originRules)) {
+      originRules.push(...parseOriginRules(appOrigin));
+    }
+  } catch {
+    // Ignore malformed appUrl
+  }
+}
+if (originRules.length === 0) {
+  throw new Error(`No valid rules parsed from --origin: ${config.origin}`);
+}
+const allowAnyOrigin = originRules.some((r) => r.any);
+
+let tokenGenerated = false;
+if (config.noToken) {
+  config.token = '';
+} else if (config.token === 'auto') {
+  config.token = generateToken();
+  tokenGenerated = true;
+} else if (!config.token && (config.tunnel || !isLoopbackHost(config.host))) {
+  config.token = generateToken();
+  tokenGenerated = true;
+}
+
+// Default to allowlist "*" unless --target is explicitly provided
+const useFixedTarget = config.target !== null && config.allow === null;
+const allowRules = useFixedTarget ? null : parseAllowedServers(config.allow !== null ? config.allow : '*');
+const fixedTarget = useFixedTarget ? parseHostPort(config.target, 25565) : null;
+if (useFixedTarget && !fixedTarget) {
   throw new Error(`Invalid --target host:port: ${config.target}`);
 }
-if (allowRules !== null && allowRules.length === 0) {
+if (!useFixedTarget && (!allowRules || allowRules.length === 0)) {
   throw new Error(`No valid rules parsed from --allow: ${config.allow}`);
 }
 
@@ -294,7 +803,75 @@ const allowedListLabels = fixedTarget
   ? [`${fixedTarget.host}:${fixedTarget.port}`]
   : allowRules.map((r) => (r.host === '*' && r.port === '*' ? '*' : `${r.host}:${r.port}`));
 
+const blockPrivateHttpProxy = (config.tunnel || !isLoopbackHost(config.host)) && !config.allowPrivateHttp;
+
 let activeConnections = 0;
+let activeTunnelWsUrl = null;
+let tunnelChild = null;
+
+function applyCorsHeaders(req, res) {
+  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (reqOrigin) {
+    if (!isOriginAllowed(reqOrigin, originRules)) {
+      return false;
+    }
+    res.setHeader('Access-Control-Allow-Origin', allowAnyOrigin ? '*' : reqOrigin);
+    if (!allowAnyOrigin) {
+      res.setHeader('Vary', 'Origin');
+    }
+  } else if (allowAnyOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Type, ETag, Last-Modified, Content-Disposition, X-MineWeb-Http-Proxy',
+  );
+  if (req.headers['access-control-request-private-network'] === 'true') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  return true;
+}
+
+async function fetchWithSafeRedirects(initialUrl, method, fwdHeaders, signal, blockPrivate) {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+    const blockedReason = await checkHttpProxyTargetSafety(currentUrl, blockPrivate);
+    if (blockedReason) {
+      const err = new Error(blockedReason);
+      err.statusCode = 403;
+      throw err;
+    }
+    const upstream = await fetch(currentUrl.toString(), {
+      method,
+      headers: fwdHeaders,
+      redirect: 'manual',
+      signal,
+    });
+    if (
+      upstream.status >= 300 &&
+      upstream.status < 400 &&
+      upstream.headers.has('location') &&
+      hop < MAX_HTTP_REDIRECTS
+    ) {
+      const nextUrl = new URL(upstream.headers.get('location'), currentUrl);
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        const err = new Error('Redirect target must use http/https');
+        err.statusCode = 400;
+        throw err;
+      }
+      upstream.body?.cancel?.().catch(() => {});
+      currentUrl = nextUrl;
+      continue;
+    }
+    return upstream;
+  }
+  const err = new Error('Too many redirects');
+  err.statusCode = 502;
+  throw err;
+}
 
 const server = http.createServer((req, res) => {
   const parsedReqUrl = (() => {
@@ -305,14 +882,21 @@ const server = http.createServer((req, res) => {
     }
   })();
   const pathname = parsedReqUrl ? parsedReqUrl.pathname : (req.url || '/').split('?')[0];
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', '*');
-  res.setHeader(
-    'Access-Control-Expose-Headers',
-    'Content-Length, Content-Type, ETag, Last-Modified, Content-Disposition, X-MineWeb-Http-Proxy',
-  );
-  res.setHeader('Cache-Control', 'no-store');
+
+  if (pathname === '/healthz') {
+    applyCorsHeaders(req, res);
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.end('ok\n');
+    return;
+  }
+
+  if (!applyCorsHeaders(req, res)) {
+    res.statusCode = 403;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.end('Origin not allowed\n');
+    return;
+  }
 
   if ((req.method || 'GET').toUpperCase() === 'OPTIONS') {
     res.statusCode = 204;
@@ -320,27 +904,33 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (pathname === '/healthz') {
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.end('ok\n');
-    return;
-  }
-
   if (pathname === '/mc-tcp/info' || pathname === `${config.path}/info`) {
+    const providedToken = parsedReqUrl?.searchParams.get('token') || '';
+    const tokenValid = !config.token || tokensEqual(providedToken, config.token);
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.end(
-      JSON.stringify({
-        enabled: true,
-        httpProxy: true,
-        path: config.path,
-        mode: fixedTarget ? 'fixed-target' : 'allowlist',
-        allowedServers: allowedListLabels,
-        requiresToken: Boolean(config.token),
-        activeConnections,
-      }),
-    );
+    const payload = tokenValid
+      ? {
+          enabled: true,
+          version: PROXY_VERSION,
+          httpProxy: true,
+          path: config.path,
+          mode: fixedTarget ? 'fixed-target' : 'allowlist',
+          allowedServers: allowedListLabels,
+          requiresToken: Boolean(config.token),
+          tokenValid: true,
+          tunnelUrl: activeTunnelWsUrl,
+          activeConnections,
+        }
+      : {
+          enabled: true,
+          version: PROXY_VERSION,
+          httpProxy: true,
+          path: config.path,
+          requiresToken: true,
+          tokenValid: false,
+        };
+    res.end(JSON.stringify(payload));
     return;
   }
 
@@ -400,12 +990,13 @@ const server = http.createServer((req, res) => {
 
     void (async () => {
       try {
-        const upstream = await fetch(targetUrl.toString(), {
+        const upstream = await fetchWithSafeRedirects(
+          targetUrl,
           method,
-          headers: fwdHeaders,
-          redirect: 'follow',
-          signal: ac.signal,
-        });
+          fwdHeaders,
+          ac.signal,
+          blockPrivateHttpProxy,
+        );
         clearTimeout(timeout);
 
         res.statusCode = upstream.status;
@@ -420,7 +1011,6 @@ const server = http.createServer((req, res) => {
         }
 
         const reader = upstream.body.getReader();
-        const MAX_HTTP_PROXY_BYTES = 265 * 1024 * 1024;
         let total = 0;
         while (true) {
           const { done, value } = await reader.read();
@@ -440,7 +1030,7 @@ const server = http.createServer((req, res) => {
       } catch (err) {
         clearTimeout(timeout);
         if (!res.headersSent) {
-          res.statusCode = 502;
+          res.statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 502;
           res.setHeader('Content-Type', 'text/plain; charset=utf-8');
           res.end(`HTTP proxy error: ${err instanceof Error ? err.message : String(err)}\n`);
         } else {
@@ -453,10 +1043,16 @@ const server = http.createServer((req, res) => {
 
   res.statusCode = 404;
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.end('MineWeb standalone WS-TCP proxy\n');
+  res.end('MonaLauncher Web standalone WS-TCP proxy\n');
 });
 
 server.on('upgrade', (req, socket, head) => {
+  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (reqOrigin && !isOriginAllowed(reqOrigin, originRules)) {
+    writeHttpReject(socket, 403, 'Forbidden', 'Origin not allowed');
+    return;
+  }
+
   let parsedUrl;
   try {
     parsedUrl = new URL(req.url || '/', 'http://localhost');
@@ -772,12 +1368,117 @@ server.on('upgrade', (req, socket, head) => {
   })();
 });
 
+let shuttingDown = false;
+function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (tunnelChild && !tunnelChild.killed) {
+    try {
+      tunnelChild.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  server.close(() => process.exit(code));
+  setTimeout(() => process.exit(code), 1500).unref?.();
+}
+
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
+process.on('exit', () => {
+  if (tunnelChild && !tunnelChild.killed) {
+    try {
+      tunnelChild.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+});
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(
+      `[MonaLauncher Proxy] Port ${config.port} is already in use on ${config.host}. ` +
+        `Try another port with --port ${config.port + 1}.`,
+    );
+  } else {
+    console.error(`[MonaLauncher Proxy] Server error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  process.exit(1);
+});
+
+function formatHostForUrl(host) {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
 server.listen(config.port, config.host, () => {
+  const addr = server.address();
+  const boundPort = typeof addr === 'object' && addr ? addr.port : config.port;
+  const displayHost = config.host === '0.0.0.0' || config.host === '::' ? '127.0.0.1' : config.host;
+  const urlHost = formatHostForUrl(displayHost);
+  const localWsUrl = `ws://${urlHost}:${boundPort}${config.path}`;
   const modeDesc = fixedTarget
-    ? `fixed target ${fixedTarget.host}:${fixedTarget.port}`
-    : `allowlist ${allowedListLabels.join(', ')}`;
-  console.log(
-    `[MineWeb WS-TCP Proxy] Listening on ws://${config.host}:${config.port}${config.path} -> ${modeDesc}` +
-      (config.token ? ' (token required)' : ''),
-  );
+    ? `Fixed target (${fixedTarget.host}:${fixedTarget.port})`
+    : `Allowlist (${allowedListLabels.join(', ')})`;
+  const originDesc = allowAnyOrigin ? '* (any browser origin)' : config.origin;
+
+  if (!config.tunnel) {
+    const launchUrl = buildLauncherOpenUrl(config.appUrl, localWsUrl, config.token);
+    printReadyBanner({
+      modeDesc,
+      localWsUrl,
+      publicWsUrl: null,
+      token: config.token,
+      tokenGenerated,
+      originDesc,
+      launchUrl,
+    });
+    if (config.open) {
+      openBrowserUrl(launchUrl);
+    }
+    return;
+  }
+
+  console.log(`[MonaLauncher Proxy] Local listener ready on ${localWsUrl}`);
+  console.log('[MonaLauncher Proxy] Starting Cloudflare Quick Tunnel (wss://)...');
+
+  void (async () => {
+    try {
+      const cloudflaredBin = await resolveCloudflaredBinary();
+      const { child, httpsUrl } = await startCloudflareTunnel(
+        cloudflaredBin,
+        `http://${urlHost}:${boundPort}`,
+      );
+      tunnelChild = child;
+      activeTunnelWsUrl = `${httpsUrl.replace(/^https:/, 'wss:')}${config.path}`;
+
+      child.once('exit', (code, signal) => {
+        if (!shuttingDown) {
+          console.error(
+            `[MonaLauncher Proxy] Cloudflare Tunnel exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`,
+          );
+          shutdown(1);
+        }
+      });
+
+      const launchUrl = buildLauncherOpenUrl(config.appUrl, activeTunnelWsUrl, config.token);
+      printReadyBanner({
+        modeDesc,
+        localWsUrl,
+        publicWsUrl: activeTunnelWsUrl,
+        token: config.token,
+        tokenGenerated,
+        originDesc,
+        launchUrl,
+      });
+      if (config.open) {
+        openBrowserUrl(launchUrl);
+      }
+    } catch (err) {
+      console.error(
+        `[MonaLauncher Proxy] Tunnel setup failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      shutdown(1);
+    }
+  })();
 });

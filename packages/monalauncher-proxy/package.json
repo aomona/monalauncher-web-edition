@@ -1,0 +1,30 @@
+{
+  "name": "monalauncher-proxy",
+  "version": "0.2.0",
+  "description": "Zero-dependency WebSocket-to-TCP proxy for MonaLauncher Web Edition (play Minecraft Java Edition servers in the browser)",
+  "type": "module",
+  "bin": {
+    "monalauncher-proxy": "./bin/monalauncher-proxy.mjs"
+  },
+  "files": [
+    "bin/monalauncher-proxy.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "minecraft",
+    "websocket",
+    "tcp-proxy",
+    "monalauncher",
+    "mineweb"
+  ],
+  "license": "MIT",
+  "homepage": "https://monalauncher-web.lolipop-now.app/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aomona/monalauncher-web-edition.git",
+    "directory": "packages/monalauncher-proxy"
+  }
+}

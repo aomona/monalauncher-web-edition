@@ -68,6 +68,18 @@ import {
   type GraphicsBackendPreference,
 } from './graphicsBackend';
 import {
+  buildProxyOneLiner,
+  checkProxyHealth,
+  DEFAULT_LOCAL_PROXY_URL,
+  detectDefaultProxyPlatform,
+  extractLocalProxyPort,
+  generateProxyToken,
+  isLoopbackProxyUrl,
+  type ProxyCommandPlatform,
+  type ProxyHealthResult,
+  type ProxyQuickMode,
+} from './proxyHelper';
+import {
   getStoredRenderScale,
   parseRenderScale,
   setRenderScale,
@@ -217,15 +229,29 @@ export function createLauncherView(
     : getStoredOfflineUsername();
 
   const network: NetworkSettings = getStoredNetworkSettings();
+  let configuredProxyFromQuery = false;
   if (queryServer !== null) {
     network.serverAddress = queryServer.trim();
   }
   if (queryProxy !== null && queryProxy.trim().length > 0) {
     network.proxyMode = 'custom';
     network.proxyUrl = queryProxy.trim();
+    configuredProxyFromQuery = true;
   }
   if (queryToken !== null) {
     network.proxyToken = queryToken;
+    configuredProxyFromQuery = true;
+  }
+  if (configuredProxyFromQuery) {
+    saveNetworkSettings(network);
+    try {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('proxy');
+      cleanUrl.searchParams.delete('token');
+      window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+    } catch {
+      // Ignore history restriction
+    }
   }
 
   let authMode: 'demo' | 'offline' | 'microsoft' = 'demo';
@@ -277,6 +303,25 @@ export function createLauncherView(
   let inlineOnboarding: OnboardingWidgetController | null = null;
   let guideModalWidget: OnboardingWidgetController | null = null;
   let cleanupKeydown: (() => void) | null = null;
+  let proxyPlatform: ProxyCommandPlatform = detectDefaultProxyPlatform();
+  let proxyQuickMode: ProxyQuickMode =
+    network.proxyUrl && !isLoopbackProxyUrl(network.proxyUrl) ? 'tunnel' : 'local';
+  let proxyHealth: ProxyHealthResult | { status: 'idle' } | { status: 'checking' } = {
+    status: 'idle',
+  };
+  let proxyCheckAbort: AbortController | null = null;
+  let proxyPollTimer: number | null = null;
+  let proxyPollAttempts = 0;
+
+  const stopProxyPolling = (): void => {
+    if (proxyPollTimer !== null) {
+      window.clearTimeout(proxyPollTimer);
+      proxyPollTimer = null;
+    }
+    proxyPollAttempts = 0;
+    proxyCheckAbort?.abort();
+    proxyCheckAbort = null;
+  };
 
   // Dynamic hooks rebound on every mount()
   let syncAllUIImpl: () => void = () => {};
@@ -376,6 +421,7 @@ export function createLauncherView(
     }
     cleanupKeydown?.();
     cleanupKeydown = null;
+    stopProxyPolling();
 
     const browserInfo = detectBrowserInfo();
     const hasChromeStore = EXTENSION_CHROME_STORE_PUBLISHED && Boolean(EXTENSION_CHROME_STORE_URL);
@@ -892,25 +938,82 @@ export function createLauncherView(
                 </div>
               </div>
 
+              <div id="ml-proxy-quickstart" class="ml-proxy-quickstart is-hidden">
+                <div class="ml-proxy-qs-head">
+                  <div class="ml-proxy-qs-title">${L('ワンコマンドで起動', 'One-Command Setup')}</div>
+                  <div class="ml-proxy-seg" role="group" aria-label="${L('プロキシ公開範囲', 'Proxy visibility')}">
+                    <button
+                      type="button"
+                      class="ml-proxy-seg-btn"
+                      data-proxy-mode-tab="local"
+                    >${L('ローカル', 'Local')}</button>
+                    <button
+                      type="button"
+                      class="ml-proxy-seg-btn"
+                      data-proxy-mode-tab="tunnel"
+                    >${L('外部公開 (--tunnel)', 'Public (--tunnel)')}</button>
+                  </div>
+                </div>
+
+                <div class="ml-proxy-plat-row" role="tablist" aria-label="${L('実行環境', 'Platform')}">
+                  <button type="button" class="ml-proxy-plat-btn" role="tab" data-proxy-plat="unix">macOS / Linux</button>
+                  <button type="button" class="ml-proxy-plat-btn" role="tab" data-proxy-plat="windows">Windows</button>
+                  <button type="button" class="ml-proxy-plat-btn" role="tab" data-proxy-plat="npx">npx</button>
+                </div>
+
+                <div class="ml-proxy-cmd-box">
+                  <code id="ml-proxy-cmd-code" class="ml-proxy-cmd-code"></code>
+                  <button
+                    id="ml-proxy-cmd-copy"
+                    type="button"
+                    class="ml-btn ml-btn-secondary ml-btn-sm ml-proxy-cmd-copy"
+                    aria-label="${L('コマンドをコピー', 'Copy command')}"
+                  >
+                    <span class="ml-ico-swap" id="ml-proxy-copy-swap">
+                      ${icoCopy(14).replace('class="ml-ico"', 'class="ml-ico ml-ico-default"')}
+                      ${icoCheck(14).replace('class="ml-ico"', 'class="ml-ico ml-ico-alt"')}
+                    </span>
+                    <span id="ml-proxy-copy-label">${L('コピー', 'Copy')}</span>
+                  </button>
+                </div>
+
+                <div id="ml-proxy-cmd-hint" class="ml-proxy-cmd-hint"></div>
+              </div>
+
               <div id="ml-proxy-url-row" class="ml-setting-row is-stacked is-hidden">
                 <div class="ml-setting-label">${L('プロキシ URL', 'Proxy URL')}</div>
-                <input
-                  id="ml-proxy-url"
-                  type="text"
-                  class="ml-input ml-mono"
-                  placeholder="ws://127.0.0.1:25566/mc-tcp"
-                  autocomplete="off"
-                />
+                <div class="ml-input-with-action">
+                  <input
+                    id="ml-proxy-url"
+                    type="text"
+                    class="ml-input ml-mono"
+                    placeholder="ws://127.0.0.1:25566/mc-tcp"
+                    autocomplete="off"
+                  />
+                  <button
+                    id="ml-proxy-test-btn"
+                    type="button"
+                    class="ml-btn ml-btn-secondary ml-btn-sm"
+                  >${L('接続確認', 'Test')}</button>
+                </div>
+                <output id="ml-proxy-status" class="ml-proxy-status is-hidden" aria-live="polite"></output>
               </div>
 
               <div id="ml-proxy-token-row" class="ml-setting-row is-stacked is-hidden">
                 <div class="ml-setting-label">${L('プロキシトークン (任意)', 'Proxy Token (Optional)')}</div>
-                <input
-                  id="ml-proxy-token"
-                  type="password"
-                  class="ml-input ml-mono"
-                  autocomplete="off"
-                />
+                <div class="ml-input-with-action">
+                  <input
+                    id="ml-proxy-token"
+                    type="password"
+                    class="ml-input ml-mono"
+                    autocomplete="off"
+                  />
+                  <button
+                    id="ml-proxy-token-gen-btn"
+                    type="button"
+                    class="ml-btn ml-btn-secondary ml-btn-sm"
+                  >${L('生成', 'Generate')}</button>
+                </div>
               </div>
 
               <div id="ml-offline-row" class="ml-setting-row is-stacked ${authMode === 'offline' ? '' : 'is-hidden'}">
@@ -1092,10 +1195,25 @@ export function createLauncherView(
 
     const serverAddrInput = root.querySelector<HTMLInputElement>('#ml-server-address')!;
     const proxyModeSelect = root.querySelector<HTMLSelectElement>('#ml-proxy-mode')!;
+    const proxyQuickstartEl = root.querySelector<HTMLElement>('#ml-proxy-quickstart')!;
+    const proxyModeTabBtns = Array.from(
+      root.querySelectorAll<HTMLButtonElement>('[data-proxy-mode-tab]'),
+    );
+    const proxyPlatBtns = Array.from(
+      root.querySelectorAll<HTMLButtonElement>('[data-proxy-plat]'),
+    );
+    const proxyCmdCodeEl = root.querySelector<HTMLElement>('#ml-proxy-cmd-code')!;
+    const proxyCmdCopyBtn = root.querySelector<HTMLButtonElement>('#ml-proxy-cmd-copy')!;
+    const proxyCopySwap = root.querySelector<HTMLElement>('#ml-proxy-copy-swap')!;
+    const proxyCopyLabel = root.querySelector<HTMLElement>('#ml-proxy-copy-label')!;
+    const proxyCmdHintEl = root.querySelector<HTMLElement>('#ml-proxy-cmd-hint')!;
     const proxyUrlRow = root.querySelector<HTMLElement>('#ml-proxy-url-row')!;
     const proxyTokenRow = root.querySelector<HTMLElement>('#ml-proxy-token-row')!;
     const proxyUrlInput = root.querySelector<HTMLInputElement>('#ml-proxy-url')!;
+    const proxyTestBtn = root.querySelector<HTMLButtonElement>('#ml-proxy-test-btn')!;
+    const proxyStatusEl = root.querySelector<HTMLElement>('#ml-proxy-status')!;
     const proxyTokenInput = root.querySelector<HTMLInputElement>('#ml-proxy-token')!;
+    const proxyTokenGenBtn = root.querySelector<HTMLButtonElement>('#ml-proxy-token-gen-btn')!;
     const offlineUsernameInput = root.querySelector<HTMLInputElement>('#ml-offline-username')!;
 
     // EULA Modal elements
@@ -1158,10 +1276,162 @@ export function createLauncherView(
       );
     };
 
+    const getCurrentProxyCommand = (): string =>
+      buildProxyOneLiner({
+        platform: proxyPlatform,
+        mode: proxyQuickMode,
+        origin: window.location.origin,
+        token: network.proxyToken,
+        port: extractLocalProxyPort(network.proxyUrl),
+      });
+
+    const renderProxyStatus = (): void => {
+      proxyStatusEl.classList.remove('is-ok', 'is-warn', 'is-error', 'is-checking', 'is-hidden');
+      if (proxyHealth.status === 'idle') {
+        proxyStatusEl.textContent = '';
+        proxyStatusEl.classList.add('is-hidden');
+        return;
+      }
+      if (proxyHealth.status === 'checking') {
+        proxyStatusEl.textContent = L('接続を確認中...', 'Checking connection...');
+        proxyStatusEl.classList.add('is-checking');
+        return;
+      }
+      if (proxyHealth.status === 'ok') {
+        const scope =
+          proxyHealth.mode === 'fixed-target'
+            ? proxyHealth.allowedServers[0] || 'fixed'
+            : proxyHealth.allowedServers.join(', ');
+        proxyStatusEl.textContent = L(
+          `接続 OK · ${scope} · 接続中 ${proxyHealth.activeConnections}`,
+          `Connected · ${scope} · ${proxyHealth.activeConnections} active`,
+        );
+        proxyStatusEl.classList.add('is-ok');
+        return;
+      }
+      if (proxyHealth.status === 'token_mismatch') {
+        proxyStatusEl.textContent = L(
+          'プロキシは稼働中ですが、トークンが一致しません。',
+          'Proxy is reachable, but the token does not match.',
+        );
+        proxyStatusEl.classList.add('is-warn');
+        return;
+      }
+      proxyStatusEl.textContent = L(
+        'プロキシに接続できません。上のコマンドを実行して起動してください。',
+        'Could not reach proxy. Run the command above to start it.',
+      );
+      proxyStatusEl.classList.add('is-error');
+    };
+
+    const runProxyHealthCheck = async (quiet = false): Promise<ProxyHealthResult> => {
+      proxyCheckAbort?.abort();
+      const ac = new AbortController();
+      proxyCheckAbort = ac;
+      if (!quiet) {
+        proxyHealth = { status: 'checking' };
+        proxyTestBtn.disabled = true;
+        renderProxyStatus();
+      }
+      const res = await checkProxyHealth(network.proxyUrl, network.proxyToken, ac.signal);
+      if (proxyCheckAbort === ac) {
+        proxyCheckAbort = null;
+      }
+      if (ac.signal.aborted) {
+        return res;
+      }
+      proxyTestBtn.disabled = isBusy;
+      if (res.status === 'ok') {
+        if (!network.proxyUrl.trim()) {
+          network.proxyUrl = res.proxyUrl;
+          proxyUrlInput.value = res.proxyUrl;
+          saveNetworkSettings(network);
+        }
+        proxyHealth = res;
+        renderProxyStatus();
+      } else if (res.status === 'token_mismatch') {
+        proxyHealth = res;
+        renderProxyStatus();
+      } else if (!quiet) {
+        proxyHealth = res;
+        renderProxyStatus();
+      }
+      return res;
+    };
+
+    const startLocalProxyAutoDetect = (): void => {
+      stopProxyPolling();
+      if (
+        !settingsOpen ||
+        activeSettingsTab !== 'multiplayer' ||
+        network.proxyMode !== 'custom' ||
+        proxyQuickMode !== 'local'
+      ) {
+        return;
+      }
+      const targetUrl = network.proxyUrl.trim() || DEFAULT_LOCAL_PROXY_URL;
+      if (!isLoopbackProxyUrl(targetUrl)) return;
+
+      const tick = (): void => {
+        if (
+          !settingsOpen ||
+          activeSettingsTab !== 'multiplayer' ||
+          network.proxyMode !== 'custom' ||
+          proxyQuickMode !== 'local'
+        ) {
+          stopProxyPolling();
+          return;
+        }
+        proxyPollAttempts++;
+        void runProxyHealthCheck(true).then((res) => {
+          if (res.status === 'ok' || res.status === 'token_mismatch') {
+            stopProxyPolling();
+            if (res.status === 'ok') {
+              showToast(L('ローカルプロキシを検出しました', 'Local proxy detected'));
+            }
+            return;
+          }
+          if (proxyPollAttempts >= 15) {
+            stopProxyPolling();
+            return;
+          }
+          proxyPollTimer = window.setTimeout(tick, 2000);
+        });
+      };
+
+      proxyPollTimer = window.setTimeout(tick, 1500);
+    };
+
     const syncNetworkUI = (): void => {
       const isCustom = network.proxyMode === 'custom';
+      proxyQuickstartEl.classList.toggle('is-hidden', !isCustom);
       proxyUrlRow.classList.toggle('is-hidden', !isCustom);
       proxyTokenRow.classList.toggle('is-hidden', !isCustom);
+
+      if (isCustom) {
+        for (const btn of proxyModeTabBtns) {
+          const active = btn.dataset.proxyModeTab === proxyQuickMode;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+        for (const btn of proxyPlatBtns) {
+          const active = btn.dataset.proxyPlat === proxyPlatform;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+        proxyCmdCodeEl.textContent = getCurrentProxyCommand();
+        proxyCmdHintEl.textContent =
+          proxyQuickMode === 'tunnel'
+            ? L(
+                '起動後に表示される接続 URL を開くと wss:// とトークンが自動設定されます（cloudflared 未導入時は自動取得・Node.js 18+ 必須）。',
+                'Open the printed URL after launch to auto-fill wss:// and token (downloads cloudflared automatically; requires Node.js 18+).',
+              )
+            : L(
+                'Node.js 18 以上が必要です。ターミナルで実行すると自動で接続を検出します。',
+                'Requires Node.js 18+. Run in your terminal and the launcher will auto-detect it.',
+              );
+        renderProxyStatus();
+      }
     };
 
     const syncAllUI = (): void => {
@@ -1301,7 +1571,9 @@ export function createLauncherView(
       serverAddrInput.disabled = isBusy;
       proxyModeSelect.disabled = isBusy;
       proxyUrlInput.disabled = isBusy;
+      proxyTestBtn.disabled = isBusy || proxyHealth.status === 'checking';
       proxyTokenInput.disabled = isBusy;
+      proxyTokenGenBtn.disabled = isBusy;
       offlineUsernameInput.disabled = isBusy;
 
       // EULA status
@@ -1334,12 +1606,20 @@ export function createLauncherView(
       for (const [k, panel] of Object.entries(tabPanels) as Array<[SettingsTab, HTMLElement]>) {
         panel.classList.toggle('is-hidden', k !== tab);
       }
+      if (tab === 'multiplayer' && settingsOpen && network.proxyMode === 'custom') {
+        const probeUrl = network.proxyUrl.trim() || DEFAULT_LOCAL_PROXY_URL;
+        if (isLoopbackProxyUrl(probeUrl)) {
+          void runProxyHealthCheck(true);
+        }
+      } else {
+        stopProxyPolling();
+      }
     };
 
     const openSettingsModal = (tab: SettingsTab = activeSettingsTab): void => {
       lastTriggerEl = document.activeElement as HTMLElement | null;
-      setActiveSettingsTab(tab);
       settingsOpen = true;
+      setActiveSettingsTab(tab);
       settingsBackdrop.classList.remove('is-hidden');
       settingsCloseBtn.focus();
     };
@@ -1347,6 +1627,7 @@ export function createLauncherView(
     const closeSettingsModal = (): void => {
       if (!settingsOpen) return;
       settingsOpen = false;
+      stopProxyPolling();
       settingsBackdrop.classList.add('is-hidden');
       lastTriggerEl?.focus();
       lastTriggerEl = null;
@@ -1687,19 +1968,114 @@ export function createLauncherView(
 
     proxyModeSelect.addEventListener('change', () => {
       network.proxyMode = proxyModeSelect.value === 'custom' ? 'custom' : 'direct';
+      proxyHealth = { status: 'idle' };
+      stopProxyPolling();
+      if (network.proxyMode === 'custom') {
+        if (!network.proxyUrl.trim()) {
+          network.proxyUrl = DEFAULT_LOCAL_PROXY_URL;
+          proxyUrlInput.value = network.proxyUrl;
+        }
+        if (!network.proxyToken.trim() && isLoopbackProxyUrl(network.proxyUrl)) {
+          network.proxyToken = generateProxyToken();
+          proxyTokenInput.value = network.proxyToken;
+        }
+      }
       saveNetworkSettings(network);
       syncAllUI();
+      if (network.proxyMode === 'custom' && isLoopbackProxyUrl(network.proxyUrl)) {
+        void runProxyHealthCheck(true);
+      }
+    });
+
+    for (const btn of proxyModeTabBtns) {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.proxyModeTab === 'tunnel' ? 'tunnel' : 'local';
+        proxyQuickMode = nextMode;
+        if (nextMode === 'local' && !network.proxyUrl.trim()) {
+          network.proxyUrl = DEFAULT_LOCAL_PROXY_URL;
+          proxyUrlInput.value = network.proxyUrl;
+          saveNetworkSettings(network);
+        }
+        syncNetworkUI();
+      });
+    }
+
+    for (const btn of proxyPlatBtns) {
+      btn.addEventListener('click', () => {
+        const nextPlat = btn.dataset.proxyPlat;
+        if (nextPlat === 'unix' || nextPlat === 'windows' || nextPlat === 'npx') {
+          proxyPlatform = nextPlat;
+          syncNetworkUI();
+        }
+      });
+    }
+
+    proxyCmdCopyBtn.addEventListener('click', () => {
+      const cmd = getCurrentProxyCommand();
+      const onCopied = (): void => {
+        proxyCopySwap.classList.add('is-swapped');
+        proxyCopyLabel.textContent = L('コピー済み', 'Copied');
+        showToast(L('プロキシ起動コマンドをコピーしました', 'Proxy command copied'));
+        window.setTimeout(() => {
+          proxyCopySwap.classList.remove('is-swapped');
+          proxyCopyLabel.textContent = L('コピー', 'Copy');
+        }, 1600);
+        if (proxyQuickMode === 'local') {
+          startLocalProxyAutoDetect();
+        }
+      };
+
+      const fallbackCopy = (): void => {
+        const ta = document.createElement('textarea');
+        ta.value = cmd;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          if (document.execCommand('copy')) {
+            onCopied();
+          }
+        } finally {
+          ta.remove();
+        }
+      };
+
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(cmd).then(onCopied, fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    });
+
+    proxyTestBtn.addEventListener('click', () => {
+      if (isBusy) return;
+      stopProxyPolling();
+      void runProxyHealthCheck(false);
+    });
+
+    proxyTokenGenBtn.addEventListener('click', () => {
+      if (isBusy) return;
+      network.proxyToken = generateProxyToken();
+      proxyTokenInput.value = network.proxyToken;
+      proxyHealth = { status: 'idle' };
+      saveNetworkSettings(network);
+      syncNetworkUI();
+      showToast(L('新しいトークンを生成しました', 'Generated a new proxy token'));
     });
 
     proxyUrlInput.addEventListener('input', () => {
       network.proxyUrl = proxyUrlInput.value.trim();
+      proxyHealth = { status: 'idle' };
       saveNetworkSettings(network);
       syncNetworkUI();
     });
 
     proxyTokenInput.addEventListener('input', () => {
       network.proxyToken = proxyTokenInput.value.trim();
+      proxyHealth = { status: 'idle' };
       saveNetworkSettings(network);
+      syncNetworkUI();
     });
 
     offlineUsernameInput.addEventListener('input', () => {
@@ -1794,6 +2170,9 @@ export function createLauncherView(
   };
 
   mount();
+  if (configuredProxyFromQuery) {
+    showToast(L('カスタムプロキシを設定しました', 'Custom proxy configured'));
+  }
 
   subscribeExtensionStatus((nextStatus) => {
     extStatus = nextStatus;

@@ -1281,6 +1281,186 @@ kbd {
   border-bottom: none;
 }
 
+/* Custom Proxy Quick-Start Card */
+.ml-proxy-quickstart {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--mona-border-subtle);
+  background: var(--mona-bg-subtle);
+}
+
+.ml-proxy-qs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ml-proxy-qs-title {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--mona-text-heading);
+}
+
+.ml-proxy-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--mona-border-subtle);
+  background: var(--mona-bg-floating);
+  gap: 2px;
+}
+
+.ml-proxy-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--mona-text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.ml-proxy-seg-btn.is-active {
+  background: var(--mona-primary-bg);
+  color: var(--mona-primary-fg);
+}
+
+.ml-proxy-seg-btn:focus-visible {
+  outline: 2px solid var(--mona-focus-ring);
+  outline-offset: 1px;
+}
+
+.ml-proxy-plat-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ml-proxy-plat-btn {
+  appearance: none;
+  border: 1px solid var(--mona-border-subtle);
+  background: var(--mona-bg-floating);
+  color: var(--mona-text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 140ms ease-out, color 140ms ease-out, background-color 140ms ease-out;
+}
+
+.ml-proxy-plat-btn.is-active {
+  border-color: var(--mona-border-control);
+  color: var(--mona-text-heading);
+  background: var(--mona-row-selected);
+}
+
+.ml-proxy-plat-btn:focus-visible {
+  outline: 2px solid var(--mona-focus-ring);
+  outline-offset: 1px;
+}
+
+.ml-proxy-cmd-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--mona-border-subtle);
+  background: var(--mona-control-bg);
+}
+
+.ml-proxy-cmd-code {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--mona-text-body);
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  user-select: all;
+}
+
+.ml-proxy-cmd-copy {
+  flex-shrink: 0;
+}
+
+.ml-proxy-cmd-hint {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--mona-text-secondary);
+  text-wrap: pretty;
+}
+
+.ml-input-with-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ml-input-with-action .ml-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ml-input-with-action .ml-btn {
+  flex-shrink: 0;
+}
+
+.ml-proxy-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--mona-border-subtle);
+  background: var(--mona-bg-subtle);
+  color: var(--mona-text-secondary);
+}
+
+.ml-proxy-status.is-ok {
+  border-color: transparent;
+  background: var(--mona-success-bg);
+  color: var(--mona-success-fg);
+}
+
+.ml-proxy-status.is-warn {
+  border-color: transparent;
+  background: var(--mona-warning-bg);
+  color: var(--mona-warning-fg);
+}
+
+.ml-proxy-status.is-error {
+  border-color: transparent;
+  background: var(--mona-danger-bg);
+  color: var(--mona-danger-fg);
+}
+
+.ml-proxy-status.is-checking {
+  color: var(--mona-text-secondary);
+}
+
 /* EULA standalone fallback gate */
 .ml-eula-wrap {
   max-width: 720px;

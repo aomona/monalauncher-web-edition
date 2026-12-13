@@ -76,16 +76,69 @@ server {
 
 ---
 
-## 4. 自前 WS↔TCP プロキシで通常サーバーへ接続する方法
+## 4. 自前 WS↔TCP プロキシで通常サーバーへ接続する方法（ワンコマンド起動）
 
-WebSocket Mod が入っていない既存の Minecraft サーバー（Hypixel や通常のバニラ / Paper サーバー等）に接続したい場合、ユーザー自身が PC やサーバー上でスタンドアロンプロキシ [scripts/ws-tcp-proxy.mjs](file:///Users/aobahibino/Documents/ChatGPT/mineweb/scripts/ws-tcp-proxy.mjs) を起動して接続できます（DNS `_minecraft._tcp` SRV レコード解決にも対応しています）。
+WebSocket Mod が入っていない既存の Minecraft サーバー（Hypixel や通常のバニラ / Paper サーバー等）に接続したい場合、Node.js 18 以上があれば **ワンコマンド** でスタンドアロン WS↔TCP プロキシを起動できます（DNS `_minecraft._tcp` SRV レコード解決・サーバーリソースパックの `/http-proxy` 中継・ブラウザ `Origin` 制限に対応）。
 
-### 自分の PC で起動する例（`wss://` 証明書不要）
+### 自分の PC で起動する（`wss://` 証明書不要）
+
+#### macOS / Linux
 ```bash
-# 例: Hypixel や一般公開サーバーへの接続を自分専用プロキシで許可
-node scripts/ws-tcp-proxy.mjs --allow "hypixel.net:25565,*.hypixel.net:25565" --port 25566
+curl -fsSL https://monalauncher-web.lolipop-now.app/proxy.sh | sh
 ```
-ランチャーの `設定 → マルチプレイ`:
-- **マルチプレイ接続方式**: `カスタムプロキシ（自前 WS↔TCP）`
-- **カスタムプロキシ URL**: `ws://127.0.0.1:25566/mc-tcp`
+
+#### Windows (PowerShell)
+```powershell
+irm https://monalauncher-web.lolipop-now.app/proxy.ps1 | iex
+```
+
+#### npx (`monalauncher-proxy`)
+```bash
+npx -y monalauncher-proxy
+```
+
+起動すると `ws://127.0.0.1:25566/mc-tcp` で待ち受け、クリックするだけでランチャーのカスタムプロキシ設定を自動入力する URL もコンソールに表示されます。
+ランチャーの `設定 → マルチプレイ → 接続方式: カスタムプロキシ (WS↔TCP)` を選ぶと、トークン込みのワンコマンドコピーと接続確認・自動検出も利用できます。
+
 （※同一マシン上の `ws://127.0.0.1` は HTTPS サイトからもブラウザでそのまま接続可能です。）
+
+### 外部公開モード（`--tunnel` で自動 `wss://`・別端末やフレンド共有向け）
+
+Cloudflare Quick Tunnel (`cloudflared`) を使い、ドメインや証明書なしで即座に `wss://*.trycloudflare.com/mc-tcp` を発行します。ランダムな認証トークンが自動生成され、`cloudflared` が未導入の場合は自動的にダウンロードされます。
+
+```bash
+# macOS / Linux
+curl -fsSL https://monalauncher-web.lolipop-now.app/proxy.sh | sh -s -- --tunnel
+
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://monalauncher-web.lolipop-now.app/proxy.ps1))) --tunnel
+
+# npx
+npx -y monalauncher-proxy --tunnel
+```
+
+起動後に表示される `https://monalauncher-web.lolipop-now.app/?proxy=wss%3A%2F%2F...&token=...` を開くと、`wss://` URL とトークンが自動設定されます。
+
+### 接続先を制限する例（`--allow` / `--target`）
+
+```bash
+# 特定サーバーのみ固定転送
+npx -y monalauncher-proxy play.example.com:25565
+
+# 許可ドメインを絞って起動（リポジトリ内スクリプトで直接実行する場合）
+node scripts/ws-tcp-proxy.mjs --allow "hypixel.net:25565,*.hypixel.net:25565" --token auto --port 25566
+```
+
+### 主なオプション
+
+| オプション | 説明 |
+| :--- | :--- |
+| `--allow <list>` | 許可サーバー一覧（デフォルト: `*`） |
+| `--target <host:port>` | 固定宛先モード（指定した Minecraft サーバーのみへ転送） |
+| `--port <port>` | 待ち受けポート（デフォルト: `25566`） |
+| `--host <bindHost>` | バインドアドレス（デフォルト: `127.0.0.1`） |
+| `--token <secret>` | 認証トークン（`auto` でランダム生成、`--tunnel` や非ループバック時は自動有効） |
+| `--no-token` | トークン認証を明示的に無効化 |
+| `--origin <list>` | 許可するブラウザ `Origin`（デフォルト: MonaLauncher Web + `localhost`、`*` で全許可） |
+| `--tunnel` | Cloudflare Quick Tunnel で `wss://` を自動発行 |
+| `--open` | 起動後に接続設定済み URL をブラウザで自動オープン |
