@@ -450,7 +450,7 @@ export class WasmModuleBuilder {
     return idx;
   }
 
-  build(): Uint8Array {
+  build(options?: { importSharedMemory?: boolean }): Uint8Array {
     const out = new ByteBuf(4096);
     // Magic + Version 1
     out.bytes([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -483,19 +483,24 @@ export class WasmModuleBuilder {
     }
     out.section(1, typeSec);
 
+    if (options?.importSharedMemory) {
+      const imports = new ByteBuf(32);
+      imports.uleb(1).str('env').str('memory').u8(2); // memory import
+      imports.u8(3).uleb(this.initialPages).uleb(this.maxPages); // shared, bounded
+      out.section(2, imports);
+    }
+
     // Section 3: Function
     const funcSec = new ByteBuf(64);
     funcSec.uleb(funcTypeIndices.length);
     for (const ti of funcTypeIndices) funcSec.uleb(ti);
     out.section(3, funcSec);
 
-    // Section 5: Memory (1 memory, exported as 'memory')
-    const memSec = new ByteBuf(16);
-    memSec.uleb(1);
-    memSec.u8(0x01); // has max
-    memSec.uleb(this.initialPages);
-    memSec.uleb(this.maxPages);
-    out.section(5, memSec);
+    if (!options?.importSharedMemory) {
+      const memSec = new ByteBuf(16);
+      memSec.uleb(1).u8(1).uleb(this.initialPages).uleb(this.maxPages);
+      out.section(5, memSec);
+    }
 
     // Section 7: Export
     const expSec = new ByteBuf(256);

@@ -125,13 +125,13 @@ function findZipEocdOffset(bytes: Uint8Array): number {
 }
 
 /**
- * Extracts a single UTF-8 text entry from a standard ZIP/JAR archive using EOCD + Central Directory.
+ * Extracts a single binary entry from a standard ZIP/JAR archive using EOCD + Central Directory.
  * Supports compression method 0 (STORED) and 8 (DEFLATED).
  */
-export async function extractZipEntryText(
+export async function extractZipEntry(
   bytes: Uint8Array,
   entryName: string,
-): Promise<string | null> {
+): Promise<Uint8Array | null> {
   if (bytes.byteLength < 22) return null;
   const targetName = entryName.replace(/^\/+/, '');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -175,7 +175,7 @@ export async function extractZipEntryText(
 
     const compressedSlice = bytes.subarray(dataStart, dataEnd);
     if (method === 0) {
-      return decoder.decode(compressedSlice);
+      return compressedSlice;
     }
     if (method === 8) {
       if (typeof DecompressionStream === 'undefined') {
@@ -185,12 +185,17 @@ export async function extractZipEntryText(
         .stream()
         .pipeThrough(new DecompressionStream('deflate-raw'));
       const inflated = new Uint8Array(await new Response(stream).arrayBuffer());
-      return decoder.decode(inflated);
+      return inflated;
     }
     return null;
   }
 
   return null;
+}
+
+export async function extractZipEntryText(bytes: Uint8Array, entryName: string): Promise<string | null> {
+  const entry = await extractZipEntry(bytes, entryName);
+  return entry && new TextDecoder().decode(entry);
 }
 
 function stripMeta(rec: StoredModRecord): StoredModMeta {

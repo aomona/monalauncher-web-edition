@@ -21,6 +21,7 @@ import {
   SAB_VOL_MAX_FLOATS,
   SAB_VOL_VALS_FLOAT_OFFSET,
 } from '../natives/perlin.ts';
+import { createSectionRunner, SAB_OP_JAVA_UNPACK, type SectionSlot } from './sectionJobs.ts';
 import { createWasmKernelBackend, type WasmKernelBackend } from './kernels.ts';
 
 export const SAB_WAIT_TIMEOUT_MS = 2000;
@@ -35,6 +36,7 @@ export function runSabComputeLoop(
   dataSab: SharedArrayBuffer,
   workerIndex: number,
   backendOverride?: WasmKernelBackend,
+  section?: SectionSlot,
 ): void {
   const ctrl = new Int32Array(ctrlSab);
   const dataI32 = new Int32Array(dataSab);
@@ -48,8 +50,10 @@ export function runSabComputeLoop(
   const gridOutView = dataF32.subarray(SAB_PERLIN_OUT_FLOAT_OFFSET);
 
   let backend: WasmKernelBackend;
+  let runSection: ReturnType<typeof createSectionRunner> | undefined;
   try {
     backend = backendOverride ?? createWasmKernelBackend();
+    if (section) runSection = createSectionRunner(section);
   } catch {
     Atomics.store(ctrl, base, SAB_STATE_ERROR);
     Atomics.notify(ctrl, base, 1);
@@ -66,7 +70,9 @@ export function runSabComputeLoop(
     if (state === SAB_STATE_BUSY) {
       try {
         const op = Atomics.load(ctrl, base + 1);
-        if (op === SAB_OP_PERLIN_GRID) {
+        if (op === SAB_OP_JAVA_UNPACK && runSection) {
+          runSection(Atomics.load(ctrl, base + 2), Atomics.load(ctrl, base + 3));
+        } else if (op === SAB_OP_PERLIN_GRID) {
           const start = Atomics.load(ctrl, base + 2);
           const end = Atomics.load(ctrl, base + 3);
           const count = end - start;

@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "mineweb_visibility",
+  "version": "1.0.0",
+  "name": "MineWeb Section Visibility",
+  "environment": "client",
+  "mixins": ["mineweb_visibility.mixins.json"]
+}

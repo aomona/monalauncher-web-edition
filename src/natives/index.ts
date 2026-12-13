@@ -60,6 +60,8 @@ export function createAllWebNatives(host: MineWebCanvasHost): NativeRegistry {
   }
 
   return {
+    Java_dev_mineweb_visibility_VisibilityBridge_resolve: (_lib, cells) =>
+      host.computePool?.sections?.visibility?.resolve(cells) ?? -1,
     ...glNatives,
     ...webgpuNatives,
     ...shaderNatives,

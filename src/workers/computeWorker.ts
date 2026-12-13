@@ -1,8 +1,10 @@
 import { decodeImageBytes } from '../natives/imageDecode';
 import { createWasmKernelBackend, type WasmKernelBackend } from '../wasm/kernels';
 import { runSabComputeLoop } from '../wasm/sabDispatch';
+import type { SectionSlot } from '../wasm/sectionJobs';
 
 interface InitSabMsg {
+  section?: SectionSlot;
   type: 'initSab';
   ctrlSab: SharedArrayBuffer;
   dataSab: SharedArrayBuffer;
@@ -54,7 +56,7 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
         workerIndex: msg.workerIndex,
         backend: backend.kind,
       });
-      runSabComputeLoop(msg.ctrlSab, msg.dataSab, msg.workerIndex, backend);
+      runSabComputeLoop(msg.ctrlSab, msg.dataSab, msg.workerIndex, backend, msg.section);
       return;
     }
 

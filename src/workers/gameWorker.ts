@@ -7,6 +7,8 @@ import {
 import { L, setLocale } from '../i18n';
 import { runMinecraftRuntime } from '../launcher/boot';
 import { installConsoleLogCapture } from '../launcher/logCapture';
+import { extractZipEntry } from '../mods/store';
+import { compileUnpack, STORAGE_CLASS } from '../wasm/javaUnpack';
 import { ensureStorageReady } from '../mojang/cache';
 import type {
   AudioOutputDeviceInfo,
@@ -239,7 +241,17 @@ async function startRuntimeInWorker(config: WorkerLaunchConfig): Promise<void> {
       );
       const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
       const workerCount = Math.max(2, Math.min(4, hw >= 8 ? 3 : 2));
-      computePool = createComputePool({ workerCount, enableSab });
+      const unpack = enableSab && new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
+        ? await extractZipEntry(config.bundle.clientJar.bytes, STORAGE_CLASS + '.class')
+            .then(bytes => bytes && compileUnpack(bytes))
+            .catch(() => null)
+        : null;
+      computePool = createComputePool({
+        workerCount, enableSab, unpack: unpack?.module,
+        enableVisibility: config.loader === 'fabric' && Boolean(config.fabric) &&
+          new URLSearchParams(config.pageUrlSearch).get('sectionVisibility') === '1',
+      });
+      if (computePool.sections) Object.assign(globalThis, { __mwSections: computePool.sections });
     } catch {
       computePool = undefined;
     }

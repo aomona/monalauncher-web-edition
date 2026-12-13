@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.mineweb.visibility.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["VisGraphMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

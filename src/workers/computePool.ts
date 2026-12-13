@@ -15,6 +15,7 @@ import {
 import { unpackShaderIr } from '../natives/shader';
 import { translateIrToWgsl, type WgslTranslationResult } from '../natives/wgsl';
 import { createWasmKernelBackend, type ComputeBackendKind, type WasmKernelBackend } from '../wasm/kernels';
+import { createSectionQueue, createSectionSlot, type SectionSlot } from '../wasm/sectionJobs';
 import { dispatchSabVolumeSync, SAB_WAIT_TIMEOUT_MS } from '../wasm/sabDispatch';
 
 export interface ComputePoolStats {
@@ -30,6 +31,7 @@ export interface ComputePoolStats {
 }
 
 export interface ComputePool {
+  sections?: ReturnType<typeof createSectionQueue>;
   decodeImage(bytes: Uint8Array, desiredComp: number, transferInput?: boolean): Promise<DecodedImageResult>;
   translateWgsl(
     irBytes: Int8Array,
@@ -97,6 +99,8 @@ export function createComputePool(options?: {
   workerCount?: number;
   sabWorkerCount?: number;
   enableSab?: boolean;
+  unpack?: WebAssembly.Module;
+  enableVisibility?: boolean;
 }): ComputePool {
   const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
   const requestedCount = options?.workerCount ?? Math.max(2, Math.min(4, hw - 2));
@@ -181,6 +185,7 @@ export function createComputePool(options?: {
     typeof Atomics.wait === 'function' &&
     typeof document === 'undefined';
 
+  const slots: SectionSlot[] = [];
   if (allowSab) {
     try {
       const ctrlSab = new SharedArrayBuffer(defaultSabCount * SAB_CTRL_STRIDE * 4);
@@ -199,8 +204,10 @@ export function createComputePool(options?: {
             Atomics.notify(sabCtrl, wIdx * SAB_CTRL_STRIDE, 1);
           }
         };
-        sw.postMessage({ type: 'initSab', ctrlSab, dataSab, workerIndex: wIdx });
         sabWorkers.push(sw);
+        const section = options?.unpack && createSectionSlot(options.unpack, options.enableVisibility);
+        if (section) slots.push(section);
+        sw.postMessage({ type: 'initSab', ctrlSab, dataSab, workerIndex: wIdx, section });
       }
       sabReady = sabWorkers.length > 0;
     } catch {
@@ -261,6 +268,7 @@ export function createComputePool(options?: {
   }
 
   return {
+    sections: sabCtrl && slots.length ? createSectionQueue(sabCtrl, slots) : undefined,
     async decodeImage(bytes: Uint8Array, desiredComp: number, transferInput = false): Promise<DecodedImageResult> {
       if (!terminated && asyncWorkers.length > 0) {
         try {

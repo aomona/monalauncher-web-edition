@@ -11,7 +11,7 @@ const webgpuVanillaDir = join(root, 'java-shim', 'webgpu-vanilla');
 const webgpuFabricDir = join(root, 'java-shim', 'webgpu-fabric');
 const webgpuFabricResources = join(webgpuFabricDir, 'resources');
 const compatFabricDir = join(root, 'java-shim', 'compat-fabric');
-const compatFabricResources = join(compatFabricDir, 'resources');
+const visibilityFabricDir = join(root, 'java-shim', 'visibility-fabric');
 const compatVanillaDir = join(root, 'java-shim', 'compat-vanilla');
 
 const buildDir = join(root, 'java-shim', 'build');
@@ -20,6 +20,7 @@ const gameShimOutJar = join(root, 'public', 'mineweb-game-shim.jar');
 const webgpuVanillaOutJar = join(root, 'public', 'mineweb-webgpu-shim.jar');
 const webgpuFabricOutJar = join(root, 'public', 'mineweb-webgpu-fabric.jar');
 const compatFabricOutJar = join(root, 'public', 'mineweb-compat-fabric.jar');
+const visibilityOutJar = join(root, 'public', 'mineweb-visibility-fabric.jar');
 const compatVanillaOutJar = join(root, 'public', 'mineweb-compat-vanilla.jar');
 
 function collectJavaFiles(dir) {
@@ -53,11 +54,9 @@ const vanillaClasses = join(workRoot, 'webgpu-vanilla');
 const fabricClasses = join(workRoot, 'webgpu-fabric');
 const vanillaStage = join(workRoot, 'stage-vanilla');
 const fabricStage = join(workRoot, 'stage-fabric');
-const compatClasses = join(workRoot, 'compat-fabric');
-const compatStage = join(workRoot, 'stage-compat');
 const compatVanillaClasses = join(workRoot, 'compat-vanilla');
 
-for (const d of [stubClasses, webgpuClasses, vanillaClasses, fabricClasses, vanillaStage, fabricStage, compatClasses, compatStage, compatVanillaClasses]) {
+for (const d of [stubClasses, webgpuClasses, vanillaClasses, fabricClasses, vanillaStage, fabricStage, compatVanillaClasses]) {
   mkdirSync(d, { recursive: true });
 }
 
@@ -138,26 +137,19 @@ try {
     }
   }
 
-  const compatFiles = collectJavaFiles(compatFabricDir).filter((f) => !f.startsWith(compatFabricResources));
-  if (compatFiles.length > 0) {
-    execFileSync(
-      'javac',
-      [
-        '--release',
-        '21',
-        '-cp',
-        [buildDir, stubClasses].join(delimiter),
-        '-d',
-        compatClasses,
-        ...compatFiles,
-      ],
-      { stdio: 'inherit' },
-    );
-    cpSync(compatClasses, compatStage, { recursive: true });
-    if (existsSync(compatFabricResources)) {
-      cpSync(compatFabricResources, compatStage, { recursive: true });
-    }
-    execFileSync('jar', ['cf', compatFabricOutJar, '-C', compatStage, '.'], { stdio: 'inherit' });
+  for (const [source, output] of [
+    [compatFabricDir, compatFabricOutJar],
+    [visibilityFabricDir, visibilityOutJar],
+  ]) {
+    const classes = mkdtempSync(join(workRoot, 'fabric-mod-'));
+    const resources = join(source, 'resources');
+    const files = collectJavaFiles(source).filter(f => !f.startsWith(resources));
+    execFileSync('javac', [
+      '--release', '21', '-cp', [buildDir, stubClasses].join(delimiter),
+      '-d', classes, ...files,
+    ], { stdio: 'inherit' });
+    cpSync(resources, classes, { recursive: true });
+    execFileSync('jar', ['cf', output, '-C', classes, '.'], { stdio: 'inherit' });
   }
 
   const compatVanillaFiles = collectJavaFiles(compatVanillaDir);
@@ -182,5 +174,5 @@ try {
 }
 
 console.log(
-  `Built ${outJar}, ${gameShimOutJar}, ${webgpuVanillaOutJar}, ${webgpuFabricOutJar}, ${compatFabricOutJar}, and ${compatVanillaOutJar} from ${javaFiles.length} base Java sources.`,
+  `Built ${outJar}, ${gameShimOutJar}, ${webgpuVanillaOutJar}, ${webgpuFabricOutJar}, ${compatFabricOutJar}, ${visibilityOutJar}, and ${compatVanillaOutJar} from ${javaFiles.length} base Java sources.`,
 );
