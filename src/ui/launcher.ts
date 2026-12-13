@@ -1044,6 +1044,20 @@ export function createLauncherView(
                       Server Mod JAR
                     </a>
                   </div>
+                  <div class="ml-setting-row" style="border:none;padding:4px 0;">
+                    <div>
+                      <div class="ml-setting-label">WebSocket Plugin (Calcite)</div>
+                      <div class="ml-muted">${L('plugins/ へ配置し calcite.properties の trusted-plugins=monalauncher-ws を設定します。', 'Place in plugins/ and add trusted-plugins=monalauncher-ws to calcite.properties.')}</div>
+                    </div>
+                    <a
+                      id="ml-calcite-plugin-download"
+                      href="/monalauncher-ws-calcite.calcite"
+                      download="monalauncher-ws.calcite"
+                      class="ml-btn ml-btn-secondary ml-btn-sm"
+                    >
+                      Calcite Plugin
+                    </a>
+                  </div>
                 </div>
               </details>
             </div>

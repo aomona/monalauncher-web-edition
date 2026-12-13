@@ -32,11 +32,14 @@ MonaLauncher Web Edition は標準 **RFC 6455 WebSocket** の **Binary フレー
 | Text フレーム (`0x1`) | 非対応（サーバー側・クライアント側ともに `1003 Unsupported Data` で切断推奨） |
 | Java Edition 認証 | Microsoft ログインはランチャー側拡張機能経由で Minecraft `accessToken` を取得済み。ゲーム内サーバー認証 (`sessionserver.mojang.com`) もクライアント側 CheerpJ JVM から拡張機能経由で直接通信するため、`online-mode=true` の正規サーバーにそのまま参加できます。 |
 
-### Fabric 26.4 / Paper / Velocity での実装ガイド
+### Fabric 26.4 / Calcite / Paper / Velocity での実装ガイド
 
 1. **Fabric 26.4（バンドル済みサーバー Mod）**:
    - [server-mod/fabric-26.4/](file:///Users/aobahibino/Documents/ChatGPT/mineweb/server-mod/fabric-26.4) に含まれる `monalauncher-ws-server-fabric-26.4.jar` をサーバーの `mods/` に配置するだけで利用できます。
-2. **Paper / Spigot / Velocity プラグインとして独自実装する場合**:
+2. **Calcite（バンドル済みネイティブプラグイン）**:
+   - [server-mod/calcite/](file:///Users/aobahibino/Documents/ChatGPT/mineweb/server-mod/calcite) からビルドされる `monalauncher-ws-calcite.calcite`（Linux / macOS / Windows の x64・ARM64 全 6 ターゲット収録）を Calcite の `plugins/monalauncher-ws.calcite` へ配置し、`calcite.properties` に `trusted-plugins=monalauncher-ws` を追記します。
+   - 初回起動時に `plugins/monalauncher-ws/config.toml` が生成され、デフォルトでポート `25566` で WebSocket（および通常 TCP）を受け付けて Calcite へ中継します。Calcite を `127.0.0.1:25566`・プラグインを `25565` に設定すれば単一ポート運用や `require_wss = true` による厳格なリバースプロキシ専用運用も可能です。
+3. **Paper / Spigot / Velocity プラグインとして独自実装する場合**:
    - Netty の `ChannelPipeline`（Minecraft の接続初期化処理、`timeout` ハンドラの直後・`legacy_query` の前）に `ChannelDuplexHandler` を先頭挿入します。
    - 受信最初の 1〜4 バイトが ASCII `"GET "` と一致しない場合は蓄積バイトを `ctx.fireChannelRead(...)` して即座に自身をパイプラインから `remove(this)` します（通常の Java 版クライアントに一切影響しません）。
    - `"GET "` で始まる HTTP リクエストを受信したら `Upgrade: websocket` / `Sec-WebSocket-Key` を検証して `101 Switching Protocols`（または Netty の WebSocket ハンドシェイカ/コーデック）へ切り替え、以降の WebSocket Binary フレームのアンマスク済みバイト列を下流パイプラインへ流し、下流から返る `ByteBuf` を Binary フレームで包んでクライアントへ送信します。

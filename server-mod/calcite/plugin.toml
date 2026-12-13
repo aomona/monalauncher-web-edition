@@ -1,0 +1,4 @@
+id = "monalauncher-ws"
+name = "MonaLauncher WebSocket Bridge"
+version = "1.0.0"
+api_version = "1.0"

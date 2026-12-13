@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "pnpm run build:ext && pnpm run build:shim && pnpm run build:server-mod && pnpm run build:proxy && tsc && vite build",
+    "build": "pnpm run build:ext && pnpm run build:shim && pnpm run build:server-mod && pnpm run build:calcite-plugin && pnpm run build:proxy && tsc && vite build",
     "build:web": "pnpm run build",
     "deploy": "pnpm run deploy:web",
     "deploy:web": "pnpm run build && node -e \"const fs=require('fs'),os=require('os'),path=require('path'),{execFileSync}=require('child_process');const d=fs.mkdtempSync(path.join(os.tmpdir(),'monalauncher-dist-'));try{fs.cpSync('dist',d,{recursive:true});fs.rmSync(path.join(d,'_headers'),{force:true});execFileSync('npx',['-y','lolipop','deploy','--project','01M96FS9HTTQQXC40K4T7XJEWM','--dir',d],{stdio:'inherit'});}finally{fs.rmSync(d,{recursive:true,force:true});}\"",
@@ -15,6 +15,7 @@
     "build:ext": "node scripts/build-extension.mjs",
     "build:shim": "node scripts/build-shim.mjs",
     "build:server-mod": "node scripts/build-server-mod.mjs",
+    "build:calcite-plugin": "node scripts/build-calcite-plugin.mjs",
     "build:proxy": "node scripts/build-proxy.mjs",
     "verify:shim": "python3 scripts/verify_shim_signatures.py"
   },
