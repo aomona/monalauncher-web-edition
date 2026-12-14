@@ -1331,6 +1331,128 @@ const CHEERPJ_CALLSITE_EXPORTS_PATCHED =
   'Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetVolatile:aMV,' +
   'Java_java_lang_invoke_MethodHandleNatives_clearCallSiteContext:function(){},';
 
+/**
+ * Fix CheerpJ 5.0 ldc/ldc_w (sv) ignoring CONSTANT_MethodType (tag 16) and
+ * CONSTANT_MethodHandle (tag 15). Java 25 MethodHandleProxies.asInterfaceInstance
+ * (used by Fabric Loader for Class::method entrypoints such as fabric-networking-api-v1)
+ * emits `ldc CONSTANT_MethodType` inside hidden proxy constructors; without this patch
+ * CheerpJ leaves the operand stack slot null and throws NullPointerException in
+ * MethodHandle.asType(null).
+ */
+const CHEERPJ_LDC_AV_TARGET = 'case 3:f=nm;break;';
+const CHEERPJ_LDC_AV_PATCHED = 'case 3:f=nm;break;case 4:f=__mwCacheLdcCont;break;';
+const CHEERPJ_LDC_SV_HEAD_TARGET = 'function sv(y,z,B,E,H,K,M,U){';
+const CHEERPJ_LDC_SV_HEAD_PATCHED =
+  'var __mwLdcMhTmp=new Map();' +
+  'function __mwCacheLdcCont(c,a){' +
+  'if(c.a!==null){__mwLdcMhTmp.set(c.a,a);return null;}' +
+  'if((c.pc|0)!==0){var sp=ay(),tmp=-16+sp|0;P(tmp);var g=gw(a)|0;HEAP32[tmp>>2]=g;HEAP32[4+tmp>>2]=8;fK(c.pc|0,c.o|0,tmp)|0;P(sp);}' +
+  'return null;}' +
+  'function __mwResolveMethodType(B,E,R,U,stk,descPtr,contFrame){' +
+  'var clsArrType=aB(R,1063208|0)|0;var ptypes=[];ptypes.E=clsArrType;' +
+  'var descObj=56+stk|0;cQ(descObj,descPtr);' +
+  'var it=32+stk|0;dE(it,descObj);var end=8+stk|0;dH(end,descObj);' +
+  'var endPos=HEAP32[8+end>>2]|0;var tok=stk|0;var pos=HEAP32[8+it>>2]|0;var retCls=0;' +
+  'while(1){' +
+  'if((pos|0)===(endPos|0)){if((HEAP8[18+it>>0]&255)===(HEAP8[18+end>>0]&255)){' +
+  'ptypes.__proto__=T.a43;var mtMethod=wI(R,U)|0;if((mtMethod|0)===0)return {s:1,v:null};' +
+  'if((retCls|0)===0)return {s:0,v:null};' +
+  'var retSlot=HEAP32[188+retCls>>2]|0;var retMirror=B.a3[0+retSlot|0];' +
+  'var fnSlot=HEAP32[20+mtMethod>>2]|0;var fn=Q.a2.a3[0+fnSlot|0];' +
+  'var resObj={r:null,e:null};try{resObj.r=fn(retMirror,ptypes,1,contFrame);}catch(e){resObj.e=e;}' +
+  'if(resObj.e!==null){gt(resObj.e);return {s:1,v:null};}' +
+  'return {s:0,v:resObj.r};}}' +
+  'var tagCh=HEAP8[16+it>>0]|0;gc(tok,it);' +
+  'var clsPtr=wO(B,E|0,tagCh,tok,U)|0;if((clsPtr|0)===0)return {s:1,v:null};' +
+  'var isRet=HEAP8[17+it>>0]|0;' +
+  'if((isRet&255)!==0){retCls=clsPtr;}else{var pSlot=HEAP32[188+clsPtr>>2]|0;ptypes.push(B.a3[0+pSlot|0]);}' +
+  'if((pos|0)===(HEAP32[4+it>>2]|0)){HEAP8[18+it>>0]=1;continue;}' +
+  'var base=HEAP32[it>>2]|0;var ch=HEAP8[base+pos|0]|0;var curK,curH;' +
+  'a:while(1){curK=ch;curH=pos;while(1){' +
+  'if((((curK<<24>>24)-59|0)^17)+1>>>0<2){' +
+  'if((curK&255)===41){pos=curH+1|0;ch=HEAP8[base+pos|0]|0;isRet=1;continue a;}' +
+  'HEAP8[17+it>>0]=isRet;HEAP32[12+it>>2]=pos;HEAP8[16+it>>0]=ch;' +
+  'while(1){curH=curH+1|0;if((HEAP8[base+curH|0]&255)!==59)continue;break;}}' +
+  'else{if((curK&255)===91){curH=curH+1|0;curK=HEAP8[base+curH|0]|0;continue;}' +
+  'HEAP8[17+it>>0]=isRet;HEAP32[12+it>>2]=pos;HEAP8[16+it>>0]=ch;}break;}break;}' +
+  'pos=curH+1|0;HEAP32[8+it>>2]=pos;}}' +
+  'function __mwLdcResolve(y,z,B,E,K,M,U,cf,n,tag){' +
+  'var sp=ay(),stk=-112+sp|0;P(stk);' +
+  'U.pc=(M<<1)-1|0;U.o=z;' +
+  'var R=B.a29|0;var descPtr=80+stk|0;var cpTmp=104+stk|0;' +
+  'var cacheFrame={p:U,f:4,pc:E|0,a:null,o:K|0};' +
+  'if(tag===16){' +
+  'bq(descPtr,cf|0,(HEAP8[1+n>>0]<<8)|HEAP8[2+n>>0]);' +
+  'var mtRes=__mwResolveMethodType(B,E|0,R,U,stk,descPtr,cacheFrame);' +
+  'if(mtRes.s!==0){P(sp);return -65543|0;}' +
+  'var g16=gw(mtRes.v)|0;HEAP32[cpTmp>>2]=g16;HEAP32[4+cpTmp>>2]=8;fK(E|0,K|0,cpTmp)|0;' +
+  'y[0+z|0]=mtRes.v;P(sp);return 0|0;}' +
+  'var refKind=HEAP8[1+n>>0]&255;var refIdx=(HEAP8[2+n>>0]<<8)|HEAP8[3+n>>0];' +
+  'var cpTab=HEAP32[12+cf>>2]>>2|0;var rawBase=HEAP32[cf>>2]|0;' +
+  'var refPtr=rawBase+(HEAP32[cpTab+(refIdx-1|0)|0]|0)|0;' +
+  'var clsIdx=(HEAP8[1+refPtr>>0]<<8)|HEAP8[2+refPtr>>0];' +
+  'var natIdx=(HEAP8[3+refPtr>>0]<<8)|HEAP8[4+refPtr>>0];' +
+  'var clsEntry=rawBase+(HEAP32[cpTab+(clsIdx-1|0)|0]|0)|0;' +
+  'var natEntry=rawBase+(HEAP32[cpTab+(natIdx-1|0)|0]|0)|0;' +
+  'var ownerPtr=88+stk|0;var namePtr=96+stk|0;' +
+  'bq(ownerPtr,cf|0,(HEAP8[1+clsEntry>>0]<<8)|HEAP8[2+clsEntry>>0]);' +
+  'bq(namePtr,cf|0,(HEAP8[1+natEntry>>0]<<8)|HEAP8[2+natEntry>>0]);' +
+  'bq(descPtr,cf|0,(HEAP8[3+natEntry>>0]<<8)|HEAP8[4+natEntry>>0]);' +
+  'if((HEAP32[188+E>>2]|0)===0)cF(T,B,E|0);' +
+  'var ldrIdx=HEAP32[192+E>>2]|0;var defcPtr=0;' +
+  'if((HEAP8[HEAP32[ownerPtr>>2]>>0]&255)===91){' +
+  'defcPtr=wO(B,E|0,91,ownerPtr,U)|0;if((defcPtr|0)===0){P(sp);return -65543|0;}}' +
+  'else{defcPtr=cE(R,ownerPtr,ldrIdx)|0;' +
+  'if((defcPtr|0)===0){var ldrObj=(ldrIdx|0)!==0?B.a3[0+ldrIdx|0]:null;aZ({p:U,f:19,pc:0,a:[aT(ownerPtr),ldrObj],o:0});P(sp);return -65543|0;}' +
+  'if((HEAP16[142+defcPtr>>1]&65535)===0){aZ({p:U,f:1,pc:1,a:null,o:defcPtr|0});P(sp);return -65543|0;}' +
+  'if((HEAP32[188+defcPtr>>2]|0)===0)cF(T,B,defcPtr|0);}' +
+  'var mhnCls=aB(R,1062672|0)|0;' +
+  'if((mhnCls|0)===0){aZ({p:U,f:19,pc:0,a:["java/lang/invoke/MethodHandleNatives",null],o:0});P(sp);return -65543|0;}' +
+  'if((HEAP16[142+mhnCls>>1]&65535)<2){aZ({p:U,f:1,pc:2,a:null,o:mhnCls|0});P(sp);return -65543|0;}' +
+  'var typeObj=null;' +
+  'if(refKind<5){' +
+  'var fCh=HEAP8[HEAP32[descPtr>>2]>>0]|0;var fCls=wO(B,E|0,fCh,descPtr,U)|0;' +
+  'if((fCls|0)===0){P(sp);return -65543|0;}' +
+  'typeObj=B.a3[0+(HEAP32[188+fCls>>2]|0)|0];}' +
+  'else{' +
+  'var tmpKey=(E|0)+":"+(K|0);' +
+  'if(__mwLdcMhTmp.has(tmpKey)){typeObj=__mwLdcMhTmp.get(tmpKey);__mwLdcMhTmp.delete(tmpKey);}' +
+  'else{var mtCont={p:U,f:4,pc:0,a:tmpKey,o:0};' +
+  'var mtRes2=__mwResolveMethodType(B,E|0,R,U,stk,descPtr,mtCont);' +
+  'if(mtRes2.s!==0){P(sp);return -65543|0;}typeObj=mtRes2.v;}}' +
+  'var linkMethod=bi(mhnCls,1062564|0,1063100|0)|0;' +
+  'var callerMirror=B.a3[0+(HEAP32[188+E>>2]|0)|0];' +
+  'var defcMirror=B.a3[0+(HEAP32[188+defcPtr>>2]|0)|0];' +
+  'var nameStr=gj(B,namePtr);' +
+  'var linkFn=Q.a2.a3[0+(HEAP32[20+linkMethod>>2]|0)|0];' +
+  'var linkRes={r:null,e:null};' +
+  'try{linkRes.r=linkFn(callerMirror,refKind,defcMirror,nameStr,typeObj,cacheFrame);}catch(e){linkRes.e=e;}' +
+  'if(linkRes.e!==null){gt(linkRes.e);P(sp);return -65543|0;}' +
+  'var g15=gw(linkRes.r)|0;HEAP32[cpTmp>>2]=g15;HEAP32[4+cpTmp>>2]=8;fK(E|0,K|0,cpTmp)|0;' +
+  'y[0+z|0]=linkRes.r;P(sp);return 0|0;}' +
+  'function sv(y,z,B,E,H,K,M,U){';
+const CHEERPJ_LDC_SV_TAIL_TARGET = 'else{a=-1;}}cA(h);}else{a=0;}cA(t);P(j);return a|0;}';
+const CHEERPJ_LDC_SV_TAIL_PATCHED =
+  'else{a=-1;}}cA(h);}else if((h&255)===16||(h&255)===15){a=__mwLdcResolve(y,z,B,E|0,K,M,U,a|0,n|0,h&255)|0;}else{a=0;}cA(t);P(j);return a|0;}';
+
+const CHEERPJ_NSME_DETAIL_TARGET =
+  'if((a|0)===-2){f=Q.a2;f=kt(f,(aB(f.a29|0,1062168|0)|0)|0);T.a16=f;aZ(l);a=0|0;}';
+const CHEERPJ_NSME_DETAIL_PATCHED =
+  'if((a|0)===-2){f=Q.a2;var _nsRt=f;f=kt(f,(aB(f.a29|0,1062168|0)|0)|0);' +
+  'var _nsp=ay(),_nst=-64+_nsp|0,_ncfOpen=0;P(_nst);' +
+  'try{var _ncf=48+_nst|0;cx(_ncf,p|0);_ncfOpen=1;var _nfp=HEAP32[_ncf>>2]|0;' +
+  'if(_nfp!==0){var _ncp=HEAP32[12+_nfp>>2]>>2|0,_nrb=HEAP32[_nfp>>2]|0,_nep=_nrb+(HEAP32[_ncp+(n-1|0)|0]|0)|0;' +
+  'var _nci=(HEAP8[1+_nep>>0]<<8)|HEAP8[2+_nep>>0],_nni=(HEAP8[3+_nep>>0]<<8)|HEAP8[4+_nep>>0];' +
+  'var _nce=_nrb+(HEAP32[_ncp+(_nci-1|0)|0]|0)|0,_nne=_nrb+(HEAP32[_ncp+(_nni-1|0)|0]|0)|0;' +
+  'var _ns1=40+_nst|0,_ns2=32+_nst|0,_ns3=24+_nst|0;' +
+  'bq(_ns1,_nfp,(HEAP8[1+_nce>>0]<<8)|HEAP8[2+_nce>>0]);' +
+  'bq(_ns2,_nfp,(HEAP8[1+_nne>>0]<<8)|HEAP8[2+_nne>>0]);' +
+  'bq(_ns3,_nfp,(HEAP8[3+_nne>>0]<<8)|HEAP8[4+_nne>>0]);' +
+  'var _nmsg=aT(_ns1)+"."+aT(_ns2)+aT(_ns3);cA(_ncf);_ncfOpen=0;' +
+  'var _nvec=8+_nst|0,_nsr=_nst|0;eB(_nvec,_nmsg);bJ(_nsr,_nvec);var _njm=gj(_nsRt,_nsr);aY(_nvec);' +
+  'if(_nsRt.a28[12])_nsRt.a28[12].detailMessage(f,_njm);console.error("[MineWeb] NoSuchMethodError:",_nmsg);}}' +
+  'catch(_ne){}finally{if(_ncfOpen)cA(48+_nst|0);P(_nsp);}T.a16=f;aZ(l);a=0|0;}';
+
 const CHEERPJ_EXT_FETCH_TARGET =
   'c=aly;a=fetch(f,{method:r,body:p,headers:a}).then(c);return a;}';
 const CHEERPJ_EXT_FETCH_PATCHED =
@@ -1387,6 +1509,8 @@ interface CheerpJPatchReport {
   unsafeSubwordCas: boolean;
   unsafeCompareAndExchangeInt: boolean;
   callSiteTarget: boolean;
+  ldcConstResolve: boolean;
+  nsmeDetail: boolean;
   mojangExtFetch: boolean;
   syscallEnosys: boolean;
   stackFrameJava25: boolean;
@@ -1795,6 +1919,22 @@ export function patchCheerpJRuntimeSource(
       .replace(CHEERPJ_CALLSITE_EXPORTS_TARGET, CHEERPJ_CALLSITE_EXPORTS_PATCHED);
   }
 
+  const ldcConstResolve =
+    code.includes(CHEERPJ_LDC_AV_TARGET) &&
+    code.includes(CHEERPJ_LDC_SV_HEAD_TARGET) &&
+    code.includes(CHEERPJ_LDC_SV_TAIL_TARGET);
+  if (ldcConstResolve) {
+    code = code
+      .replace(CHEERPJ_LDC_AV_TARGET, CHEERPJ_LDC_AV_PATCHED)
+      .replace(CHEERPJ_LDC_SV_HEAD_TARGET, CHEERPJ_LDC_SV_HEAD_PATCHED)
+      .replace(CHEERPJ_LDC_SV_TAIL_TARGET, CHEERPJ_LDC_SV_TAIL_PATCHED);
+  }
+
+  const nsmeDetail = code.includes(CHEERPJ_NSME_DETAIL_TARGET);
+  if (nsmeDetail) {
+    code = code.replace(CHEERPJ_NSME_DETAIL_TARGET, CHEERPJ_NSME_DETAIL_PATCHED);
+  }
+
   const mojangExtFetch = code.includes(CHEERPJ_EXT_FETCH_TARGET);
   if (mojangExtFetch) {
     code = code.replace(CHEERPJ_EXT_FETCH_TARGET, CHEERPJ_EXT_FETCH_PATCHED);
@@ -1860,6 +2000,8 @@ export function patchCheerpJRuntimeSource(
     unsafeSubwordCas,
     unsafeCompareAndExchangeInt,
     callSiteTarget,
+    ldcConstResolve,
+    nsmeDetail,
     mojangExtFetch,
     syscallEnosys,
     stackFrameJava25,
@@ -2037,7 +2179,7 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
         `zkKeys=${report.zkKeys}, irCache=${report.irCache}, mhFast=${report.mhFast}[vh=${report.vhCount}], aMPFast=${report.aMPFast}, g9Cache=${report.g9Cache}, unsafeArrFast=${report.unsafeArrFast}, jgFast=${report.jgFast}, jitOpt=${report.jitOpt}, ` +
         `ifaceVtableJit=${report.ifaceVtableJit}, mathIntrinsics=${report.mathIntrinsics}, ` +
         `bgPreempt=${report.bgPreempt}, rdtFast=${report.rdtFast}, renderPrio=${report.renderPrio}, schedNoRaf=${report.schedNoRaf}, ` +
-        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
+        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, nsmeDetail=${report.nsmeDetail}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
       console.info(patchMsg);
       onLog?.({
         timestamp: Date.now(),

@@ -471,3 +471,168 @@ test('patchCheerpJRuntimeSource implements setCallSiteTargetNormal/Volatile and 
   assert.equal(site.f3, 'sub');
   assert.equal(sp, 2048);
 });
+
+test('patchCheerpJRuntimeSource resolves ldc CONSTANT_MethodType sync & async and populates NSME detail', () => {
+  const sample =
+    'function aV(c,a){var f=null;switch((c.f)|0){case 3:f=nm;break;default:debugger;;}return f(c,a);}' +
+    'function sv(y,z,B,E,H,K,M,U){var j=0,t=0,a=0,n=0,h=0;if(false){else{a=-1;}}cA(h);}else{a=0;}cA(t);P(j);return a|0;}' +
+    'function aAx(r,p,n,l){var f=null,a=-2;if((a|0)===-2){f=Q.a2;f=kt(f,(aB(f.a29|0,1062168|0)|0)|0);T.a16=f;aZ(l);a=0|0;}}';
+
+  const report = patchCheerpJRuntimeSource(sample, false);
+  assert.equal(report.ldcConstResolve, true);
+  assert.equal(report.nsmeDetail, true);
+  assert.ok(report.code.includes('case 4:f=__mwCacheLdcCont;break;'));
+  assert.ok(report.code.includes('__mwLdcResolve(y,z,B,E|0,K,M,U,a|0,n|0,h&255)'));
+  assert.ok(report.code.includes('[MineWeb] NoSuchMethodError:'));
+
+  // Extract __mwCacheLdcCont, __mwResolveMethodType, and __mwLdcResolve and run behavioral checks
+  const helperStart = report.code.indexOf('var __mwLdcMhTmp=new Map();');
+  const helperEnd = report.code.indexOf('function sv(y,z,B,E,H,K,M,U){');
+  assert.ok(helperStart >= 0 && helperEnd > helperStart);
+  const helperSrc = report.code.slice(helperStart, helperEnd);
+
+  const mem = new ArrayBuffer(8192);
+  const HEAP8 = new Uint8Array(mem);
+  const HEAP16 = new Uint16Array(mem);
+  const HEAP32 = new Int32Array(mem);
+  let sp = 4096;
+
+  // Place descriptor "()V" at offset 200 and "(I)Ljava/lang/String;" at offset 220
+  const writeAscii = (off, str) => {
+    for (let i = 0; i < str.length; i++) HEAP8[off + i] = str.charCodeAt(i);
+    return { off, len: str.length };
+  };
+  const dVoid = writeAscii(200, '()V');
+  const dIntStr = writeAscii(220, '(I)Ljava/lang/String;');
+  const utf8ByIdx = new Map([
+    [10, dVoid],
+    [11, dIntStr],
+  ]);
+
+  // CP entry for tag 16 at offset 300 (descIdx=10) and offset 310 (descIdx=11)
+  HEAP8[300] = 16; HEAP8[301] = 0; HEAP8[302] = 10;
+  HEAP8[310] = 16; HEAP8[311] = 0; HEAP8[312] = 11;
+
+  // Fake ClassInfo mirrors (188 + clsPtr -> slot in B.a3)
+  const CLS_VOID = 1000;
+  const CLS_INT = 1200;
+  const CLS_STR = 1400;
+  const MT_METHOD = 1600;
+  HEAP32[(188 + CLS_VOID) >> 2] = 1;
+  HEAP32[(188 + CLS_INT) >> 2] = 2;
+  HEAP32[(188 + CLS_STR) >> 2] = 3;
+  HEAP32[(20 + MT_METHOD) >> 2] = 4;
+
+  const cachedCp = new Map();
+  const gwObjects = [];
+  let pendingCont = null;
+  let forceAsync = false;
+
+  const a3 = [
+    null,
+    'void.class',
+    'int.class',
+    'String.class',
+    (retMirror, ptypes, trusted, cont) => {
+      assert.equal(trusted, 1);
+      const mt = { ret: retMirror, params: Array.from(ptypes) };
+      if (forceAsync) {
+        pendingCont = { cont, result: mt };
+        throw 'CheerpJContinue';
+      }
+      return mt;
+    },
+  ];
+  const B = { a29: 500, a3 };
+  const Q = { a2: B };
+  const T = { a43: Array.prototype };
+
+  const helpers = new Function(
+    'HEAP8', 'HEAP16', 'HEAP32', 'ay', 'P', 'aB', 'bq', 'cQ', 'dE', 'dH', 'gc', 'wO', 'wI', 'gt', 'gw', 'fK', 'Q', 'T',
+    `${helperSrc}\nreturn { __mwLdcResolve, __mwCacheLdcCont };`,
+  )(
+    HEAP8, HEAP16, HEAP32,
+    () => sp,
+    (v) => { sp = v; },
+    () => 99,
+    (dst, _cf, idx) => {
+      const e = utf8ByIdx.get(idx);
+      HEAP32[dst >> 2] = e.off;
+      HEAP32[(4 + dst) >> 2] = e.len;
+    },
+    (descObj, descPtr) => {
+      HEAP32[descObj >> 2] = HEAP32[descPtr >> 2];
+      HEAP32[(4 + descObj) >> 2] = HEAP32[(4 + descPtr) >> 2];
+    },
+    (it, descObj) => {
+      const base = HEAP32[descObj >> 2];
+      const len = HEAP32[(4 + descObj) >> 2];
+      HEAP32[it >> 2] = base;
+      HEAP32[(4 + it) >> 2] = len;
+      HEAP8[18 + it] = 0;
+      // Start at index 1 (past '(')
+      let pos = 1;
+      let isRet = 0;
+      if (HEAP8[base + pos] === 41) { pos++; isRet = 1; }
+      const tag = HEAP8[base + pos];
+      HEAP8[17 + it] = isRet;
+      HEAP32[(12 + it) >> 2] = pos;
+      HEAP8[16 + it] = tag;
+      let endTok = pos;
+      if (tag === 76) { while (HEAP8[base + endTok] !== 59) endTok++; }
+      HEAP32[(8 + it) >> 2] = endTok + 1;
+    },
+    (end, descObj) => {
+      HEAP32[(8 + end) >> 2] = HEAP32[(4 + descObj) >> 2];
+      HEAP8[18 + end] = 1;
+    },
+    (tok, it) => {
+      const base = HEAP32[it >> 2];
+      const start = HEAP32[(12 + it) >> 2];
+      const next = HEAP32[(8 + it) >> 2];
+      HEAP32[tok >> 2] = base + start;
+      HEAP32[(4 + tok) >> 2] = next - start;
+    },
+    (_B, _E, tagCh) => {
+      if (tagCh === 86) return CLS_VOID;
+      if (tagCh === 73) return CLS_INT;
+      if (tagCh === 76) return CLS_STR;
+      return 0;
+    },
+    () => MT_METHOD,
+    (e) => { if (e !== 'CheerpJContinue') throw e; },
+    (obj) => { gwObjects.push(obj); return gwObjects.length; },
+    (E, K, tmp) => {
+      cachedCp.set(`${E}:${K}`, { gwIdx: HEAP32[tmp >> 2], type: HEAP32[(4 + tmp) >> 2] });
+      return 0;
+    },
+    Q, T,
+  );
+
+  // 1) Synchronous ldc CONSTANT_MethodType "()V"
+  const stack = [null, null];
+  const frame = { pc: 0, o: 0 };
+  const rc1 = helpers.__mwLdcResolve(stack, 1, B, 777, 10, 6, frame, 50, 300, 16);
+  assert.equal(rc1, 0);
+  assert.deepEqual(stack[1], { ret: 'void.class', params: [] });
+  assert.equal(cachedCp.get('777:10')?.type, 8);
+  assert.equal(sp, 4096);
+
+  // 2) Asynchronous ldc CONSTANT_MethodType "(I)Ljava/lang/String;" -> suspends then caches via __mwCacheLdcCont
+  forceAsync = true;
+  const frame2 = { pc: 0, o: 0 };
+  const rc2 = helpers.__mwLdcResolve(stack, 0, B, 777, 11, 10, frame2, 50, 310, 16);
+  assert.equal(rc2, -65543);
+  assert.equal(frame2.pc, (10 << 1) - 1);
+  assert.equal(frame2.o, 0);
+  assert.equal(sp, 4096);
+  assert.ok(pendingCont);
+  assert.equal(pendingCont.cont.f, 4);
+  assert.equal(pendingCont.cont.p, frame2);
+  const contRet = helpers.__mwCacheLdcCont(pendingCont.cont, pendingCont.result);
+  assert.equal(contRet, null);
+  const cachedEntry = cachedCp.get('777:11');
+  assert.equal(cachedEntry?.type, 8);
+  assert.deepEqual(gwObjects[cachedEntry.gwIdx - 1], { ret: 'String.class', params: ['int.class'] });
+  assert.equal(sp, 4096);
+});
