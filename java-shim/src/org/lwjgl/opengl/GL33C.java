@@ -1102,6 +1102,11 @@ public final class GL33C {
         }
 
         static Bytes from(long address, int length) {
+            if (MemoryUtil.isDirectAddress(address)) {
+                byte[] copy = new byte[length];
+                MemoryUtil.copyDirectToArray(address, copy, 0, length);
+                return new Bytes(copy, 0, length);
+            }
             return new Bytes(MemoryArena.slab(address), MemoryArena.offset(address), length);
         }
     }

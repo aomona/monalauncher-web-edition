@@ -2,6 +2,7 @@ package org.lwjgl.system;
 
 import org.lwjgl.PointerBuffer;
 
+import java.lang.reflect.Field;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.nio.*;
@@ -11,8 +12,14 @@ import java.util.Arrays;
 
 public final class MemoryUtil {
     public static final long NULL = 0;
+    private static final long DIRECT_ADDR_TAG = 1L << 52;
+    private static final long DIRECT_ADDR_MASK = DIRECT_ADDR_TAG - 1L;
     private static final ByteOrder NATIVE_ORDER = ByteOrder.nativeOrder();
     private static final boolean LITTLE_ENDIAN = NATIVE_ORDER == ByteOrder.LITTLE_ENDIAN;
+    @SuppressWarnings("removal")
+    private static final sun.misc.Unsafe UNSAFE = initUnsafe();
+    private static final long BUFFER_ADDRESS_OFFSET = initBufferAddressOffset(UNSAFE);
+    private static final long BYTE_ARRAY_BASE_OFFSET = UNSAFE != null ? UNSAFE.arrayBaseOffset(byte[].class) : 0L;
     public static final int ARRAY_TLC_SIZE = Configuration.ARRAY_TLC_SIZE.get(8192);
     static final ThreadLocal<byte[]> ARRAY_TLC_BYTE = ThreadLocal.withInitial(() -> new byte[ARRAY_TLC_SIZE]);
     static final ThreadLocal<char[]> ARRAY_TLC_CHAR = ThreadLocal.withInitial(() -> new char[ARRAY_TLC_SIZE]);
@@ -31,6 +38,52 @@ public final class MemoryUtil {
     };
 
     private MemoryUtil() {}
+
+    @SuppressWarnings("removal")
+    private static sun.misc.Unsafe initUnsafe() {
+        try {
+            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            return (sun.misc.Unsafe) f.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings({"removal", "deprecation"})
+    private static long initBufferAddressOffset(sun.misc.Unsafe unsafe) {
+        if (unsafe == null) {
+            return -1L;
+        }
+        try {
+            Field f = Buffer.class.getDeclaredField("address");
+            return unsafe.objectFieldOffset(f);
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    public static boolean isDirectAddress(long addr) {
+        return (addr & DIRECT_ADDR_TAG) != 0L;
+    }
+
+    public static void copyDirectToArray(long directAddr, byte[] dst, int dstOffset, int length) {
+        if (length <= 0) return;
+        if (UNSAFE == null) {
+            throw new IllegalStateException("Unsafe unavailable for direct buffer access");
+        }
+        UNSAFE.copyMemory(null, directAddr & DIRECT_ADDR_MASK, dst, BYTE_ARRAY_BASE_OFFSET + dstOffset, length);
+    }
+
+    private static long directBaseAddressOrZero(Buffer view) {
+        if (view != null && view.isDirect() && UNSAFE != null && BUFFER_ADDRESS_OFFSET >= 0L) {
+            long raw = UNSAFE.getLong(view, BUFFER_ADDRESS_OFFSET);
+            if (raw != 0L) {
+                return DIRECT_ADDR_TAG | (raw & DIRECT_ADDR_MASK);
+            }
+        }
+        return 0L;
+    }
 
     static final class LazyInit {
         static final MemoryAllocator ALLOCATOR_IMPL = MemoryUtil.ALLOCATOR;
@@ -164,7 +217,15 @@ public final class MemoryUtil {
                 return addr;
             }
         }
-        return baseAddressFromViews(view);
+        long viewAddr = baseAddressFromViewsOrZero(view);
+        if (viewAddr != 0L) {
+            return viewAddr;
+        }
+        long directAddr = directBaseAddressOrZero(view);
+        if (directAddr != 0L) {
+            return directAddr;
+        }
+        throw new IllegalArgumentException("Buffer is not backed by the native arena");
     }
 
     private static long baseAddressFromViewsOrZero(Buffer view) {
@@ -193,14 +254,6 @@ public final class MemoryUtil {
             }
             idx = (idx + 1) & mask;
         }
-    }
-
-    private static long baseAddressFromViews(Buffer view) {
-        long addr = baseAddressFromViewsOrZero(view);
-        if (addr == 0L) {
-            throw new IllegalArgumentException("Buffer is not backed by the native arena");
-        }
-        return addr;
     }
 
     public static long memAddressOrNull(ByteBuffer view) {
@@ -357,8 +410,25 @@ public final class MemoryUtil {
     }
     public static void memCopy(long src, long dst, long size) {
         if (size == 0) return;
-        System.arraycopy(MemoryArena.slab(src), MemoryArena.offset(src),
-            MemoryArena.slab(dst), MemoryArena.offset(dst), Math.toIntExact(size));
+        boolean srcDirect = isDirectAddress(src);
+        boolean dstDirect = isDirectAddress(dst);
+        if (!srcDirect && !dstDirect) {
+            System.arraycopy(MemoryArena.slab(src), MemoryArena.offset(src),
+                MemoryArena.slab(dst), MemoryArena.offset(dst), Math.toIntExact(size));
+            return;
+        }
+        if (UNSAFE == null) {
+            throw new IllegalStateException("Unsafe unavailable for direct buffer copy");
+        }
+        if (srcDirect && dstDirect) {
+            UNSAFE.copyMemory(null, src & DIRECT_ADDR_MASK, null, dst & DIRECT_ADDR_MASK, size);
+        } else if (srcDirect) {
+            UNSAFE.copyMemory(null, src & DIRECT_ADDR_MASK,
+                MemoryArena.slab(dst), BYTE_ARRAY_BASE_OFFSET + MemoryArena.offset(dst), size);
+        } else {
+            UNSAFE.copyMemory(MemoryArena.slab(src), BYTE_ARRAY_BASE_OFFSET + MemoryArena.offset(src),
+                null, dst & DIRECT_ADDR_MASK, size);
+        }
     }
     public static void memCopy(ByteBuffer src, ByteBuffer dst) {
         if (src.hasArray() && dst.hasArray()) {
@@ -376,14 +446,29 @@ public final class MemoryUtil {
     }
     public static void memSet(long addr, int value, long bytes) {
         if (bytes == 0) return;
+        if (isDirectAddress(addr)) {
+            UNSAFE.setMemory(null, addr & DIRECT_ADDR_MASK, bytes, (byte) value);
+            return;
+        }
         int offset = MemoryArena.offset(addr);
         Arrays.fill(MemoryArena.slab(addr), offset, Math.addExact(offset, Math.toIntExact(bytes)), (byte) value);
     }
     public static void memSet(CustomBuffer<?> buffer, int value) {
         memSet(buffer.address(), value, (long) buffer.remaining() * buffer.sizeof());
     }
-    public static byte memGetByte(long addr) { return MemoryArena.slab(addr)[MemoryArena.offset(addr)]; }
+    public static byte memGetByte(long addr) {
+        if (isDirectAddress(addr)) {
+            return (byte) UNSAFE.getByte(addr & DIRECT_ADDR_MASK);
+        }
+        return MemoryArena.slab(addr)[MemoryArena.offset(addr)];
+    }
     public static short memGetShort(long addr) {
+        if (isDirectAddress(addr)) {
+            long raw = addr & DIRECT_ADDR_MASK;
+            int b0 = UNSAFE.getByte(raw) & 0xFF;
+            int b1 = UNSAFE.getByte(raw + 1L) & 0xFF;
+            return LITTLE_ENDIAN ? (short) (b0 | (b1 << 8)) : (short) ((b0 << 8) | b1);
+        }
         byte[] s = MemoryArena.slab(addr);
         int o = MemoryArena.offset(addr);
         return LITTLE_ENDIAN
@@ -391,6 +476,19 @@ public final class MemoryUtil {
             : (short) ((s[o] << 8) | (s[o + 1] & 0xFF));
     }
     public static int memGetInt(long addr) {
+        if (isDirectAddress(addr)) {
+            long raw = addr & DIRECT_ADDR_MASK;
+            if ((raw & 3L) == 0L) {
+                return UNSAFE.getInt(raw);
+            }
+            int b0 = UNSAFE.getByte(raw) & 0xFF;
+            int b1 = UNSAFE.getByte(raw + 1L) & 0xFF;
+            int b2 = UNSAFE.getByte(raw + 2L) & 0xFF;
+            int b3 = UNSAFE.getByte(raw + 3L) & 0xFF;
+            return LITTLE_ENDIAN
+                ? (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+                : ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+        }
         byte[] s = MemoryArena.slab(addr);
         int o = MemoryArena.offset(addr);
         return LITTLE_ENDIAN
@@ -398,7 +496,15 @@ public final class MemoryUtil {
             : (s[o] << 24) | ((s[o + 1] & 0xFF) << 16) | ((s[o + 2] & 0xFF) << 8) | (s[o + 3] & 0xFF);
     }
     public static float memGetFloat(long addr) { return Float.intBitsToFloat(memGetInt(addr)); }
+    public static double memGetDouble(long addr) { return Double.longBitsToDouble(memGetLong(addr)); }
     public static long memGetLong(long addr) {
+        if (isDirectAddress(addr)) {
+            int lo = memGetInt(addr);
+            int hi = memGetInt(addr + 4L);
+            return LITTLE_ENDIAN
+                ? ((lo & 0xFFFFFFFFL) | ((long) hi << 32))
+                : (((long) lo << 32) | (hi & 0xFFFFFFFFL));
+        }
         byte[] s = MemoryArena.slab(addr);
         int o = MemoryArena.offset(addr);
         if (LITTLE_ENDIAN) {
@@ -422,8 +528,18 @@ public final class MemoryUtil {
     }
     public static long memGetCLong(long addr) { return memGetLong(addr); }
     public static long memGetAddress(long addr) { return memGetLong(addr); }
-    public static void memPutByte(long addr, byte value) { MemoryArena.slab(addr)[MemoryArena.offset(addr)] = value; }
+    public static void memPutByte(long addr, byte value) {
+        if (isDirectAddress(addr)) {
+            UNSAFE.putByte(addr & DIRECT_ADDR_MASK, value);
+            return;
+        }
+        MemoryArena.slab(addr)[MemoryArena.offset(addr)] = value;
+    }
     public static void memPutInt(long addr, int value) {
+        if (isDirectAddress(addr)) {
+            UNSAFE.putInt(addr & DIRECT_ADDR_MASK, value);
+            return;
+        }
         byte[] s = MemoryArena.slab(addr);
         int o = MemoryArena.offset(addr);
         if (LITTLE_ENDIAN) {
@@ -439,6 +555,10 @@ public final class MemoryUtil {
         }
     }
     public static void memPutLong(long addr, long value) {
+        if (isDirectAddress(addr)) {
+            UNSAFE.putLong(addr & DIRECT_ADDR_MASK, value);
+            return;
+        }
         byte[] s = MemoryArena.slab(addr);
         int o = MemoryArena.offset(addr);
         if (LITTLE_ENDIAN) {
@@ -464,6 +584,17 @@ public final class MemoryUtil {
     public static void memPutCLong(long addr, long value) { memPutLong(addr, value); }
     public static void memPutAddress(long addr, long value) { memPutLong(addr, value); }
     public static void memPutShort(long addr, short value) {
+        if (isDirectAddress(addr)) {
+            long raw = addr & DIRECT_ADDR_MASK;
+            if (LITTLE_ENDIAN) {
+                UNSAFE.putByte(raw, (byte) value);
+                UNSAFE.putByte(raw + 1L, (byte) (value >>> 8));
+            } else {
+                UNSAFE.putByte(raw, (byte) (value >>> 8));
+                UNSAFE.putByte(raw + 1L, (byte) value);
+            }
+            return;
+        }
         byte[] s = MemoryArena.slab(addr);
         int o = MemoryArena.offset(addr);
         if (LITTLE_ENDIAN) {
@@ -475,6 +606,7 @@ public final class MemoryUtil {
         }
     }
     public static void memPutFloat(long addr, float value) { memPutInt(addr, Float.floatToRawIntBits(value)); }
+    public static void memPutDouble(long addr, double value) { memPutLong(addr, Double.doubleToRawLongBits(value)); }
 
     public static String memASCII(long addr) { return decodeTerminated(addr, StandardCharsets.US_ASCII); }
     public static String memASCIISafe(long addr) { return addr == 0L ? null : decodeTerminated(addr, StandardCharsets.US_ASCII); }
@@ -498,6 +630,14 @@ public final class MemoryUtil {
     }
     private static String decodeTerminated(long addr, Charset charset) {
         if (addr == 0) return null;
+        if (isDirectAddress(addr)) {
+            long raw = addr & DIRECT_ADDR_MASK;
+            int len = 0;
+            while (UNSAFE.getByte(raw + len) != 0) len++;
+            byte[] copy = new byte[len];
+            if (len > 0) copyDirectToArray(addr, copy, 0, len);
+            return new String(copy, charset);
+        }
         byte[] slab = MemoryArena.slab(addr);
         int offset = MemoryArena.offset(addr);
         int end = offset;
@@ -505,7 +645,13 @@ public final class MemoryUtil {
         return new String(slab, offset, end - offset, charset);
     }
     private static String decode(long addr, int size, Charset charset) {
-        return addr == 0 ? null : new String(MemoryArena.slab(addr), MemoryArena.offset(addr), size, charset);
+        if (addr == 0) return null;
+        if (isDirectAddress(addr)) {
+            byte[] copy = new byte[size];
+            if (size > 0) copyDirectToArray(addr, copy, 0, size);
+            return new String(copy, charset);
+        }
+        return new String(MemoryArena.slab(addr), MemoryArena.offset(addr), size, charset);
     }
     private static String decode(ByteBuffer buffer, Charset charset) {
         if (buffer == null) return null;

@@ -88,7 +88,8 @@ public final class WebGpuRenderPass implements RenderPassBackend {
             return 0L;
         }
         try {
-            return MemoryUtil.memAddress(buf);
+            long addr = MemoryUtil.memAddress(buf);
+            return MemoryUtil.isDirectAddress(addr) ? 0L : addr;
         } catch (IllegalArgumentException ignored) {
             return 0L;
         }

@@ -17,7 +17,7 @@ public final class BufferUtils {
     private BufferUtils() {}
 
     public static ByteBuffer createByteBuffer(int capacity) {
-        return ByteBuffer.allocate(capacity).order(ByteOrder.nativeOrder());
+        return ByteBuffer.allocateDirect(capacity).order(ByteOrder.nativeOrder());
     }
 
     public static ShortBuffer createShortBuffer(int capacity) {
