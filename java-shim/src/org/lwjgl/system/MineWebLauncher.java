@@ -39,6 +39,24 @@ public final class MineWebLauncher {
         }
     }
 
+    /**
+     * Pre-link and initialize java.util.logging + System.Logger (LoggingProviderImpl$JULWrapper)
+     * while single-threaded before Fabric/Minecraft spawn concurrent VirtualThreads (e.g. ModMenu
+     * update checkers racing with XaeroLib during bootstrap), preventing CheerpJ concurrent
+     * bootstrap-class linking races on JULWrapper.
+     */
+    private static void preinitializeJdkLogging() {
+        try {
+            java.util.logging.Level info = java.util.logging.Level.INFO;
+            java.util.logging.Logger jul = java.util.logging.Logger.getLogger("mineweb");
+            jul.isLoggable(info);
+            System.Logger sysLogger = System.getLogger("mineweb");
+            sysLogger.isLoggable(System.Logger.Level.INFO);
+        } catch (Throwable t) {
+            System.out.println("[MineWebLauncher] preinitializeJdkLogging failed: " + t);
+        }
+    }
+
     private static final class BrowserDatagramSocketImpl extends DatagramSocketImpl {
         private static SocketException unsupportedUdp() {
             return new SocketException("UDP/Multicast sockets are not supported in browser");
@@ -445,6 +463,7 @@ public final class MineWebLauncher {
         ensureBrowserDefaultOptions(gameDir);
         ensureDefaultServerList(gameDir);
         installBrowserDatagramSocketFactory();
+        preinitializeJdkLogging();
         try {
             String targetMain = System.getProperty("mineweb.mainClass", "net.minecraft.client.main.Main");
             if (targetMain == null || targetMain.isBlank()) {
