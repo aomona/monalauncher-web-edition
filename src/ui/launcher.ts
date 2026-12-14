@@ -47,10 +47,15 @@ import {
   OPTIMIZATION_PACK_ESTIMATE_BYTES,
 } from '../mods/modrinth';
 import {
+  getDisabledOptimizationModSlugs,
   getStoredLoader,
+  isOptimizationModOverriddenByUser,
+  listMods,
   parseModLoader,
   setStoredLoader,
+  subscribeModsChange,
   type ModLoaderType,
+  type StoredModMeta,
 } from '../mods/store';
 import {
   acceptEula,
@@ -102,6 +107,7 @@ import {
   icoGlobe,
   icoLogOut,
   icoMoon,
+  icoPackage,
   icoPlay,
   icoServer,
   icoSettings,
@@ -111,6 +117,12 @@ import {
   icoX,
 } from './icons';
 import { showToast } from './toast';
+import {
+  createModManagerView,
+  type ModManagerController,
+  type ModManagerStateSnapshot,
+  type ModManagerTab,
+} from './modManager';
 import {
   createOnboardingWidget,
   getSavedOnboardingStep,
@@ -202,6 +214,8 @@ export function createLauncherView(
   const queryLoader = queryParams.get('loader');
   const queryGraphics = queryParams.get('graphics');
   const queryWorker = queryParams.get('worker');
+  const queryView = queryParams.get('view');
+  const queryModTab = queryParams.get('modTab');
 
   if (queryLoader !== null) {
     setStoredLoader(parseModLoader(queryLoader));
@@ -287,6 +301,13 @@ export function createLauncherView(
   let launcherError: string | null = null;
   let activeSettingsTab: SettingsTab = 'general';
   let settingsOpen = false;
+  let modsViewOpen = enteredPlayScreen && queryView === 'mods';
+  let savedModManagerState: Partial<ModManagerStateSnapshot> = {
+    tab: queryModTab === 'browse' ? 'browse' : 'installed',
+  };
+  let modManagerRef: ModManagerController | null = null;
+  let cachedUserMods: StoredModMeta[] = [];
+  let userModsLoaded = false;
   let eulaModalOpen = false;
   let launchAfterEula = false;
   let extStatus: ExtensionStatus = getExtensionStatus();
@@ -418,6 +439,11 @@ export function createLauncherView(
     }
     if (guideModalWidget) {
       guideModalStep = guideModalWidget.getStep();
+    }
+    if (modManagerRef) {
+      savedModManagerState = modManagerRef.getState();
+      modManagerRef.dispose();
+      modManagerRef = null;
     }
     cleanupKeydown?.();
     cleanupKeydown = null;
@@ -689,7 +715,7 @@ export function createLauncherView(
                     <span>Fabric</span>
                     <span class="ml-badge ml-badge-success">${L('推奨', 'Recommended')}</span>
                   </div>
-                  <div class="ml-muted">
+                  <div id="ml-fabric-mods-summary" class="ml-muted">
                     ${L('Fabric 0.20.1 · 軽量化 Mod 自動適用', 'Fabric 0.20.1 · Auto optimization mods')}
                   </div>
                 </div>
@@ -742,6 +768,11 @@ export function createLauncherView(
                 <span id="ml-play-btn-icon">${icoPlay(15)}</span>
                 <span id="ml-play-btn-label">${L('プレイ', 'Play')}</span>
               </button>
+              <button id="ml-mods-btn" type="button" class="ml-btn ml-btn-secondary" style="min-height:42px;">
+                ${icoPackage(15)}
+                <span>${L('Mod 管理', 'Mods')}</span>
+                <span id="ml-mods-btn-count" class="ml-btn-count-pill is-hidden"></span>
+              </button>
               <button id="ml-settings-btn" type="button" class="ml-btn ml-btn-secondary" style="min-height:42px;">
                 ${icoSettings(15)}
                 <span>${L('設定', 'Settings')}</span>
@@ -782,6 +813,8 @@ export function createLauncherView(
           </div>
         </footer>
       </div>
+
+      <div id="ml-mods-view" class="is-hidden"></div>
 
       <!-- Settings Dialog -->
       <div id="ml-settings-backdrop" class="ml-modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="ml-settings-title">
@@ -900,7 +933,13 @@ export function createLauncherView(
                   </div>
 
                   <div class="ml-setting-row is-stacked">
-                    <div class="ml-setting-label">${L('Fabric 軽量化 Mod', 'Fabric Optimization Mods')}</div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <div class="ml-setting-label">${L('Fabric 軽量化 Mod', 'Fabric Optimization Mods')}</div>
+                      <button id="ml-settings-open-mods-btn" type="button" class="ml-btn ml-btn-secondary ml-btn-sm">
+                        ${icoPackage(13)}
+                        <span>${L('Mod マネージャーで管理', 'Manage in Mod Manager')}</span>
+                      </button>
+                    </div>
                     <div class="ml-kv-list">
                       ${OPTIMIZATION_MOD_SPECS.map(
                         (m) => `
@@ -1147,6 +1186,7 @@ export function createLauncherView(
 
     // Stage 2 elements
     const mainView = root.querySelector<HTMLElement>('#ml-main-view')!;
+    const modsViewEl = root.querySelector<HTMLElement>('#ml-mods-view')!;
     const mainThemeBtn = root.querySelector<HTMLButtonElement>('#ml-main-theme-btn')!;
     const mainLangBtn = root.querySelector<HTMLButtonElement>('#ml-main-lang-btn')!;
     const mainExtBadge = root.querySelector<HTMLElement>('#ml-main-ext-badge')!;
@@ -1162,6 +1202,7 @@ export function createLauncherView(
     const switchAccountLabel = root.querySelector<HTMLElement>('#ml-switch-account-label')!;
     const editionRows = root.querySelectorAll<HTMLElement>('[data-edition-row]');
     const editionRadios = root.querySelectorAll<HTMLInputElement>('input[name="ml-edition"]');
+    const fabricModsSummaryEl = root.querySelector<HTMLElement>('#ml-fabric-mods-summary')!;
     const chipGraphicsBtn = root.querySelector<HTMLButtonElement>('#ml-chip-graphics')!;
     const chipGraphicsText = root.querySelector<HTMLElement>('#ml-chip-graphics-text')!;
     const chipResBtn = root.querySelector<HTMLButtonElement>('#ml-chip-res')!;
@@ -1172,7 +1213,10 @@ export function createLauncherView(
     const playBtn = root.querySelector<HTMLButtonElement>('#ml-play-btn')!;
     const playBtnIcon = root.querySelector<HTMLElement>('#ml-play-btn-icon')!;
     const playBtnLabel = root.querySelector<HTMLElement>('#ml-play-btn-label')!;
+    const modsBtn = root.querySelector<HTMLButtonElement>('#ml-mods-btn')!;
+    const modsBtnCountEl = root.querySelector<HTMLElement>('#ml-mods-btn-count')!;
     const settingsBtn = root.querySelector<HTMLButtonElement>('#ml-settings-btn')!;
+    const settingsOpenModsBtn = root.querySelector<HTMLButtonElement>('#ml-settings-open-mods-btn')!;
     const cachePillEl = root.querySelector<HTMLElement>('#ml-cache-pill')!;
 
     // Progress elements
@@ -1450,12 +1494,16 @@ export function createLauncherView(
 
     const syncAllUI = (): void => {
       const showMain = enteredPlayScreen;
+      const showMods = showMain && modsViewOpen;
       entryView.classList.toggle('is-hidden', showMain);
-      mainView.classList.toggle('is-hidden', !showMain);
+      mainView.classList.toggle('is-hidden', !showMain || showMods);
+      modsViewEl.classList.toggle('is-hidden', !showMods);
       inlineOnboardingHost.classList.toggle('is-hidden', showMain || !showInlineOnboarding);
       entryClassicPanel.classList.toggle('is-hidden', showMain || showInlineOnboarding);
       inlineOnboarding?.setExtensionStatus(extStatus);
       guideModalWidget?.setExtensionStatus(extStatus);
+      modManagerRef?.setLoader(loader);
+      modManagerRef?.setBusy(isBusy);
 
       // Extension status sync (only show badge/gate when checking or missing)
       const extMissing = !extStatus.checking && !extStatus.installed;
@@ -1556,13 +1604,48 @@ export function createLauncherView(
 
       switchAccountBtn.disabled = isBusy;
 
-      // Edition rows
+      // Edition rows & active mods summary
       for (const radio of editionRadios) {
         radio.checked = radio.value === loader;
         radio.disabled = isBusy;
       }
       for (const row of editionRows) {
         row.classList.toggle('is-selected', row.dataset.editionRow === loader);
+      }
+
+      const disabledOptSlugs = getDisabledOptimizationModSlugs();
+      const activeOptCount = OPTIMIZATION_MOD_SPECS.filter(
+        (s) => !disabledOptSlugs.has(s.slug) && !isOptimizationModOverriddenByUser(s.slug, cachedUserMods),
+      ).length;
+      const enabledUserModCount = cachedUserMods.filter((m) => m.enabled).length;
+      if (enabledUserModCount > 0) {
+        fabricModsSummaryEl.textContent =
+          activeOptCount > 0
+            ? L(
+                `Fabric 0.20.1 · ユーザー Mod ${enabledUserModCount} 件 + 軽量化 ${activeOptCount} 件`,
+                `Fabric 0.20.1 · ${enabledUserModCount} custom mod${enabledUserModCount === 1 ? '' : 's'} + ${activeOptCount} optimization`,
+              )
+            : L(
+                `Fabric 0.20.1 · ユーザー Mod ${enabledUserModCount} 件`,
+                `Fabric 0.20.1 · ${enabledUserModCount} custom mod${enabledUserModCount === 1 ? '' : 's'}`,
+              );
+      } else if (activeOptCount === OPTIMIZATION_MOD_SPECS.length) {
+        fabricModsSummaryEl.textContent = L(
+          'Fabric 0.20.1 · 軽量化 Mod 自動適用',
+          'Fabric 0.20.1 · Auto optimization mods',
+        );
+      } else {
+        fabricModsSummaryEl.textContent = L(
+          `Fabric 0.20.1 · 軽量化 Mod ${activeOptCount}/${OPTIMIZATION_MOD_SPECS.length} 件`,
+          `Fabric 0.20.1 · ${activeOptCount}/${OPTIMIZATION_MOD_SPECS.length} optimization mods`,
+        );
+      }
+
+      if (userModsLoaded && enabledUserModCount > 0) {
+        modsBtnCountEl.textContent = String(enabledUserModCount);
+        modsBtnCountEl.classList.remove('is-hidden');
+      } else {
+        modsBtnCountEl.classList.add('is-hidden');
       }
 
       // Buttons & settings inputs
@@ -1573,6 +1656,7 @@ export function createLauncherView(
       playBtnLabel.textContent = isBusy
         ? L('準備中...', 'Preparing...')
         : L('プレイ', 'Play');
+      modsBtn.disabled = isBusy;
       settingsBtn.disabled = isBusy;
       abortBtn.classList.toggle('is-hidden', !isBusy);
       clearCacheBtn.disabled = isBusy;
@@ -1781,6 +1865,7 @@ export function createLauncherView(
       entryThemeBtn.innerHTML = html;
       mainThemeBtn.innerHTML = html;
       themeSelect.value = themePref;
+      modManagerRef?.setThemeResolved(resolveTheme(themePref));
     };
 
     const toggleThemeQuick = (): void => {
@@ -1794,6 +1879,48 @@ export function createLauncherView(
           : L('ライトテーマに切り替えました', 'Switched to Light theme'),
         1800,
       );
+    };
+
+    const ensureModManagerMounted = (): ModManagerController => {
+      if (modManagerRef) return modManagerRef;
+      modManagerRef = createModManagerView(modsViewEl, {
+        loader,
+        themeResolved: resolveTheme(themePref),
+        initialState: savedModManagerState,
+        onBack: () => {
+          closeModsView();
+        },
+        onSwitchToFabric: () => {
+          loader = 'fabric';
+          setStoredLoader('fabric');
+          syncAllUI();
+          showToast(L('起動構成を Fabric に切り替えました', 'Switched launch profile to Fabric'));
+        },
+        onToggleTheme: toggleThemeQuick,
+        onToggleLocale: () => {
+          toggleLocale();
+        },
+      });
+      modManagerRef.setBusy(isBusy);
+      return modManagerRef;
+    };
+
+    const openModsView = (tab?: ModManagerTab): void => {
+      if (isBusy) return;
+      modsViewOpen = true;
+      const mgr = ensureModManagerMounted();
+      mgr.openTab(tab);
+      syncAllUI();
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    };
+
+    const closeModsView = (): void => {
+      if (!modsViewOpen) return;
+      if (modManagerRef) {
+        savedModManagerState = modManagerRef.getState();
+      }
+      modsViewOpen = false;
+      syncAllUI();
     };
 
     entryThemeBtn.addEventListener('click', toggleThemeQuick);
@@ -1892,6 +2019,15 @@ export function createLauncherView(
         return;
       }
       triggerLaunch();
+    });
+
+    modsBtn.addEventListener('click', () => {
+      openModsView();
+    });
+
+    settingsOpenModsBtn.addEventListener('click', () => {
+      closeSettingsModal();
+      openModsView('installed');
     });
 
     settingsBtn.addEventListener('click', () => {
@@ -2135,12 +2271,23 @@ export function createLauncherView(
 
     const onDocKeydown = (ev: KeyboardEvent): void => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key === ',') {
-        if (enteredPlayScreen && !isBusy && !eulaModalOpen && !guideModalOpen) {
+        if (enteredPlayScreen && !modsViewOpen && !isBusy && !eulaModalOpen && !guideModalOpen) {
           ev.preventDefault();
           if (settingsOpen) {
             closeSettingsModal();
           } else {
             openSettingsModal();
+          }
+        }
+        return;
+      }
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'm') {
+        if (enteredPlayScreen && !isBusy && !eulaModalOpen && !guideModalOpen && !settingsOpen) {
+          ev.preventDefault();
+          if (modsViewOpen) {
+            closeModsView();
+          } else {
+            openModsView();
           }
         }
         return;
@@ -2152,6 +2299,10 @@ export function createLauncherView(
         closeGuideModal();
       } else if (settingsOpen) {
         closeSettingsModal();
+      } else if (modsViewOpen) {
+        if (!modManagerRef?.handleEscape()) {
+          closeModsView();
+        }
       }
     };
     document.addEventListener('keydown', onDocKeydown);
@@ -2166,7 +2317,11 @@ export function createLauncherView(
 
     syncAllUI();
 
-    // Restore open modal states across live locale re-mount
+    // Restore open modal / view states across live locale re-mount
+    if (modsViewOpen && enteredPlayScreen) {
+      ensureModManagerMounted();
+      syncAllUI();
+    }
     if (settingsOpen) {
       setActiveSettingsTab(activeSettingsTab);
       settingsBackdrop.classList.remove('is-hidden');
@@ -2187,6 +2342,18 @@ export function createLauncherView(
   if (configuredProxyFromQuery) {
     showToast(L('カスタムプロキシを設定しました', 'Custom proxy configured'));
   }
+
+  const refreshUserModsSummary = (): void => {
+    void listMods().then((mods) => {
+      cachedUserMods = mods;
+      userModsLoaded = true;
+      syncAllUIImpl();
+    });
+  };
+  refreshUserModsSummary();
+  subscribeModsChange(() => {
+    refreshUserModsSummary();
+  });
 
   subscribeExtensionStatus((nextStatus) => {
     extStatus = nextStatus;
@@ -2227,6 +2394,7 @@ export function createLauncherView(
       } else if (profile === null && authMode === 'microsoft') {
         msProfile = null;
         enteredPlayScreen = false;
+        modsViewOpen = false;
       }
       syncAllUIImpl();
     },
