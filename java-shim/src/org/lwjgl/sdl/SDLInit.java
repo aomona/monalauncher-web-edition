@@ -22,8 +22,41 @@ public final class SDLInit {
     public static final String SDL_PROP_APP_METADATA_URL_STRING = "SDL.app.metadata.url";
     public static final String SDL_PROP_APP_METADATA_TYPE_STRING = "SDL.app.metadata.type";
 
-    public static boolean SDL_Init(int flags) { return SdlBridge.init(flags); }
+    private static volatile int initializedFlags;
+
+    public static boolean SDL_Init(int flags) {
+        boolean ok = SdlBridge.init(flags);
+        if (ok) initializedFlags |= flags;
+        return ok;
+    }
+
+    public static boolean SDL_InitSubSystem(int flags) {
+        int unsupported = SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC | SDL_INIT_SENSOR | SDL_INIT_CAMERA;
+        int supported = flags & ~unsupported;
+        if (supported == 0) {
+            // Gamepad/joystick/haptic/sensor/camera are not exposed through the SDL native bridge;
+            // browser gamepad support is handled directly by the MineWeb UI layer.
+            return false;
+        }
+        boolean ok = SdlBridge.init(supported);
+        if (ok) initializedFlags |= supported;
+        return ok && (flags & unsupported) == 0;
+    }
+
+    public static void SDL_QuitSubSystem(int flags) {
+        initializedFlags &= ~flags;
+    }
+
+    public static int SDL_WasInit(int flags) {
+        return flags == 0 ? initializedFlags : (initializedFlags & flags);
+    }
+
+    public static boolean SDL_IsMainThread() {
+        return true;
+    }
+
     public static void SDL_Quit() {
+        initializedFlags = 0;
         try {
             SdlBridge.quit();
         } finally {
@@ -31,4 +64,6 @@ public final class SDLInit {
         }
     }
     public static boolean SDL_SetAppMetadataProperty(CharSequence name, CharSequence value) { return true; }
+    public static boolean SDL_SetAppMetadata(CharSequence appname, CharSequence appversion, CharSequence appidentifier) { return true; }
+    public static String SDL_GetAppMetadataProperty(CharSequence name) { return null; }
 }

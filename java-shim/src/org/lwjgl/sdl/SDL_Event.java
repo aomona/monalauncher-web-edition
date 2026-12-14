@@ -54,4 +54,13 @@ public final class SDL_Event extends Struct<SDL_Event> {
         float[] coords = current.coords();
         return new SDL_DropEvent(type(), windowID(), current.text(), coords[0], coords[1]);
     }
+    public SDL_GamepadDeviceEvent gdevice() {
+        return new SDL_GamepadDeviceEvent(type(), 0L, 0);
+    }
+    public SDL_GamepadButtonEvent gbutton() {
+        return new SDL_GamepadButtonEvent(type(), 0L, 0, (byte) 0, false);
+    }
+    public SDL_GamepadAxisEvent gaxis() {
+        return new SDL_GamepadAxisEvent(type(), 0L, 0, (byte) 0, (short) 0);
+    }
 }

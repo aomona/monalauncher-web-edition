@@ -9,6 +9,9 @@ import java.nio.ByteBuffer;
 public final class PointerBuffer extends CustomBuffer<PointerBuffer> {
     private PointerBuffer(long address, int capacity) { super(address, capacity); }
     public static PointerBuffer create(long address, int capacity) { return new PointerBuffer(address, capacity); }
+    public static PointerBuffer allocateDirect(int capacity) {
+        return create(MemoryUtil.nmemCalloc(capacity, POINTER_SIZE), capacity);
+    }
     @Override protected PointerBuffer view(long address, int capacity) { return create(address, capacity); }
     @Override public int sizeof() { return POINTER_SIZE; }
 
