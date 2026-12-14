@@ -1553,18 +1553,24 @@ kbd {
   transform: scale(0.96);
 }
 
+.mw-hud-btn.is-active {
+  background: #ededed;
+  color: #0a0a0a;
+  border-color: #ededed;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .mw-hud-btn:hover:not(:disabled) {
     background: #1d1d1d;
     border-color: #525252;
     color: #ffffff;
   }
-}
 
-.mw-hud-btn.is-active {
-  background: #ededed;
-  color: #0a0a0a;
-  border-color: #ededed;
+  .mw-hud-btn.is-active:hover:not(:disabled) {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
+  }
 }
 
 .mw-hud-btn-subtle {
@@ -3498,6 +3504,33 @@ kbd {
   background: #ededed;
   color: #0a0a0a;
   border-color: #ededed;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mw-touch-pill:hover:not(.is-active):not(.is-pressed),
+  .mw-touch-slot-btn:hover:not(.is-pressed),
+  .mw-touch-kb-btn:hover:not(.is-primary) {
+    background: rgba(46, 46, 46, 0.88);
+    border-color: rgba(255, 255, 255, 0.34);
+    color: #ffffff;
+  }
+
+  .mw-touch-sub-pill:hover:not(.is-active),
+  .mw-touch-mini-circle:hover,
+  .mw-touch-action-btn:hover:not(.is-active):not(.is-pressed) {
+    background: rgba(36, 36, 36, 0.78);
+    border-color: rgba(255, 255, 255, 0.42);
+    color: #ffffff;
+  }
+
+  .mw-touch-pill.is-active:hover,
+  .mw-touch-sub-pill.is-active:hover,
+  .mw-touch-action-btn.is-active:hover,
+  .mw-touch-kb-btn.is-primary:hover {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
+  }
 }
 
 /* Compact Touch Controls for Very Short Landscape Phones */
