@@ -8,7 +8,13 @@ import { clearCache, ensureStorageReady, getCacheStats } from './mojang/cache';
 import { downloadMinecraft263, isAbortError, TARGET_MC_VERSION } from './mojang/downloader';
 import { downloadFabricLoader, type FabricDownloadBundle } from './mods/fabric';
 import { downloadOptimizationMods } from './mods/modrinth';
-import type { MountedModJar } from './mods/store';
+import {
+  collectSkippedOptimizationSlugs,
+  getDisabledOptimizationModSlugs,
+  getEnabledModJars,
+  mergeFabricMods,
+  type MountedModJar,
+} from './mods/store';
 import { getEulaAcceptance, isEulaAccepted } from './ui/eula';
 import { createGameShell } from './ui/gameShell';
 import { createLauncherView, type LaunchRequest, type ResolutionPreset } from './ui/launcher';
@@ -145,7 +151,22 @@ function bootstrapApp(): void {
 
       let fabric: FabricDownloadBundle | null = null;
       let mods: MountedModJar[] = [];
-      const [bundle, loadedFabric, loadedMods] = await Promise.all([
+      let userMods: MountedModJar[] = [];
+      let skipOptSlugs = new Set<string>();
+      if (request.loader === 'fabric') {
+        userMods = await getEnabledModJars();
+        const disabledOptSlugs = getDisabledOptimizationModSlugs();
+        skipOptSlugs = collectSkippedOptimizationSlugs(
+          userMods.map((m) => ({
+            enabled: true,
+            modId: m.modId,
+            modrinthSlug: m.modrinthSlug ?? null,
+          })),
+          disabledOptSlugs,
+        );
+      }
+
+      const [bundle, loadedFabric, loadedOptMods] = await Promise.all([
         downloadMinecraft263({
           signal: activeDownloadAbort.signal,
           onProgress: (progress) => {
@@ -161,12 +182,13 @@ function bootstrapApp(): void {
         request.loader === 'fabric'
           ? downloadOptimizationMods({
               mcVersion: TARGET_MC_VERSION,
+              skipSlugs: skipOptSlugs,
               signal: activeDownloadAbort.signal,
             })
           : Promise.resolve([] as MountedModJar[]),
       ]);
       fabric = loadedFabric;
-      mods = loadedMods;
+      mods = request.loader === 'fabric' ? mergeFabricMods(loadedOptMods, userMods) : [];
 
       // Refresh cache stats in background so it doesn't stall JVM launch
       void refreshCacheStats(launcher);

@@ -1,0 +1,408 @@
+// node --test scripts/mods-manager.test.mjs (Node 22.18+)
+import assert from 'node:assert/strict';
+import { existsSync, statSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import test from 'node:test';
+
+// Allow Node ESM to resolve Vite-style extensionless .ts and directory index.ts imports
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (context.parentURL && (specifier.startsWith('./') || specifier.startsWith('../'))) {
+      const parentDir = dirname(fileURLToPath(context.parentURL));
+      const base = resolve(parentDir, specifier);
+      if (existsSync(`${base}.ts`)) {
+        return { shortCircuit: true, url: pathToFileURL(`${base}.ts`).href };
+      }
+      if (existsSync(base) && statSync(base).isDirectory() && existsSync(resolve(base, 'index.ts'))) {
+        return { shortCircuit: true, url: pathToFileURL(resolve(base, 'index.ts')).href };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  collectSkippedOptimizationSlugs,
+  isOptimizationModOverriddenByUser,
+  mergeFabricMods,
+  parseFabricModMetadata,
+} = await import('../src/mods/store.ts');
+const {
+  extractPrimaryVersionFile,
+  pickPreferredModrinthVersion,
+  resolveModrinthInstallPlan,
+  searchModrinthMods,
+} = await import('../src/mods/modrinth.ts');
+
+/**
+ * Builds a minimal uncompressed (STORED, method 0) ZIP/JAR buffer in memory.
+ */
+function buildStoredZip(entries) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(entries)) {
+    const nameBytes = enc.encode(name);
+    const dataBytes = typeof content === 'string' ? enc.encode(content) : content;
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, 0, true); // method 0 = STORED
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+
+    localParts.push(lh, dataBytes);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    cdParts.push(cd);
+
+    offset += lh.length + dataBytes.length;
+  }
+
+  const cdOffset = offset;
+  let cdSize = 0;
+  for (const p of cdParts) cdSize += p.length;
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, cdParts.length, true);
+  ev.setUint16(10, cdParts.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdOffset, true);
+
+  const totalLen = offset + cdSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const p of [...localParts, ...cdParts, eocd]) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  return out;
+}
+
+const VALID_SHA1_A = 'a'.repeat(40);
+const VALID_SHA1_B = 'b'.repeat(40);
+const VALID_SHA1_C = 'c'.repeat(40);
+
+test('parseFabricModMetadata extracts id, name, version, description, authors, and PNG icon', async () => {
+  // Minimal PNG magic header bytes
+  const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+  const jar = buildStoredZip({
+    'fabric.mod.json': JSON.stringify({
+      id: 'appleskin',
+      name: 'AppleSkin',
+      version: '3.1.0+mc26.4',
+      description: 'Food/hunger-related HUD improvements',
+      authors: ['squeek502', { name: 'ContributorA' }],
+      icon: 'assets/appleskin/icon.png',
+    }),
+    'assets/appleskin/icon.png': fakePng,
+  });
+
+  const meta = await parseFabricModMetadata('appleskin-3.1.0.jar', jar);
+  assert.equal(meta.hasFabricModJson, true);
+  assert.equal(meta.modId, 'appleskin');
+  assert.equal(meta.name, 'AppleSkin');
+  assert.equal(meta.version, '3.1.0+mc26.4');
+  assert.equal(meta.description, 'Food/hunger-related HUD improvements');
+  assert.deepEqual(meta.authors, ['squeek502', 'ContributorA']);
+  assert.ok(meta.iconDataUrl?.startsWith('data:image/png;base64,'));
+});
+
+test('parseFabricModMetadata falls back gracefully when fabric.mod.json is missing', async () => {
+  const jar = buildStoredZip({
+    'META-INF/mods.toml': 'modLoader="javafml"',
+  });
+
+  const meta = await parseFabricModMetadata('forge-only-mod.jar', jar);
+  assert.equal(meta.hasFabricModJson, false);
+  assert.equal(meta.modId, null);
+  assert.equal(meta.name, 'forge-only-mod.jar');
+  assert.equal(meta.version, null);
+  assert.equal(meta.iconDataUrl, null);
+});
+
+test('optimization override & skip slug calculation respects aliases and enabled state', () => {
+  const userMods = [
+    { enabled: true, modId: 'ferritecore', modrinthSlug: null },
+    { enabled: false, modId: 'lithium', modrinthSlug: 'lithium' },
+  ];
+
+  assert.equal(isOptimizationModOverriddenByUser('ferrite-core', userMods), true);
+  assert.equal(isOptimizationModOverriddenByUser('lithium', userMods), false);
+
+  const skipped = collectSkippedOptimizationSlugs(userMods, new Set(['immediatelyfast']));
+  assert.equal(skipped.has('ferrite-core'), true);
+  assert.equal(skipped.has('immediatelyfast'), true);
+  assert.equal(skipped.has('lithium'), false);
+});
+
+test('mergeFabricMods deduplicates mods and prioritizes user mods over presets', () => {
+  const optMods = [
+    {
+      id: VALID_SHA1_A,
+      fileName: 'ferritecore-preset.jar',
+      modId: 'ferrite-core',
+      modrinthSlug: 'ferrite-core',
+      name: 'FerriteCore (preset)',
+      version: '1.0',
+      bytes: new Uint8Array([1]),
+    },
+    {
+      id: VALID_SHA1_B,
+      fileName: 'lithium-preset.jar',
+      modId: 'lithium',
+      modrinthSlug: 'lithium',
+      name: 'Lithium',
+      version: '1.0',
+      bytes: new Uint8Array([2]),
+    },
+  ];
+  const userMods = [
+    {
+      id: VALID_SHA1_C,
+      fileName: 'ferritecore-user.jar',
+      modId: 'ferritecore',
+      modrinthSlug: 'ferrite-core',
+      name: 'FerriteCore (user)',
+      version: '2.0',
+      bytes: new Uint8Array([3]),
+    },
+  ];
+
+  const merged = mergeFabricMods(optMods, userMods);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(
+    merged.map((m) => m.name),
+    ['Lithium', 'FerriteCore (user)'],
+  );
+});
+
+test('pickPreferredModrinthVersion prefers stable release over newer beta and validates SHA-1', () => {
+  const makeVer = (id, version_type, sha1) => ({
+    id,
+    project_id: 'P7dR8mSH',
+    name: id,
+    version_number: id,
+    changelog: null,
+    date_published: '2026-12-13T00:00:00Z',
+    downloads: 100,
+    version_type,
+    game_versions: ['26.4'],
+    loaders: ['fabric'],
+    files: [
+      {
+        url: `https://cdn.modrinth.com/${id}.jar`,
+        filename: `${id}.jar`,
+        primary: true,
+        size: 1024,
+        hashes: { sha1 },
+      },
+    ],
+    dependencies: [],
+  });
+
+  const versions = [
+    makeVer('v-invalid', 'release', 'not-a-sha1'),
+    makeVer('v-beta', 'beta', VALID_SHA1_A),
+    makeVer('v-release', 'release', VALID_SHA1_B),
+  ];
+
+  const picked = pickPreferredModrinthVersion(versions);
+  assert.equal(picked?.id, 'v-release');
+  assert.equal(extractPrimaryVersionFile(versions[0]), null);
+  assert.equal(extractPrimaryVersionFile(picked)?.sha1, VALID_SHA1_B);
+});
+
+test('searchModrinthMods sends Fabric 26.4 facets and resolves recursive required dependencies', async () => {
+  const origFetch = globalThis.fetch;
+  const seenUrls = [];
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    seenUrls.push(u);
+    if (u.includes('/v2/search')) {
+      return new Response(
+        JSON.stringify({
+          hits: [
+            {
+              project_id: 'mOgUt4GM',
+              slug: 'modmenu',
+              title: 'Mod Menu',
+              description: 'Adds a mod menu',
+              author: 'Prospector',
+              categories: ['fabric', 'utility'],
+              display_categories: ['utility'],
+              versions: ['26.4'],
+              downloads: 5000000,
+              follows: 12000,
+              icon_url: null,
+              date_created: '2020-01-01T00:00:00Z',
+              date_modified: '2026-12-10T00:00:00Z',
+              latest_version: 'v-mm',
+              license: 'MIT',
+              client_side: 'required',
+              server_side: 'unsupported',
+            },
+          ],
+          offset: 0,
+          limit: 20,
+          total_hits: 1,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (u.includes('/v2/projects?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'P7dR8mSH',
+            slug: 'fabric-api',
+            title: 'Fabric API',
+            description: 'Core Fabric hooks',
+            body: '',
+            categories: ['library'],
+            downloads: 300000000,
+            followers: 38000,
+            icon_url: null,
+            client_side: 'optional',
+            server_side: 'optional',
+            published: '2021-01-01T00:00:00Z',
+            updated: '2026-12-13T00:00:00Z',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (u.includes('/v2/project/P7dR8mSH/version')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'v-fapi',
+            project_id: 'P7dR8mSH',
+            name: 'Fabric API 0.169.4+26.4',
+            version_number: '0.169.4+26.4',
+            changelog: '',
+            date_published: '2026-12-13T00:00:00Z',
+            downloads: 20000,
+            version_type: 'release',
+            game_versions: ['26.4'],
+            loaders: ['fabric'],
+            files: [
+              {
+                url: 'https://cdn.modrinth.com/fapi.jar',
+                filename: 'fabric-api-0.169.4+26.4.jar',
+                primary: true,
+                size: 2048,
+                hashes: { sha1: VALID_SHA1_A },
+              },
+            ],
+            dependencies: [],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  try {
+    const searchRes = await searchModrinthMods({
+      query: 'modmenu',
+      mcVersion: '26.4',
+      category: 'utility',
+      clientCompatibleOnly: true,
+    });
+    assert.equal(searchRes.total_hits, 1);
+    const searchUrl = new URL(seenUrls[0]);
+    const facets = JSON.parse(searchUrl.searchParams.get('facets') ?? '[]');
+    assert.deepEqual(facets, [
+      ['project_type:mod'],
+      ['categories:fabric'],
+      ['versions:26.4'],
+      ['categories:utility'],
+      ['client_side:required', 'client_side:optional'],
+    ]);
+
+    const rootVersion = {
+      id: 'v-mm',
+      project_id: 'mOgUt4GM',
+      name: 'Mod Menu 22.0.0',
+      version_number: '22.0.0',
+      changelog: '',
+      date_published: '2026-12-10T00:00:00Z',
+      downloads: 50000,
+      version_type: 'release',
+      game_versions: ['26.4'],
+      loaders: ['fabric'],
+      files: [
+        {
+          url: 'https://cdn.modrinth.com/modmenu.jar',
+          filename: 'modmenu-22.0.0.jar',
+          primary: true,
+          size: 4096,
+          hashes: { sha1: VALID_SHA1_B },
+        },
+      ],
+      dependencies: [
+        { version_id: null, project_id: 'P7dR8mSH', file_name: null, dependency_type: 'required' },
+        { version_id: null, project_id: 'DISABLED1', file_name: null, dependency_type: 'required' },
+      ],
+    };
+
+    const plan = await resolveModrinthInstallPlan({
+      project: { project_id: 'mOgUt4GM', slug: 'modmenu', title: 'Mod Menu' },
+      version: rootVersion,
+      mcVersion: '26.4',
+      installedMods: [
+        {
+          id: VALID_SHA1_C,
+          fileName: 'placeholder-api.jar',
+          modId: 'placeholder-api',
+          name: 'Placeholder API',
+          version: '2.0',
+          loader: 'fabric',
+          size: 1234,
+          enabled: false,
+          addedAt: 1,
+          modrinthProjectId: 'DISABLED1',
+        },
+      ],
+      includeRequiredDeps: true,
+    });
+
+    // Required dependency (Fabric API) comes before root mod (Mod Menu)
+    assert.deepEqual(
+      plan.steps.map((s) => s.projectId),
+      ['P7dR8mSH', 'mOgUt4GM'],
+    );
+    assert.equal(plan.steps[0].isDependency, true);
+    assert.equal(plan.steps[1].isDependency, false);
+    // Already-installed but disabled dependency is flagged to be re-enabled
+    assert.deepEqual(
+      plan.disabledExisting.map((m) => m.modrinthProjectId),
+      ['DISABLED1'],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

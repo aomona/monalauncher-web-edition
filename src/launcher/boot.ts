@@ -2955,7 +2955,10 @@ export async function runMinecraftRuntime(
     if (visibilityBytes) {
       mountFile('/str/mods/mineweb-visibility-fabric.jar', visibilityBytes);
     }
-    const usedNames = new Set<string>();
+    const usedNames = new Set<string>([
+      'mineweb-compat-fabric.jar',
+      'mineweb-visibility-fabric.jar',
+    ]);
     for (let i = 0; i < modJars.length; i++) {
       const mod = modJars[i];
       let fileName = mod.fileName.endsWith('.jar') ? mod.fileName : `${mod.fileName}.jar`;
@@ -2964,6 +2967,15 @@ export async function runMinecraftRuntime(
       }
       usedNames.add(fileName);
       mountFile(`/str/mods/${fileName}`, mod.bytes);
+    }
+    if (modJars.length > 0) {
+      log(
+        'info',
+        L(
+          `Fabric Mod をマウントしました (${modJars.length} 件): ${modJars.map((m) => m.name).join(', ')}`,
+          `Mounted ${modJars.length} Fabric mod${modJars.length === 1 ? '' : 's'}: ${modJars.map((m) => m.name).join(', ')}`,
+        ),
+      );
     }
   }
 
