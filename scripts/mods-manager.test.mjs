@@ -914,3 +914,129 @@ void main() {
   assert.match(wgsl, /\bDiscardAlpha:\s*f32,/);
   assert.match(wgsl, /_ubo_\d+\.DiscardAlpha/);
 });
+
+test('patchCheerpJRuntimeSource chains 3+ concurrent mu/Bj waiters and wakes waiters on clinit/loadClass throws', () => {
+  const sample =
+    'function pH(c){var f=null,a=null;f=T.a2;while(1){a=f.a1;if(a!==null)while(1){if((a.i3|0)===(c|0)){while(1){a.i27=a.i27&65280;f=a.a6;a.a6=null;if(f!==null){a=f;continue;}break;}return;}else{a=a.a5;if(a!==null)continue;}break;}f=f.a2;continue;}}' +
+    'function mu(l){var n=0,c=0,h=0,f=0,a=null;h=Bj(h,f,Q.i3|0)|0;if((h|0)!==0){a=Q;aZ(l);a.i27=a.i27&65280|3;a=undefined;aY(c);P(n);return a;}return 1;}' +
+    'function EE(f){var j=null,a=null;a:if((f|0)!==0){j=T.a2;while(1){a=j.a1;if(a!==null)while(1){if((a.i3|0)===(f|0))while(1){a.i27=a.i27&65280;j=a.a6;a.a6=null;if(j===null)break a;a=j;continue;}else{a=a.a5;if(a!==null)continue;}break;}j=j.a2;continue;}}}' +
+    'function uj(r){var h=null,a=null;a:if((r|0)!==0){h=T.a2;while(1){a=h.a1;if(a!==null)while(1){if((a.i3|0)===(r|0))while(1){a.i27=a.i27&65280;h=a.a6;a.a6=null;if(h===null)break a;a=h;continue;}else{a=a.a5;if(a!==null)continue;}break;}h=h.a2;continue;}}}' +
+    'function nm(n){var j=null,a=null;a:if((n|0)!==0){j=T.a2;while(1){a=j.a1;if(a!==null)while(1){if((a.i3|0)===(n|0))while(1){a.i27=a.i27&65280;j=a.a6;a.a6=null;if(j===null)break a;a=j;continue;}else{a=a.a5;if(a!==null)continue;}break;}j=j.a2;continue;}}}' +
+    'function hR(h){var l=0,a=null;a:{l=h.pop()|0;h=T.a2;while(1){a=h.a1;if(a!==null)while(1){if((a.i3|0)===(l|0)){a.i27=a.i27&65280;break a;}a=a.a5;if(a!==null)continue;break;}h=h.a2;continue;}}}' +
+    'function l7(c,l){var h=0,f=0,t=0,B=0,R=0;b:switch(c.f){case 3:h=l.a29|0;f=c.o;HEAP16[142+f>>1]=2;HEAP32[144+f>>2]=0;break b;case 23:h=c.o;h=h;t=dc(h,c.pc)|0;f=l.a29|0;c=c.a;break b;case 11:h=l.a29|0;c=l.a28[12];break b;}}';
+
+  const report = patchCheerpJRuntimeSource(sample, false);
+  assert.equal(report.classLoadWaiters, true);
+
+  const buf = new ArrayBuffer(1024);
+  const HEAP16 = new Uint16Array(buf);
+  const HEAP32 = new Int32Array(buf);
+  const t2 = { i3: 14, i27: 0, a5: null, a6: null };
+  const t3 = { i3: 15, i27: 0, a5: t2, a6: null };
+  const t4 = { i3: 16, i27: 0, a5: t3, a6: null };
+  const T = { a2: { a1: t4, a2: null } };
+  let Q = null;
+  let pendingWaiter = 0;
+  let aeReturn = 0;
+  const queued = [];
+
+  const runner = new Function(
+    'T', 'HEAP16', 'HEAP32', 'Bj', 'Ae', 'dc', 'eB', 'bJ', 'aY', 'aZ', 'P',
+    `var Q=null;function setQ(q){Q=q;}${report.code}\nreturn { pH, mu, EE, uj, nm, hR, l7, setQ };`,
+  )(
+    T,
+    HEAP16,
+    HEAP32,
+    (_h, _f, tid) => {
+      if (pendingWaiter === 0) pendingWaiter = tid;
+      return pendingWaiter;
+    },
+    () => {
+      const r = aeReturn;
+      aeReturn = 0;
+      return r;
+    },
+    (_o, pc) => pc,
+    () => {},
+    () => {},
+    () => {},
+    (fr) => queued.push(fr),
+    () => {},
+  );
+
+  // 1) 3 concurrent waiters on mu(): t2 (head), t3, t4 all park and chain via a6
+  runner.setQ(t2);
+  assert.equal(runner.mu({ id: 'f2' }), undefined);
+  assert.equal(t2.i27 & 255, 3);
+  runner.setQ(t3);
+  assert.equal(runner.mu({ id: 'f3' }), undefined);
+  assert.equal(t3.i27 & 255, 3);
+  runner.setQ(t4);
+  assert.equal(runner.mu({ id: 'f4' }), undefined);
+  assert.equal(t4.i27 & 255, 3);
+  assert.equal(queued.length, 3);
+
+  // uj(pendingWaiter) must wake ALL 3 threads (previously t3 & t4 stayed parked forever!)
+  runner.uj(pendingWaiter);
+  assert.equal(t2.i27 & 255, 0);
+  assert.equal(t3.i27 & 255, 0);
+  assert.equal(t4.i27 & 255, 0);
+  assert.equal(t2.a6, null);
+  assert.equal(t3.a6, null);
+  assert.equal(t4.a6, null);
+
+  // 2) pH/EE/uj/nm/hR must not throw when waking an exited/missing thread ID
+  assert.doesNotThrow(() => runner.pH(9999));
+  assert.doesNotThrow(() => runner.EE(9999));
+  assert.doesNotThrow(() => runner.nm(9999));
+  assert.doesNotThrow(() => runner.hR([9999]));
+
+  // 3) l7 case 3 (<clinit> failure) must clear Klass+148 and wake parked waiters
+  const klassOff = 128;
+  t2.i27 = 3;
+  t3.i27 = 3;
+  t2.a6 = t3;
+  HEAP32[(148 + klassOff) >> 2] = t2.i3;
+  runner.l7({ f: 3, o: klassOff }, { a29: 0, a28: [] });
+  assert.equal(HEAP16[(142 + klassOff) >> 1], 2);
+  assert.equal(HEAP32[(148 + klassOff) >> 2], 0);
+  assert.equal(t2.i27 & 255, 0);
+  assert.equal(t3.i27 & 255, 0);
+
+  // 4) l7 case 23 (ClassLoader.loadClass failure) must wake CP-entry state=3 waiters
+  const cpOff = 400;
+  t2.i27 = 3;
+  HEAP32[cpOff >> 2] = t2.i3;
+  HEAP32[(4 + cpOff) >> 2] = 3;
+  runner.l7({ f: 23, o: 0, pc: cpOff, a: 'foo/Bar' }, { a29: 0, a28: [] });
+  assert.equal(HEAP32[cpOff >> 2], 0);
+  assert.equal(t2.i27 & 255, 0);
+
+  // 5) l7 case 10 (bootstrap async fetch throw) must call Ae() and wake parked waiters
+  t4.i27 = 3;
+  aeReturn = t4.i3;
+  runner.l7({ f: 10, a: 'sun/util/logging/Test' }, { a29: 0, a28: [] });
+  assert.equal(t4.i27 & 255, 0);
+});
+
+test('patchCheerpJRuntimeSource guards monitor WeakMap lookups against undefined/primitive keys', () => {
+  const sample =
+    'function mL(c){var f=T,a=f.a44.get(c);if(a===undefined){if(c===null)null.a;a={o:0,r:0,m:null,h:0,b:null,w:0};f.a44.set(c,a);}return a;}';
+  const report = patchCheerpJRuntimeSource(sample, false);
+  assert.equal(report.monitorWeakMapGuard, 1);
+
+  const T = { a44: new WeakMap() };
+  const mL = new Function('T', `${report.code}\nreturn mL;`)(T);
+
+  const obj = {};
+  const mon = mL(obj);
+  assert.equal(mL(obj), mon);
+
+  for (const bad of [null, undefined, 0, 42, 'str', true]) {
+    assert.throws(
+      () => mL(bad),
+      (err) => err instanceof TypeError && err.message.startsWith('Cannot read properties of null'),
+      `expected null.a TypeError for key=${String(bad)}`,
+    );
+  }
+});

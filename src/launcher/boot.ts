@@ -1498,6 +1498,68 @@ const CHEERPJ_NSME_DETAIL_PATCHED =
   'if(_nsRt.a28[12])_nsRt.a28[12].detailMessage(f,_njm);console.error("[MineWeb] NoSuchMethodError:",_nmsg);}}' +
   'catch(_ne){}finally{if(_ncfOpen)cA(48+_nst|0);P(_nsp);}T.a16=f;aZ(l);a=0|0;}';
 
+/**
+ * Fix CheerpJ 5.0 multi-threaded class-loading & <clinit> waiter deadlocks:
+ * 1) `pH(tid)` (and inline waiter-wakeup loops in `EE`, `uj`, `nm`, `hR`) walk `T.a2`
+ *    without a `null` check, crashing if a waiter thread already exited.
+ * 2) `mu()` calls Wasm `Bj()`, which stores only the first waiting thread ID (`entry+20`)
+ *    and returns that ID without chaining 3rd+ concurrent loaders onto its `a6` list,
+ *    leaving threads 3..N permanently parked (`i27 = 3`) when 3+ threads (e.g. ModMenu
+ *    VirtualThreads + Render thread) load the same bootstrap class concurrently.
+ * 3) `l7()` `case 3` (<clinit> throw), `case 23` (ClassLoader.loadClass throw), and
+ *    missing `case 10` (bootstrap async fetch throw) fail to wake threads parked on
+ *    `Klass+148` / CP cache waiter slots / `Bj` pending table, deadlocking waiters forever.
+ */
+const CHEERPJ_PH_WAKE_TARGET =
+  'function pH(c){var f=null,a=null;f=T.a2;while(1){a=f.a1;if(a!==null)while(1){if((a.i3|0)===(c|0)){while(1){a.i27=a.i27&65280;f=a.a6;a.a6=null;if(f!==null){a=f;continue;}break;}return;}else{a=a.a5;if(a!==null)continue;}break;}f=f.a2;continue;}}';
+const CHEERPJ_PH_WAKE_PATCHED =
+  'function pH(c){var f=null,a=null;if((c|0)===0)return;f=T.a2;while(f!==null){a=f.a1;while(a!==null){if((a.i3|0)===(c|0)){while(a!==null){a.i27=a.i27&65280;f=a.a6;a.a6=null;a=f;}return;}a=a.a5;}f=f.a2;}}';
+
+const CHEERPJ_MU_BJ_TARGET =
+  'h=Bj(h,f,Q.i3|0)|0;if((h|0)!==0){a=Q;aZ(l);a.i27=a.i27&65280|3;a=undefined;aY(c);P(n);return a;}';
+const CHEERPJ_MU_BJ_PATCHED =
+  'h=Bj(h,f,Q.i3|0)|0;if((h|0)!==0){a=Q;if((h|0)!==(a.i3|0)){var _mg=T.a2,_mf=null;while(_mg!==null){var _mt=_mg.a1;while(_mt!==null){if((_mt.i3|0)===(h|0)){_mf=_mt;break;}_mt=_mt.a5;}if(_mf!==null)break;_mg=_mg.a2;}if(_mf!==null){a.a6=_mf.a6;_mf.a6=a;aZ(l);a.i27=a.i27&65280|3;}else{aZ(l);a.i27=a.i27&65280;}}else{aZ(l);a.i27=a.i27&65280|3;}a=undefined;aY(c);P(n);return a;}';
+
+const CHEERPJ_L7_CASE3_TARGET =
+  'case 3:h=l.a29|0;f=c.o;HEAP16[142+f>>1]=2;HEAP32[144+f>>2]=0;';
+const CHEERPJ_L7_CASE3_PATCHED =
+  'case 3:h=l.a29|0;f=c.o;HEAP16[142+f>>1]=2;HEAP32[144+f>>2]=0;{var _w3=HEAP32[148+f>>2]|0;if((_w3|0)!==0){HEAP32[148+f>>2]=0;pH(_w3);}}';
+
+const CHEERPJ_L7_CASE23_TARGET =
+  'case 23:h=c.o;h=h;t=dc(h,c.pc)|0;f=l.a29|0;c=c.a;';
+const CHEERPJ_L7_CASE23_PATCHED =
+  'case 23:h=c.o;h=h;t=dc(h,c.pc)|0;{if((HEAP32[4+t>>2]|0)===3){var _w23=HEAP32[t>>2]|0;if((_w23|0)!==0){HEAP32[t>>2]=0;pH(_w23);}}}f=l.a29|0;c=c.a;';
+
+const CHEERPJ_L7_CASE11_TARGET = 'case 11:h=l.a29|0;c=l.a28[12];';
+const CHEERPJ_L7_CASE11_PATCHED =
+  'case 10:{var _h10=l.a29|0,_s10=c.a;if(typeof _s10==="string"){eB(B,_s10);bJ(R,B);var _w10=Ae(_h10,R)|0;aY(B);if((_w10|0)!==0)pH(_w10);}}break b;case 11:h=l.a29|0;c=l.a28[12];';
+
+const CHEERPJ_EE_WAKE_TARGET =
+  'a:if((f|0)!==0){j=T.a2;while(1){a=j.a1;if(a!==null)while(1){if((a.i3|0)===(f|0))while(1){a.i27=a.i27&65280;j=a.a6;a.a6=null;if(j===null)break a;a=j;continue;}else{a=a.a5;if(a!==null)continue;}break;}j=j.a2;continue;}}';
+const CHEERPJ_EE_WAKE_PATCHED = 'if((f|0)!==0)pH(f);';
+
+const CHEERPJ_UJ_WAKE_TARGET =
+  'a:if((r|0)!==0){h=T.a2;while(1){a=h.a1;if(a!==null)while(1){if((a.i3|0)===(r|0))while(1){a.i27=a.i27&65280;h=a.a6;a.a6=null;if(h===null)break a;a=h;continue;}else{a=a.a5;if(a!==null)continue;}break;}h=h.a2;continue;}}';
+const CHEERPJ_UJ_WAKE_PATCHED = 'if((r|0)!==0)pH(r);';
+
+const CHEERPJ_NM_WAKE_TARGET =
+  'a:if((n|0)!==0){j=T.a2;while(1){a=j.a1;if(a!==null)while(1){if((a.i3|0)===(n|0))while(1){a.i27=a.i27&65280;j=a.a6;a.a6=null;if(j===null)break a;a=j;continue;}else{a=a.a5;if(a!==null)continue;}break;}j=j.a2;continue;}}';
+const CHEERPJ_NM_WAKE_PATCHED = 'if((n|0)!==0)pH(n);';
+
+const CHEERPJ_HR_WAKE_TARGET =
+  'l=h.pop()|0;h=T.a2;while(1){a=h.a1;if(a!==null)while(1){if((a.i3|0)===(l|0)){a.i27=a.i27&65280;break a;}a=a.a5;if(a!==null)continue;break;}h=h.a2;continue;}';
+const CHEERPJ_HR_WAKE_PATCHED =
+  'l=h.pop()|0;h=T.a2;while(h!==null){a=h.a1;while(a!==null){if((a.i3|0)===(l|0)){a.i27=a.i27&65280;break a;}a=a.a5;}h=h.a2;}';
+
+/**
+ * Guard CheerpJ monitor/header WeakMap (`a44`) lookups against `undefined` or primitive
+ * operands: `if(x===null)null.a;` misses `undefined`, causing `WeakMap.set` to throw an
+ * uncaught JS `TypeError: Invalid value used as weak map key` instead of converting into
+ * a Java `NullPointerException` via `gt()`.
+ */
+const CHEERPJ_MONITOR_WEAKMAP_RE =
+  /a44\.get\(([a-zA-Z0-9_$]+)\);if\(([a-zA-Z0-9_$]+)===undefined\)\{if\(\1===null\)null\.a;/g;
+
 const CHEERPJ_EXT_FETCH_TARGET =
   'c=aly;a=fetch(f,{method:r,body:p,headers:a}).then(c);return a;}';
 const CHEERPJ_EXT_FETCH_PATCHED =
@@ -1558,6 +1620,8 @@ interface CheerpJPatchReport {
   condyBsmArgs: boolean;
   scopedValueCache: boolean;
   nsmeDetail: boolean;
+  classLoadWaiters: boolean;
+  monitorWeakMapGuard: number;
   mojangExtFetch: boolean;
   syscallEnosys: boolean;
   stackFrameJava25: boolean;
@@ -1995,6 +2059,37 @@ export function patchCheerpJRuntimeSource(
     code = code.replace(CHEERPJ_NSME_DETAIL_TARGET, CHEERPJ_NSME_DETAIL_PATCHED);
   }
 
+  let classLoadWaiters = false;
+  if (
+    code.includes(CHEERPJ_PH_WAKE_TARGET) &&
+    code.includes(CHEERPJ_MU_BJ_TARGET) &&
+    code.includes(CHEERPJ_L7_CASE3_TARGET) &&
+    code.includes(CHEERPJ_L7_CASE23_TARGET) &&
+    code.includes(CHEERPJ_L7_CASE11_TARGET) &&
+    code.includes(CHEERPJ_EE_WAKE_TARGET) &&
+    code.includes(CHEERPJ_UJ_WAKE_TARGET) &&
+    code.includes(CHEERPJ_NM_WAKE_TARGET) &&
+    code.includes(CHEERPJ_HR_WAKE_TARGET)
+  ) {
+    code = code
+      .replace(CHEERPJ_PH_WAKE_TARGET, CHEERPJ_PH_WAKE_PATCHED)
+      .replace(CHEERPJ_MU_BJ_TARGET, CHEERPJ_MU_BJ_PATCHED)
+      .replace(CHEERPJ_L7_CASE3_TARGET, CHEERPJ_L7_CASE3_PATCHED)
+      .replace(CHEERPJ_L7_CASE23_TARGET, CHEERPJ_L7_CASE23_PATCHED)
+      .replace(CHEERPJ_L7_CASE11_TARGET, CHEERPJ_L7_CASE11_PATCHED)
+      .replace(CHEERPJ_EE_WAKE_TARGET, CHEERPJ_EE_WAKE_PATCHED)
+      .replace(CHEERPJ_UJ_WAKE_TARGET, CHEERPJ_UJ_WAKE_PATCHED)
+      .replace(CHEERPJ_NM_WAKE_TARGET, CHEERPJ_NM_WAKE_PATCHED)
+      .replace(CHEERPJ_HR_WAKE_TARGET, CHEERPJ_HR_WAKE_PATCHED);
+    classLoadWaiters = true;
+  }
+
+  let monitorWeakMapGuard = 0;
+  code = code.replace(CHEERPJ_MONITOR_WEAKMAP_RE, (_m, keyVar: string, valVar: string) => {
+    monitorWeakMapGuard++;
+    return `a44.get(${keyVar});if(${valVar}===undefined){if(${keyVar}===null||(typeof ${keyVar}!=="object"&&typeof ${keyVar}!=="function"))null.a;`;
+  });
+
   const mojangExtFetch = code.includes(CHEERPJ_EXT_FETCH_TARGET);
   if (mojangExtFetch) {
     code = code.replace(CHEERPJ_EXT_FETCH_TARGET, CHEERPJ_EXT_FETCH_PATCHED);
@@ -2064,6 +2159,8 @@ export function patchCheerpJRuntimeSource(
     condyBsmArgs,
     scopedValueCache,
     nsmeDetail,
+    classLoadWaiters,
+    monitorWeakMapGuard,
     mojangExtFetch,
     syscallEnosys,
     stackFrameJava25,
@@ -2241,7 +2338,7 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
         `zkKeys=${report.zkKeys}, irCache=${report.irCache}, mhFast=${report.mhFast}[vh=${report.vhCount}], aMPFast=${report.aMPFast}, g9Cache=${report.g9Cache}, unsafeArrFast=${report.unsafeArrFast}, jgFast=${report.jgFast}, jitOpt=${report.jitOpt}, ` +
         `ifaceVtableJit=${report.ifaceVtableJit}, mathIntrinsics=${report.mathIntrinsics}, ` +
         `bgPreempt=${report.bgPreempt}, rdtFast=${report.rdtFast}, renderPrio=${report.renderPrio}, schedNoRaf=${report.schedNoRaf}, ` +
-        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, condyBsm=${report.condyBsmArgs}, scopedCache=${report.scopedValueCache}, nsmeDetail=${report.nsmeDetail}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
+        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, condyBsm=${report.condyBsmArgs}, scopedCache=${report.scopedValueCache}, nsmeDetail=${report.nsmeDetail}, classLoadWaiters=${report.classLoadWaiters}, monWmGuard=${report.monitorWeakMapGuard}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
       console.info(patchMsg);
       onLog?.({
         timestamp: Date.now(),
