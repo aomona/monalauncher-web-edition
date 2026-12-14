@@ -517,14 +517,64 @@ interface SizedType {
   alignment: number;
 }
 
+export interface ParsedUniformBlockField {
+  layout: string;
+  precision: string;
+  type: string;
+  declarators: string;
+}
+
+export function parseUniformBlockField(field: string): ParsedUniformBlockField | null {
+  let rest = field.trim();
+  if (!rest) return null;
+  const layouts: string[] = [];
+  let precision = '';
+  for (;;) {
+    const layoutMatch = /^layout\s*\(([^)]*)\)\s*/.exec(rest);
+    if (layoutMatch) {
+      layouts.push(layoutMatch[1]);
+      rest = rest.slice(layoutMatch[0].length);
+      continue;
+    }
+    const qualMatch = /^(uniform|highp|mediump|lowp)\b\s*/.exec(rest);
+    if (qualMatch) {
+      if (qualMatch[1] !== 'uniform') precision = qualMatch[1];
+      rest = rest.slice(qualMatch[0].length);
+      continue;
+    }
+    break;
+  }
+  const typeMatch = /^(\w+)\s+([\s\S]+)$/.exec(rest);
+  if (!typeMatch) return null;
+  return {
+    layout: layouts.join(', '),
+    precision,
+    type: typeMatch[1],
+    declarators: typeMatch[2],
+  };
+}
+
+export function sanitizeUniformBlockFields(fields: string): string {
+  return fields
+    .split(';')
+    .map(field => {
+      if (!field.trim()) return field;
+      const parsed = parseUniformBlockField(field);
+      if (!parsed) return field;
+      const prefix = (parsed.layout ? `layout(${parsed.layout}) ` : '') + (parsed.precision ? `${parsed.precision} ` : '');
+      return `\n  ${prefix}${parsed.type} ${parsed.declarators}`;
+    })
+    .join(';');
+}
+
 function std140(fields: string, rowMajor: boolean, structs: Map<string, string>, constants: Map<string, number>): SizedType {
   let position = 0;
   let alignment = 16;
   for (const field of fields.split(';')) {
     if (!field.trim()) continue;
-    const match = /^\s*(?:layout\s*\(([^)]*)\)\s*)?(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([\s\S]+)$/.exec(field);
-    if (!match) throw new Error('Invalid uniform block field: ' + field.trim());
-    const [, layout = '', type, declarators] = match;
+    const parsed = parseUniformBlockField(field);
+    if (!parsed) throw new Error('Invalid uniform block field: ' + field.trim());
+    const { layout, type, declarators } = parsed;
     const matrix = /^(d?)mat([234])(?:x([234]))?$/.exec(type);
     const vector = /^([biud]?)vec([234])$/.exec(type);
     let member: SizedType;
@@ -1279,7 +1329,7 @@ function translate(compiler: Compiler): string {
       const blockName = compiler.names.get(resource.baseTypeId) ??
         (resource.kind === PUSH_CONSTANT ? '_push_constants' : uniformName);
       const packing = /\brow_major\b/.test(resource.layout) ? 'std140, row_major' : 'std140';
-      text = 'layout(' + packing + ') uniform ' + blockName + ' {' + resource.fields + '}' +
+      text = 'layout(' + packing + ') uniform ' + blockName + ' {' + sanitizeUniformBlockFields(resource.fields!) + '}' +
         (resource.instance ? ' ' + name + array : '') + ';';
       if (resource.instance && name && name !== resource.instance) renames.set(resource.instance, name);
     } else if (resource.kind === SUBPASS_INPUT) {

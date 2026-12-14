@@ -36,6 +36,13 @@ const {
   searchModrinthMods,
 } = await import('../src/mods/modrinth.ts');
 const { patchCheerpJRuntimeSource } = await import('../src/launcher/boot.ts');
+const {
+  parseUniformBlockField,
+  preprocess,
+  reflect,
+  sanitizeUniformBlockFields,
+} = await import('../src/natives/shader.ts');
+const { translateIrToWgsl } = await import('../src/natives/wgsl.ts');
 
 /**
  * Builds a minimal uncompressed (STORED, method 0) ZIP/JAR buffer in memory.
@@ -836,4 +843,74 @@ test('patchCheerpJRuntimeSource implements Thread.scopedValueCache/setScopedValu
   assert.equal(getCache(), arrA);
   setCache(null);
   assert.equal(getCache(), null);
+});
+
+test('shader parser handles optional uniform qualifier inside uniform blocks (XaeroLib pos_tex_alpha_test)', () => {
+  assert.deepEqual(parseUniformBlockField('  uniform float DiscardAlpha '), {
+    layout: '',
+    precision: '',
+    type: 'float',
+    declarators: 'DiscardAlpha',
+  });
+  assert.deepEqual(parseUniformBlockField('layout(row_major) uniform highp mat4 M'), {
+    layout: 'row_major',
+    precision: 'highp',
+    type: 'mat4',
+    declarators: 'M',
+  });
+  assert.deepEqual(parseUniformBlockField('uniform layout(offset = 16) lowp vec4 Tint'), {
+    layout: 'offset = 16',
+    precision: 'lowp',
+    type: 'vec4',
+    declarators: 'Tint',
+  });
+
+  const glsl = `#version 330
+#extension GL_ARB_separate_shader_objects : require
+
+layout(std140) uniform DynamicTransforms {
+    mat4 ModelViewMat;
+    mat4 TextureMat;
+    vec4 ColorModulator;
+    vec3 ModelOffset;
+};
+
+uniform sampler2D Sampler0;
+
+layout(std140) uniform DiscardAlphaBlock {
+    uniform float DiscardAlpha;
+};
+
+layout(location = 0) in vec2 texCoord0;
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    fragColor = texture(Sampler0, texCoord0) * ColorModulator;
+    if (fragColor.a <= DiscardAlpha) {
+        discard;
+    }
+}
+`;
+
+  const pre = preprocess(glsl, '');
+  const resources = reflect(pre);
+  const block = resources.find((r) => r.name === 'DiscardAlphaBlock');
+  assert.ok(block, 'DiscardAlphaBlock should be reflected');
+  assert.equal(block.structSize, 16);
+
+  // WebGL2 / GLSL ES 3.00 emission must strip redundant member `uniform` qualifier
+  const sanitized = sanitizeUniformBlockFields(block.fields);
+  assert.ok(!/\buniform\b/.test(sanitized), `sanitized fields must not contain uniform: ${sanitized}`);
+  assert.match(sanitized, /\bfloat\s+DiscardAlpha\b/);
+
+  // WebGPU WGSL translation must emit DiscardAlpha field and reference it in main
+  const { wgsl, bindings } = translateIrToWgsl({
+    stage: 1,
+    entryPoint: 'main',
+    preprocessedSource: pre,
+    resources,
+  });
+  assert.ok(bindings.some((b) => b.name === 'DiscardAlphaBlock' && b.kind === 'uniform'));
+  assert.match(wgsl, /\bDiscardAlpha:\s*f32,/);
+  assert.match(wgsl, /_ubo_\d+\.DiscardAlpha/);
 });

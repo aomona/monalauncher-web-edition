@@ -5,6 +5,7 @@ import {
   hash64,
   LOCATION,
   matching,
+  parseUniformBlockField,
   PUSH_CONSTANT,
   SAMPLED_IMAGE,
   setCachedWgsl,
@@ -432,10 +433,10 @@ function translateBody(
       for (const rawField of (res.fields ?? '').split(';')) {
         const trimmed = rawField.trim();
         if (!trimmed) continue;
-        const m = /^(?:layout\s*\([^)]*\)\s*)?(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([\s\S]+)$/.exec(trimmed);
-        if (!m) throw new Error(`Unsupported UBO field in WGSL: ${trimmed}`);
-        const fieldType = m[1];
-        for (const decl of m[2].split(',')) {
+        const parsed = parseUniformBlockField(trimmed);
+        if (!parsed) throw new Error(`Unsupported UBO field in WGSL: ${trimmed}`);
+        const fieldType = parsed.type;
+        for (const decl of parsed.declarators.split(',')) {
           const dm = /^\s*(\w+)((?:\s*\[\s*\d+\s*\])*)\s*$/.exec(decl);
           if (!dm) throw new Error(`Unsupported UBO declarator in WGSL: ${decl}`);
           const fname = dm[1];
