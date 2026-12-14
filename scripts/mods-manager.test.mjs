@@ -35,6 +35,7 @@ const {
   resolveModrinthInstallPlan,
   searchModrinthMods,
 } = await import('../src/mods/modrinth.ts');
+const { patchCheerpJRuntimeSource } = await import('../src/launcher/boot.ts');
 
 /**
  * Builds a minimal uncompressed (STORED, method 0) ZIP/JAR buffer in memory.
@@ -405,4 +406,68 @@ test('searchModrinthMods sends Fabric 26.4 facets and resolves recursive require
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('patchCheerpJRuntimeSource implements setCallSiteTargetNormal/Volatile and clearCallSiteContext', () => {
+  const sample =
+    'function aMV(c,a){} ' +
+    'var aS4={Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal:Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal,};';
+  const report = patchCheerpJRuntimeSource(sample, false);
+  assert.equal(report.callSiteTarget, true);
+  assert.ok(report.code.includes('Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetVolatile:aMV,'));
+  assert.ok(report.code.includes('Java_java_lang_invoke_MethodHandleNatives_clearCallSiteContext:function(){},'));
+
+  const m = report.code.match(/var __mwCsTargetKey=null;.*?function aMV\(c,a\)\{[^}]+\}/);
+  assert.ok(m);
+
+  const buf = new ArrayBuffer(4096);
+  const HEAP32 = new Int32Array(buf);
+  const HEAP16 = new Uint16Array(buf);
+  let sp = 2048;
+  HEAP32[(132 + 256) >> 2] = 512;
+  HEAP32[(132 + 512) >> 2] = 0;
+  const lists = new Map([
+    [32 + 256, [1024]],
+    [32 + 512, [1100, 1164]],
+  ]);
+  const names = new Map([
+    [8 + 1024, 'target'], // shadowed field on subclass
+    [8 + 1100, 'context'],
+    [8 + 1164, 'target'], // CallSite.target on superclass must win
+  ]);
+  HEAP16[(16 + 8 + 1024) >> 1] = 3;
+  HEAP16[(16 + 8 + 1100) >> 1] = 0;
+  HEAP16[(16 + 8 + 1164) >> 1] = 1;
+
+  const itState = new Map();
+  const runAmv = new Function(
+    'ay', 'P', 'd4', 'dQ', 'gT', 'aT', 'HEAP32', 'HEAP16', 'T',
+    `${m[0]}\nreturn aMV;`,
+  )(
+    () => sp,
+    (v) => { sp = v; },
+    (itPtr, listPtr) => {
+      const arr = lists.get(listPtr) ?? [];
+      itState.set(itPtr, { arr, idx: 0 });
+      HEAP32[itPtr >> 2] = arr.length > 0 ? arr[0] : 0;
+    },
+    (edPtr) => { HEAP32[edPtr >> 2] = 0; },
+    (itPtr) => {
+      const st = itState.get(itPtr);
+      st.idx++;
+      HEAP32[itPtr >> 2] = st.idx < st.arr.length ? st.arr[st.idx] : 0;
+      return 0;
+    },
+    (fldPtr) => names.get(fldPtr) ?? '',
+    HEAP32,
+    HEAP16,
+    { i0: 0 },
+  );
+
+  const site = { vt: { C: 256 }, f0: 'ctx', f1: 'old', f3: 'sub' };
+  const next = { id: 'updated-target' };
+  runAmv(site, next);
+  assert.equal(site.f1, next);
+  assert.equal(site.f3, 'sub');
+  assert.equal(sp, 2048);
 });

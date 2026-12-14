@@ -1303,6 +1303,34 @@ const CHEERPJ_UNSAFE_EXPORTS_PATCHED =
   'Java_sun_nio_ch_UnixDispatcher_close0:function(){},' +
   'Java_sun_nio_ch_UnixDispatcher_preClose0:function(){},';
 
+const CHEERPJ_CALLSITE_AMV_TARGET = 'function aMV(c,a){}';
+const CHEERPJ_CALLSITE_AMV_PATCHED =
+  'var __mwCsTargetKey=null;' +
+  'function __mwResolveCsTargetKey(s){' +
+  'var v=s.vt?(s.vt.C|0):0;if(v===0)return null;' +
+  'var sp=ay(),st=(-32+sp)|0;P(st);' +
+  'var it=(16+st)|0,ed=(8+st)|0,found=null;' +
+  'while(v!==0){' +
+  'd4(it|0,(32+v)|0);dQ(ed|0,0);' +
+  'var cur=HEAP32[it>>2]|0,stop=HEAP32[ed>>2]|0;' +
+  'while(cur!==stop){' +
+  'var fld=(8+cur)|0;' +
+  'if(aT(fld|0)==="target"){found="f"+(HEAP16[(16+fld)>>1]&65535);}' +
+  'gT(it)|0;cur=HEAP32[it>>2]|0;}' +
+  'v=HEAP32[(132+v)>>2]|0;}' +
+  'P(sp);if(found!==null)__mwCsTargetKey=found;return found;}' +
+  'function aMV(c,a){' +
+  'if(c===null||c===undefined||(T.i0&134217728|0)!==0)return;' +
+  'var k=__mwCsTargetKey||__mwResolveCsTargetKey(c);' +
+  'if(k!==null)c[k]=a;}';
+
+const CHEERPJ_CALLSITE_EXPORTS_TARGET =
+  'Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal:Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal,';
+const CHEERPJ_CALLSITE_EXPORTS_PATCHED =
+  'Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal:Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetNormal,' +
+  'Java_java_lang_invoke_MethodHandleNatives_setCallSiteTargetVolatile:aMV,' +
+  'Java_java_lang_invoke_MethodHandleNatives_clearCallSiteContext:function(){},';
+
 const CHEERPJ_EXT_FETCH_TARGET =
   'c=aly;a=fetch(f,{method:r,body:p,headers:a}).then(c);return a;}';
 const CHEERPJ_EXT_FETCH_PATCHED =
@@ -1358,6 +1386,7 @@ interface CheerpJPatchReport {
   cheerpOSHook: boolean;
   unsafeSubwordCas: boolean;
   unsafeCompareAndExchangeInt: boolean;
+  callSiteTarget: boolean;
   mojangExtFetch: boolean;
   syscallEnosys: boolean;
   stackFrameJava25: boolean;
@@ -1758,6 +1787,14 @@ export function patchCheerpJRuntimeSource(
     code = code.replace(CHEERPJ_UNSAFE_EXPORTS_TARGET, CHEERPJ_UNSAFE_EXPORTS_PATCHED);
   }
 
+  const callSiteTarget =
+    code.includes(CHEERPJ_CALLSITE_AMV_TARGET) && code.includes(CHEERPJ_CALLSITE_EXPORTS_TARGET);
+  if (callSiteTarget) {
+    code = code
+      .replace(CHEERPJ_CALLSITE_AMV_TARGET, CHEERPJ_CALLSITE_AMV_PATCHED)
+      .replace(CHEERPJ_CALLSITE_EXPORTS_TARGET, CHEERPJ_CALLSITE_EXPORTS_PATCHED);
+  }
+
   const mojangExtFetch = code.includes(CHEERPJ_EXT_FETCH_TARGET);
   if (mojangExtFetch) {
     code = code.replace(CHEERPJ_EXT_FETCH_TARGET, CHEERPJ_EXT_FETCH_PATCHED);
@@ -1822,6 +1859,7 @@ export function patchCheerpJRuntimeSource(
     cheerpOSHook,
     unsafeSubwordCas,
     unsafeCompareAndExchangeInt,
+    callSiteTarget,
     mojangExtFetch,
     syscallEnosys,
     stackFrameJava25,
@@ -1999,7 +2037,7 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
         `zkKeys=${report.zkKeys}, irCache=${report.irCache}, mhFast=${report.mhFast}[vh=${report.vhCount}], aMPFast=${report.aMPFast}, g9Cache=${report.g9Cache}, unsafeArrFast=${report.unsafeArrFast}, jgFast=${report.jgFast}, jitOpt=${report.jitOpt}, ` +
         `ifaceVtableJit=${report.ifaceVtableJit}, mathIntrinsics=${report.mathIntrinsics}, ` +
         `bgPreempt=${report.bgPreempt}, rdtFast=${report.rdtFast}, renderPrio=${report.renderPrio}, schedNoRaf=${report.schedNoRaf}, ` +
-        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
+        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
       console.info(patchMsg);
       onLog?.({
         timestamp: Date.now(),
