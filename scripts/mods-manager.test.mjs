@@ -1040,3 +1040,134 @@ test('patchCheerpJRuntimeSource guards monitor WeakMap lookups against undefined
     );
   }
 });
+
+test('patchCheerpJRuntimeSource fixes Java 25 Reference pending list, ReferenceHandler wakeup, and refersTo', () => {
+  const sample =
+    'function aiu(j,h,f){var a=h,c=f;a=a.i0;if(a!==null)return (a.deref()===c?1:0)|0;debugger;return (c===null?1:0)|0;}' +
+    'function aLE(j,h){var f=Q.a2,a=null;if(h!==null){f.a33.register(h, j, j);a=new WeakRef(h);}else{a=null;}j.i0=a;}}' +
+    'function awW(j,h){var a=null,f=0,c=null;a=j.a0;f=a.a34.indexOf(h);c=a.a34;c[0+f|0]=null;f=HEAP32[180+(aB(a.a29|0,1069496|0)|0)>>2]|0;a=a.a3;a=a[0+f|0];c=a.f0;an0(T,c).o;h.i3=a.f1;a.f1=h;am_(T,c);}' +
+    'var exportsObj={Java_java_lang_ref_Reference_referent_set:Java_java_lang_ref_Reference_referent_set,};';
+
+  // Note: sample intentionally matches aLE tail syntax (extra closing brace for labeled `a:{...}` block in real cj3.js)
+  const validSample = sample.replace('function aLE(j,h){', 'function aLE(j,h){a:{');
+  const report = patchCheerpJRuntimeSource(validSample, false);
+  assert.equal(report.refPendingJava25, true);
+  assert.ok(!report.code.includes('debugger;'), 'stray debugger in aiu should be removed');
+
+  // Set up minimal CheerpJ Java 25 runtime mock
+  const buf = new ArrayBuffer(512);
+  const HEAP16 = new Uint16Array(buf);
+  const HEAP32 = new Int32Array(buf);
+  // Field iterator stub: single field "discovered" at slot 3
+  const fieldNodeOff = 128;
+  HEAP16[(24 + fieldNodeOff) >> 1] = 3; // HEAP16[(16 + (8 + cur)) >> 1] === 3
+  let postMessages = 0;
+  let java8Notifies = 0;
+  const T = {
+    i0: 25, // Java 25
+    a3: { postMessage() { postMessages++; } },
+  };
+  const rt = {
+    a29: 1,
+    a3: [null, { f0: {}, f1: null }],
+    a33: { register() {} },
+    a34: [],
+  };
+  const refHandler = { i3: 2, i27: 0, a2: rt, a9: 'sentinel' };
+  const parkedFrames = [];
+  const selfMock = {};
+  let sp = 64;
+
+  const runner = new Function(
+    'self', 'T', 'HEAP16', 'HEAP32', 'aB', 'ay', 'P', 'd4', 'dQ', 'gT', 'aT', 'aZ', 'an0', 'am_', 'Java_java_lang_ref_Reference_referent_set',
+    `var Q=null;function setQ(q){Q=q;}${report.code}\nreturn { aiu, aLE, awW, exportsObj, setQ };`,
+  )(
+    selfMock,
+    T,
+    HEAP16,
+    HEAP32,
+    () => 64, // rk = 64
+    () => sp,
+    (v) => { sp = v; },
+    (itPtr) => { HEAP32[itPtr >> 2] = fieldNodeOff; },
+    (edPtr) => { HEAP32[edPtr >> 2] = 0; },
+    (itPtr) => { HEAP32[itPtr >> 2] = 0; return 0; },
+    (fldPtr) => (fldPtr === 8 + fieldNodeOff ? 'discovered' : ''),
+    (p) => { parkedFrames.push(p); },
+    () => ({ o: 0 }),
+    () => { java8Notifies++; },
+    () => {},
+  );
+
+  runner.setQ(refHandler);
+  const waitFn = runner.exportsObj.Java_java_lang_ref_Reference_waitForReferencePendingList;
+  const hasFn = runner.exportsObj.Java_java_lang_ref_Reference_hasReferencePendingList;
+  const drainFn = runner.exportsObj.Java_java_lang_ref_Reference_getAndClearReferencePendingList;
+  assert.equal(typeof waitFn, 'function');
+  assert.equal(typeof hasFn, 'function');
+  assert.equal(typeof drainFn, 'function');
+
+  // 1) Empty pending list: hasReferencePendingList == 0, wait parks ReferenceHandler
+  assert.equal(hasFn(), 0);
+  const contFrame = { f: 100, pc: 3 };
+  assert.throws(() => waitFn(contFrame), (e) => e === 'CheerpJContinue');
+  assert.equal(refHandler.i27 & 255, 3);
+  assert.equal(parkedFrames.length, 1);
+  assert.equal(parkedFrames[0], contFrame);
+
+  // 2) FinalizationRegistry callback (awW) enqueues two Cleaners onto discovered (f3) & wakes ReferenceHandler
+  const dummyQueue = { tag: 'ReferenceQueue.NULL' };
+  const makeRef = (id, queue = dummyQueue) => {
+    const r = { id, i1: queue, i3: null };
+    Object.defineProperty(r, 'f1', {
+      get() { return this.i1; },
+      set(v) { this.i1 = v; },
+    });
+    Object.defineProperty(r, 'f3', {
+      get() { return this.i3; },
+      set(v) { this.i3 = v; },
+    });
+    return r;
+  };
+  // Uninitialized Reference with null queue must be ignored without waking ReferenceHandler
+  const uninitRef = makeRef('incomplete', null);
+  runner.awW({ a0: rt }, uninitRef);
+  assert.equal(refHandler.i27 & 255, 3, 'ReferenceHandler stays parked when incomplete ref is skipped');
+  assert.equal(hasFn(), 0);
+
+  const r1 = makeRef('cleaner1');
+  const r2 = makeRef('cleaner2');
+  rt.a34.push(r1, r2);
+  runner.awW({ a0: rt }, r1);
+  assert.equal(refHandler.i27 & 255, 0, 'ReferenceHandler should be woken immediately');
+  assert.equal(postMessages, 1, 'scheduler postMessage should fire when idle');
+  assert.equal(java8Notifies, 0, 'Java 8 lock notify path must not run on Java 25');
+  assert.equal(rt.a3[1].f1, null, 'Java 25 Reference static field f1 must not be corrupted');
+
+  runner.awW({ a0: rt }, r2);
+  // Duplicate callback for r2 must not create a discovered cycle
+  runner.awW({ a0: rt }, r2);
+  assert.equal(hasFn(), 1);
+  // waitForReferencePendingList returns immediately without parking when pending list is non-empty
+  assert.doesNotThrow(() => waitFn(contFrame));
+
+  // 3) getAndClearReferencePendingList returns r2 -> r1 -> null and resets pending list
+  const head = drainFn();
+  assert.equal(head, r2);
+  assert.equal(head.f3, r1);
+  assert.equal(head.f3.f3, null);
+  assert.equal(hasFn(), 0);
+  assert.equal(drainFn(), null);
+  assert.equal(selfMock.__mwRefFinalized, 2);
+  assert.equal(selfMock.__mwRefDrained, 1);
+
+  // 4) aiu (cjSReferenceRefersTo) works for WeakRef, SoftReference (strong i0), and cleared (null)
+  const targetObj = { tag: 'obj' };
+  const otherObj = { tag: 'other' };
+  assert.equal(runner.aiu(null, { i0: new WeakRef(targetObj) }, targetObj), 1);
+  assert.equal(runner.aiu(null, { i0: new WeakRef(targetObj) }, otherObj), 0);
+  assert.equal(runner.aiu(null, { i0: targetObj }, targetObj), 1);
+  assert.equal(runner.aiu(null, { i0: targetObj }, otherObj), 0);
+  assert.equal(runner.aiu(null, { i0: null }, null), 1);
+  assert.equal(runner.aiu(null, { i0: null }, targetObj), 0);
+});
