@@ -636,3 +636,137 @@ test('patchCheerpJRuntimeSource resolves ldc CONSTANT_MethodType sync & async an
   assert.deepEqual(gwObjects[cachedEntry.gwIdx - 1], { ret: 'String.class', params: ['int.class'] });
   assert.equal(sp, 4096);
 });
+
+test('patchCheerpJRuntimeSource patches ws() for CONSTANT_Dynamic bootstrap args and unloaded L-types', () => {
+  const wsSample =
+    'function ws(an,ah,ad,aa,X,U,R,M,K,H,E,ak){' +
+    'var y=ay(),n=2048,c=0,l=0,a=0,f=0,j=null,r=0,h=0,t=0,v=0;' +
+    'if(ak===99){c=76;a:{b:if((c&255)===76){c=16+n|0;he(c,f,1,(HEAP32[4+f>>2]|0)-1|0);h=cE(R|0,c,HEAP32[192+h>>2]|0)|0;}return 1;}P(y);return c|0;}' +
+    'r=HEAP32[X>>2]|0;l=HEAP32[r>>2]|0;c=HEAP32[H>>2]|0;a=HEAP8[(l+c|0)>>0]|0;' +
+    'if(true){if((a&255)===5){c=-M|0;}else if((a&255)===15){' +
+    'c=pC(an,ah,h,t,v,HEAP32[16+aa>>2]|0,HEAP8[1+(l+c|0)>>0]&255,R|0,M,K|0)|0;if((HEAP16[8+K>>1]&65535)===2){HEAP16[8+K>>1]=0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;}}}else{HEAP16[10+K>>1]=65235;c=-M|0;}P(y);return c|0;}';
+
+  const report = patchCheerpJRuntimeSource(wsSample, false);
+  assert.equal(report.condyBsmArgs, true);
+  assert.ok(report.code.includes('else if((a&255)===3)'));
+  assert.ok(report.code.includes('else if((a&255)===4)'));
+  assert.ok(report.code.includes('else if((a&255)===6)'));
+  assert.ok(report.code.includes('else if((a&255)===7)'));
+  assert.ok(report.code.includes('else if((a&255)===8)'));
+  assert.ok(report.code.includes('else if((a&255)===16)'));
+  assert.ok(report.code.includes('var _ldr65234=HEAP32[192+h>>2]|0;'));
+
+  // Behavioral check across tags 3, 4, 6, 7, 8, 16 and case 65234 class loading
+  const buf = new ArrayBuffer(1200000);
+  const HEAP8 = new Uint8Array(buf);
+  const HEAP16 = new Uint16Array(buf);
+  const HEAP32 = new Int32Array(buf);
+  const HEAPF32 = new Float32Array(buf);
+  const HEAPF64 = new Float64Array(buf);
+  const dv = new DataView(buf);
+
+  const X = 64;
+  const CF = 128;
+  const CP_BASE = 512;
+  const H_PTR = 256;
+  const K = 320;
+  HEAP32[X >> 2] = CF;
+  HEAP32[CF >> 2] = CP_BASE;
+
+  // Put CP entries at CP_BASE + offset:
+  // offset 0: tag 3 (Integer = -42)
+  HEAP8[CP_BASE + 0] = 3;
+  dv.setInt32(CP_BASE + 1, -42, false);
+  // offset 16: tag 4 (Float = 3.5f)
+  HEAP8[CP_BASE + 16] = 4;
+  dv.setFloat32(CP_BASE + 17, 3.5, false);
+  // offset 32: tag 6 (Double = -123.75)
+  HEAP8[CP_BASE + 32] = 6;
+  dv.setFloat64(CP_BASE + 33, -123.75, false);
+  // offset 48: tag 7 (Class idx = 9)
+  HEAP8[CP_BASE + 48] = 7;
+  dv.setUint16(CP_BASE + 49, 9, false);
+  // offset 64: tag 8 (String idx = 12)
+  HEAP8[CP_BASE + 64] = 8;
+  dv.setUint16(CP_BASE + 65, 12, false);
+  // offset 80: tag 16 (MethodType idx = 15)
+  HEAP8[CP_BASE + 80] = 16;
+  dv.setUint16(CP_BASE + 81, 15, false);
+
+  const queued = [];
+  const bqCalls = [];
+  let cEResult = 0;
+  let internHit = 0;
+  const ah = { a30: 77, a3: [null, 'loaderObj', 'internedStr'] };
+
+  const wsFn = new Function(
+    'HEAP8', 'HEAP16', 'HEAP32', 'HEAPF32', 'HEAPF64',
+    'ay', 'P', 'kt', 'aB', 'gP', 'bq', 'wE', 'hd', 'gj', 'sl', 'he', 'cE', 'aT', 'aZ', 'pC',
+    `${report.code}\nreturn ws;`,
+  )(
+    HEAP8, HEAP16, HEAP32, HEAPF32, HEAPF64,
+    () => 1024,
+    () => {},
+    (_ah, cls) => ({ cls, n0: 0 }),
+    (_R, namePtr) => namePtr,
+    (_ah, typeTag, val) => ({ typeTag, d0: val }),
+    (dst, _cf, idx) => { bqCalls.push(idx); HEAP32[dst >> 2] = idx; },
+    (an, _ah, _tp, _ad, _R, M, Kptr, flag) => {
+      assert.equal(flag, 0);
+      HEAP16[(8 + Kptr) >> 1] = 1;
+      an.a[an.o++] = 'ClassMirror#9';
+      return -M | 0;
+    },
+    () => internHit,
+    () => { internHit = 2; },
+    (an, _ah, _tp, _R, M, Kptr, _ad, flag) => {
+      assert.equal(flag, 0);
+      HEAP16[(8 + Kptr) >> 1] = 1;
+      an.a[an.o++] = 'MethodType#15';
+      return -M | 0;
+    },
+    () => {},
+    () => cEResult,
+    () => 'net/fabricmc/Test',
+    (cont) => queued.push(cont),
+    () => 0,
+  );
+
+  // Exercise tags 3, 4, 6, 7, 8, 16
+  const an = { a: [], o: 0 };
+  const offsets = [0, 16, 32, 48, 64, 80];
+  HEAP16[(10 + K) >> 1] = 65534;
+  for (let i = 0; i < offsets.length; i++) {
+    HEAP32[H_PTR >> 2] = offsets[i];
+    const prevState = HEAP16[(10 + K) >> 1];
+    const rc = wsFn(an, ah, 100, 200, X, 0, 0, i === 0 ? 0 : 7, K, H_PTR, 1, 0);
+    assert.equal(rc, i === 0 ? 0 : -7);
+    assert.equal(HEAP16[(10 + K) >> 1], (prevState + 65535) & 65535);
+    assert.equal(HEAP16[(8 + K) >> 1], 0);
+  }
+  assert.deepEqual(an.a[0], { cls: 1062632, n0: -42 });
+  assert.deepEqual(an.a[1], { typeTag: 70, d0: 3.5 });
+  assert.deepEqual(an.a[2], { typeTag: 68, d0: -123.75 });
+  assert.equal(an.a[3], 'ClassMirror#9');
+  assert.equal(an.a[4], 'internedStr');
+  assert.equal(an.a[5], 'MethodType#15');
+  assert.deepEqual(bqCalls, [9, 12, 15]);
+
+  // Exercise case 65234 guard via wsFn(ak=99): unloaded class (cE===0) -> queues f:19, returns -65543
+  HEAP32[(192 + 0) >> 2] = 1; // ah.a3[1] === 'loaderObj'
+  cEResult = 0;
+  assert.equal(wsFn(an, ah, 100, 200, X, 0, 0, 0, K, H_PTR, 1, 99), -65543);
+  assert.equal(queued.at(-1).f, 19);
+  assert.deepEqual(queued.at(-1).a, ['net/fabricmc/Test', 'loaderObj']);
+
+  // Unlinked class (h !== 0, HEAP16[142+h>>1] === 0) -> queues f:1, returns -65543
+  cEResult = 2000;
+  HEAP16[(142 + 2000) >> 1] = 0;
+  assert.equal(wsFn(an, ah, 100, 200, X, 0, 0, 0, K, H_PTR, 1, 99), -65543);
+  assert.equal(queued.at(-1).f, 1);
+  assert.equal(queued.at(-1).o, 2000);
+
+  // Linked class -> proceeds cleanly
+  HEAP16[(142 + 2000) >> 1] = 2;
+  assert.equal(wsFn(an, ah, 100, 200, X, 0, 0, 0, K, H_PTR, 1, 99), 1);
+});

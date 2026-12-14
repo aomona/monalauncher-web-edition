@@ -1435,6 +1435,31 @@ const CHEERPJ_LDC_SV_TAIL_TARGET = 'else{a=-1;}}cA(h);}else{a=0;}cA(t);P(j);retu
 const CHEERPJ_LDC_SV_TAIL_PATCHED =
   'else{a=-1;}}cA(h);}else if((h&255)===16||(h&255)===15){a=__mwLdcResolve(y,z,B,E|0,K,M,U,a|0,n|0,h&255)|0;}else{a=0;}cA(t);P(j);return a|0;}';
 
+/**
+ * Fix CheerpJ 5.0 CONSTANT_Dynamic bootstrap argument resolver (ws) only handling
+ * CONSTANT_Long (5) and CONSTANT_MethodHandle (15). Fabric API 26.4 UnrolledEvent
+ * classes use `ConstantBootstraps.classDataAt(lookup, "_", type, index)` whose
+ * bootstrap argument is CONSTANT_Integer (tag 3). Without this patch, ws() fails
+ * to advance its state machine and returns the raw CP byte offset, causing an
+ * infinite synchronous `continue b` loop in the bytecode interpreter.
+ */
+const CHEERPJ_CONDY_WS_TAIL_TARGET =
+  'c=pC(an,ah,h,t,v,HEAP32[16+aa>>2]|0,HEAP8[1+(l+c|0)>>0]&255,R|0,M,K|0)|0;if((HEAP16[8+K>>1]&65535)===2){HEAP16[8+K>>1]=0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;}}}else{HEAP16[10+K>>1]=65235;c=-M|0;}P(y);return c|0;}';
+const CHEERPJ_CONDY_WS_TAIL_PATCHED =
+  'c=pC(an,ah,h,t,v,HEAP32[16+aa>>2]|0,HEAP8[1+(l+c|0)>>0]&255,R|0,M,K|0)|0;if((HEAP16[8+K>>1]&65535)===2){HEAP16[8+K>>1]=0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;}}' +
+  'else if((a&255)===3){var _ep3=l+c|0;j=an.a;a=an.o;var _io=kt(ah,(aB(R|0,1062632|0)|0)|0);_io.n0=(HEAP8[1+_ep3>>0]<<24)|(HEAP8[2+_ep3>>0]<<16)|(HEAP8[3+_ep3>>0]<<8)|HEAP8[4+_ep3>>0];j[0+a|0]=_io;an.o=a+1|0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;c=-M|0;}' +
+  'else if((a&255)===4){var _ep4=l+c|0;HEAP32[1080968>>2]=(HEAP8[1+_ep4>>0]<<24)|(HEAP8[2+_ep4>>0]<<16)|(HEAP8[3+_ep4>>0]<<8)|HEAP8[4+_ep4>>0];j=an.a;a=an.o;j[0+a|0]=gP(ah,70,+HEAPF32[1080968>>2]);an.o=a+1|0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;c=-M|0;}' +
+  'else if((a&255)===6){var _ep6=l+c|0;HEAP32[1080968>>2]=(HEAP8[5+_ep6>>0]<<24)|(HEAP8[6+_ep6>>0]<<16)|(HEAP8[7+_ep6>>0]<<8)|HEAP8[8+_ep6>>0];HEAP32[1080972>>2]=(HEAP8[1+_ep6>>0]<<24)|(HEAP8[2+_ep6>>0]<<16)|(HEAP8[3+_ep6>>0]<<8)|HEAP8[4+_ep6>>0];j=an.a;a=an.o;j[0+a|0]=gP(ah,68,+HEAPF64[1080968>>3]);an.o=a+1|0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;c=-M|0;}' +
+  'else if((a&255)===7){var _ep7=l+c|0, _tp7=64+n|0;bq(_tp7,r|0,(HEAP8[1+_ep7>>0]<<8)|HEAP8[2+_ep7>>0]);c=wE(an,ah,_tp7,ad|0,R|0,M,K|0,0)|0;if((HEAP16[8+K>>1]&65535)===1){HEAP16[8+K>>1]=0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;}}' +
+  'else if((a&255)===8){var _ep8=l+c|0,_tp8=64+n|0;aB(R|0,1062652|0)|0;bq(_tp8,r|0,(HEAP8[1+_ep8>>0]<<8)|HEAP8[2+_ep8>>0]);var _sid8=hd(ah.a30|0,_tp8)|0;if((_sid8|0)===0){gj(ah,_tp8);_sid8=hd(ah.a30|0,_tp8)|0;}j=an.a;a=an.o;j[0+a|0]=ah.a3[0+_sid8|0];an.o=a+1|0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;c=-M|0;}' +
+  'else if((a&255)===16){var _ep16=l+c|0,_tp16=64+n|0;bq(_tp16,r|0,(HEAP8[1+_ep16>>0]<<8)|HEAP8[2+_ep16>>0]);c=sl(an,ah,_tp16,R|0,M,K|0,ad|0,0)|0;if((HEAP16[8+K>>1]&65535)===1){HEAP16[8+K>>1]=0;HEAP16[10+K>>1]=(HEAP16[10+K>>1]|0)+65535|0;}}' +
+  '}else{HEAP16[10+K>>1]=65235;c=-M|0;}P(y);return c|0;}';
+
+const CHEERPJ_CONDY_WS_CLS_TARGET =
+  'b:if((c&255)===76){c=16+n|0;he(c,f,1,(HEAP32[4+f>>2]|0)-1|0);h=cE(R|0,c,HEAP32[192+h>>2]|0)|0;}';
+const CHEERPJ_CONDY_WS_CLS_PATCHED =
+  'b:if((c&255)===76){c=16+n|0;he(c,f,1,(HEAP32[4+f>>2]|0)-1|0);var _ldr65234=HEAP32[192+h>>2]|0;h=cE(R|0,c,_ldr65234)|0;if((h|0)===0){var _lo65234=(_ldr65234|0)!==0?ah.a3[0+_ldr65234|0]:null;aZ({p:an,f:19,pc:0,a:[aT(c),_lo65234],o:0});c=-65543;break a;}if((HEAP16[142+h>>1]&65535)===0){aZ({p:an,f:1,pc:1,a:null,o:h|0});c=-65543;break a;}}';
+
 const CHEERPJ_NSME_DETAIL_TARGET =
   'if((a|0)===-2){f=Q.a2;f=kt(f,(aB(f.a29|0,1062168|0)|0)|0);T.a16=f;aZ(l);a=0|0;}';
 const CHEERPJ_NSME_DETAIL_PATCHED =
@@ -1510,6 +1535,7 @@ interface CheerpJPatchReport {
   unsafeCompareAndExchangeInt: boolean;
   callSiteTarget: boolean;
   ldcConstResolve: boolean;
+  condyBsmArgs: boolean;
   nsmeDetail: boolean;
   mojangExtFetch: boolean;
   syscallEnosys: boolean;
@@ -1930,6 +1956,14 @@ export function patchCheerpJRuntimeSource(
       .replace(CHEERPJ_LDC_SV_TAIL_TARGET, CHEERPJ_LDC_SV_TAIL_PATCHED);
   }
 
+  const condyBsmArgs =
+    code.includes(CHEERPJ_CONDY_WS_TAIL_TARGET) && code.includes(CHEERPJ_CONDY_WS_CLS_TARGET);
+  if (condyBsmArgs) {
+    code = code
+      .replace(CHEERPJ_CONDY_WS_TAIL_TARGET, CHEERPJ_CONDY_WS_TAIL_PATCHED)
+      .replace(CHEERPJ_CONDY_WS_CLS_TARGET, CHEERPJ_CONDY_WS_CLS_PATCHED);
+  }
+
   const nsmeDetail = code.includes(CHEERPJ_NSME_DETAIL_TARGET);
   if (nsmeDetail) {
     code = code.replace(CHEERPJ_NSME_DETAIL_TARGET, CHEERPJ_NSME_DETAIL_PATCHED);
@@ -2001,6 +2035,7 @@ export function patchCheerpJRuntimeSource(
     unsafeCompareAndExchangeInt,
     callSiteTarget,
     ldcConstResolve,
+    condyBsmArgs,
     nsmeDetail,
     mojangExtFetch,
     syscallEnosys,
@@ -2179,7 +2214,7 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
         `zkKeys=${report.zkKeys}, irCache=${report.irCache}, mhFast=${report.mhFast}[vh=${report.vhCount}], aMPFast=${report.aMPFast}, g9Cache=${report.g9Cache}, unsafeArrFast=${report.unsafeArrFast}, jgFast=${report.jgFast}, jitOpt=${report.jitOpt}, ` +
         `ifaceVtableJit=${report.ifaceVtableJit}, mathIntrinsics=${report.mathIntrinsics}, ` +
         `bgPreempt=${report.bgPreempt}, rdtFast=${report.rdtFast}, renderPrio=${report.renderPrio}, schedNoRaf=${report.schedNoRaf}, ` +
-        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, nsmeDetail=${report.nsmeDetail}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
+        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, condyBsm=${report.condyBsmArgs}, nsmeDetail=${report.nsmeDetail}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
       console.info(patchMsg);
       onLog?.({
         timestamp: Date.now(),
