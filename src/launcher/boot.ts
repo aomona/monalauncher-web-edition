@@ -1460,6 +1460,26 @@ const CHEERPJ_CONDY_WS_CLS_TARGET =
 const CHEERPJ_CONDY_WS_CLS_PATCHED =
   'b:if((c&255)===76){c=16+n|0;he(c,f,1,(HEAP32[4+f>>2]|0)-1|0);var _ldr65234=HEAP32[192+h>>2]|0;h=cE(R|0,c,_ldr65234)|0;if((h|0)===0){var _lo65234=(_ldr65234|0)!==0?ah.a3[0+_ldr65234|0]:null;aZ({p:an,f:19,pc:0,a:[aT(c),_lo65234],o:0});c=-65543;break a;}if((HEAP16[142+h>>1]&65535)===0){aZ({p:an,f:1,pc:1,a:null,o:h|0});c=-65543;break a;}}';
 
+/**
+ * Fix CheerpJ 5.0 `java.lang.Thread.scopedValueCache` / `setScopedValueCache`
+ * JNI local-ref corruption. CheerpJ's Wasm `JVM_SetScopedValueCache` stores the
+ * ephemeral JNI local ref index passed in by the `RegisterNatives` trampoline
+ * (which `tT`/`iX` immediately clears to `null` upon return). Subsequent
+ * `Thread.scopedValueCache()` calls return either `null` or whatever unrelated
+ * object/number later occupies that local-ref slot, breaking `java.lang.ScopedValue`
+ * (used by Fabric Renderer API v1 `SimpleModelWrapperMixin`) with `TypeError` and
+ * `ArrayIndexOutOfBoundsException`. Store the per-carrier-thread cache directly on
+ * the JS `RuntimeThread` (`Q.__mwScopedCache`).
+ */
+const CHEERPJ_SCOPED_VALUE_JT_TARGET =
+  'p={r:null,e:null};try{p.r=(0,eval)(r)}catch(e){p.e=e};if(p.e!==null){p=null;}else p=p.r;lH(a,n,p);}}';
+const CHEERPJ_SCOPED_VALUE_JT_PATCHED =
+  'var _jtn=aT(j),_jtd=aT(h),_jtc=typeof __mwClassName==="function"?__mwClassName(l|0):"java/lang/Thread";' +
+  'if(_jtc==="java/lang/Thread"&&_jtn==="scopedValueCache"&&_jtd==="()[Ljava/lang/Object;"){p=function(){var _sc=Q.__mwScopedCache;return _sc!==undefined?_sc:null;};}' +
+  'else if(_jtc==="java/lang/Thread"&&_jtn==="setScopedValueCache"&&_jtd==="([Ljava/lang/Object;)V"){p=function(a0){Q.__mwScopedCache=a0;};}' +
+  'else{p={r:null,e:null};try{p.r=(0,eval)(r)}catch(e){p.e=e};if(p.e!==null){p=null;}else p=p.r;}' +
+  'lH(a,n,p);}}';
+
 const CHEERPJ_NSME_DETAIL_TARGET =
   'if((a|0)===-2){f=Q.a2;f=kt(f,(aB(f.a29|0,1062168|0)|0)|0);T.a16=f;aZ(l);a=0|0;}';
 const CHEERPJ_NSME_DETAIL_PATCHED =
@@ -1536,6 +1556,7 @@ interface CheerpJPatchReport {
   callSiteTarget: boolean;
   ldcConstResolve: boolean;
   condyBsmArgs: boolean;
+  scopedValueCache: boolean;
   nsmeDetail: boolean;
   mojangExtFetch: boolean;
   syscallEnosys: boolean;
@@ -1964,6 +1985,11 @@ export function patchCheerpJRuntimeSource(
       .replace(CHEERPJ_CONDY_WS_CLS_TARGET, CHEERPJ_CONDY_WS_CLS_PATCHED);
   }
 
+  const scopedValueCache = code.includes(CHEERPJ_SCOPED_VALUE_JT_TARGET);
+  if (scopedValueCache) {
+    code = code.replace(CHEERPJ_SCOPED_VALUE_JT_TARGET, CHEERPJ_SCOPED_VALUE_JT_PATCHED);
+  }
+
   const nsmeDetail = code.includes(CHEERPJ_NSME_DETAIL_TARGET);
   if (nsmeDetail) {
     code = code.replace(CHEERPJ_NSME_DETAIL_TARGET, CHEERPJ_NSME_DETAIL_PATCHED);
@@ -2036,6 +2062,7 @@ export function patchCheerpJRuntimeSource(
     callSiteTarget,
     ldcConstResolve,
     condyBsmArgs,
+    scopedValueCache,
     nsmeDetail,
     mojangExtFetch,
     syscallEnosys,
@@ -2214,7 +2241,7 @@ export function ensureCheerpJLoader(onLog?: (entry: LogEntry) => void): Promise<
         `zkKeys=${report.zkKeys}, irCache=${report.irCache}, mhFast=${report.mhFast}[vh=${report.vhCount}], aMPFast=${report.aMPFast}, g9Cache=${report.g9Cache}, unsafeArrFast=${report.unsafeArrFast}, jgFast=${report.jgFast}, jitOpt=${report.jitOpt}, ` +
         `ifaceVtableJit=${report.ifaceVtableJit}, mathIntrinsics=${report.mathIntrinsics}, ` +
         `bgPreempt=${report.bgPreempt}, rdtFast=${report.rdtFast}, renderPrio=${report.renderPrio}, schedNoRaf=${report.schedNoRaf}, ` +
-        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, condyBsm=${report.condyBsmArgs}, nsmeDetail=${report.nsmeDetail}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
+        `weakRefO1=${report.weakRefO1}, rtGuard=${report.rtGuard}, fastNative=${report.fastNative}, fastCopy=${report.fastCopyMem}/${report.fastArrayCopy}, profiler=${report.profiler}, cheerpOSHook=${report.cheerpOSHook}[${cheerpOsPatchDesc}], unsafeSubwordCas=${report.unsafeSubwordCas}, unsafeCmpExInt=${report.unsafeCompareAndExchangeInt}, callSiteTarget=${report.callSiteTarget}, ldcConst=${report.ldcConstResolve}, condyBsm=${report.condyBsmArgs}, scopedCache=${report.scopedValueCache}, nsmeDetail=${report.nsmeDetail}, mojangExtFetch=${report.mojangExtFetch}, syscallEnosys=${report.syscallEnosys}, stackFrameJava25=${report.stackFrameJava25}, worker=${report.workerImportScripts}/${report.workerDocHidden})`;
       console.info(patchMsg);
       onLog?.({
         timestamp: Date.now(),

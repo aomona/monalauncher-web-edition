@@ -770,3 +770,70 @@ test('patchCheerpJRuntimeSource patches ws() for CONSTANT_Dynamic bootstrap args
   HEAP16[(142 + 2000) >> 1] = 2;
   assert.equal(wsFn(an, ah, 100, 200, X, 0, 0, 0, K, H_PTR, 1, 99), 1);
 });
+
+test('patchCheerpJRuntimeSource implements Thread.scopedValueCache/setScopedValueCache per-thread in JS', () => {
+  const jtSample =
+    'function jt(n,l,j,h,f,c){var a=1,r="(function(){return 42;})",p=null;' +
+    'if(true){p={r:null,e:null};try{p.r=(0,eval)(r)}catch(e){p.e=e};if(p.e!==null){p=null;}else p=p.r;lH(a,n,p);}}';
+
+  const report = patchCheerpJRuntimeSource(jtSample, false);
+  assert.equal(report.scopedValueCache, true);
+  assert.ok(report.code.includes('Q.__mwScopedCache'));
+
+  const registered = new Map();
+  let currentThread = {};
+  const names = new Map([
+    [1, 'scopedValueCache'],
+    [2, '()[Ljava/lang/Object;'],
+    [3, 'setScopedValueCache'],
+    [4, '([Ljava/lang/Object;)V'],
+    [5, 'otherNative'],
+    [6, '()I'],
+  ]);
+  const clsNames = new Map([
+    [100, 'java/lang/Thread'],
+    [200, 'com/example/Other'],
+  ]);
+
+  const makeRunner = new Function(
+    'aT', '__mwClassName', 'lH', 'getQ',
+    `var Q; function __setQ(q){Q=q;} ${report.code}\nreturn { jt, __setQ };`,
+  );
+  const { jt, __setQ } = makeRunner(
+    (id) => names.get(id) ?? '',
+    (cls) => clsNames.get(cls) ?? '',
+    (_a, key, fn) => registered.set(key, fn),
+    () => currentThread,
+  );
+
+  // Register Thread.scopedValueCache, Thread.setScopedValueCache, and non-Thread / other methods
+  jt('get', 100, 1, 2, 0, 0);
+  jt('set', 100, 3, 4, 0, 0);
+  jt('otherThread', 100, 5, 6, 0, 0);
+  jt('otherClass', 200, 1, 2, 0, 0);
+
+  const getCache = registered.get('get');
+  const setCache = registered.get('set');
+  assert.equal(registered.get('otherThread')(), 42);
+  assert.equal(registered.get('otherClass')(), 42);
+
+  // Thread A starts null, stores array, reads it back; Thread B remains isolated
+  const threadA = {};
+  const threadB = {};
+  __setQ(threadA);
+  assert.equal(getCache(), null);
+  const arrA = new Array(32).fill(null);
+  setCache(arrA);
+  assert.equal(getCache(), arrA);
+
+  __setQ(threadB);
+  assert.equal(getCache(), null);
+  const arrB = new Array(32).fill(null);
+  setCache(arrB);
+  assert.equal(getCache(), arrB);
+
+  __setQ(threadA);
+  assert.equal(getCache(), arrA);
+  setCache(null);
+  assert.equal(getCache(), null);
+});
